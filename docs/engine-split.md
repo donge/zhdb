@@ -342,47 +342,30 @@ PG18_JOBS=4 ./test/pg18/run.sh
 
 完成前 5 步后，`engine.zig` 预计从 **36,239** 降到 **25,000 左右**，同时不改变任何 SQL 行为。
 
-## 10. 实施进度（2026-11-28）
+## 10. 实施进度（2026-11-29）
 
-已完成第一批拆分，方法别名模式验证通过：
-
-| 模块 | 行数 | 内容 |
-|---|---:|---|
-| `engine/plan.zig` | 692 | 代价模型、索引选择、EXPLAIN、JOIN 代价 |
-| `engine/analyze.zig` | 746 | `execAnalyze`、统计收集 |
-| `engine/dml.zig` | 1,276 | INSERT/UPDATE/DELETE/COPY/触发器/约束检查 |
-| `engine/txn.zig` | 839 | savepoint、GC、vacuum、compaction、WAL/cost 持久化 |
-| `engine/primitives.zig` | 459 | 列查找、绑定、key/行渲染等基础工具 |
-| `engine/values.zig` | 1,381 | coerce/cast/applyBinary、LIKE/正则、money、format |
-| `engine/functions.zig` | 1,958 | `scalarFunc`、`evalCall`、`srfEval`、标量函数分发 |
-| `engine/select.zig` | 1,455 | `execSelect`/`execSimple`/applyTail/聚合/窗口 |
-
-后续按“每文件 5,000–6,000 行”重组，把剩余 Engine 方法按运行时分块：
+按“主文件 5,000–6,000 行”完成重组。最终结构：
 
 | 文件 | 行数 | 内容 |
 |---|---:|---|
 | `engine.zig` | 5,655 | 共享类型、Engine 字段、方法别名、顶层 dispatch |
+| `engine/query.zig` | 5,052 | 选择率、子查询、表达式辅助、WHERE/OR |
+| `engine/exec.zig` | 4,557 | 标量函数、evalCall、execSelect/聚合/窗口 |
 | `engine/runtime.zig` | 4,367 | 初始化、表/列存储、事务视图、临时对象 |
+| `engine/join.zig` | 4,307 | JOIN 规划/执行、fanout、连接统计 |
 | `engine/ddl.zig` | 4,192 | CREATE/DROP/ALTER、索引、约束、raw DDL |
 | `engine/catalog.zig` | 4,021 | catalog、角色/ACL、pg_get_*、系统视图 |
-| `engine/join.zig` | 4,307 | JOIN 规划/执行、fanout、连接统计 |
-| `engine/query.zig` | 5,052 | 选择率、子查询、表达式辅助、WHERE/OR |
+| `engine/dml.zig` | 2,104 | INSERT/UPDATE/DELETE/COPY/触发器/事务清理 |
+| `engine/core.zig` | 1,829 | 列查找、绑定、值转换/cast/格式 |
+| `engine/plan.zig` | 1,426 | 代价模型、EXPLAIN、ANALYZE/统计 |
 
 结果：
 
 ```text
 engine.zig      36,239 → 5,655
-6 个主文件       28,594
-核心 src 合计          49,692（含子目录）
+engine/*.zig            31,855
+核心 src 合计          49,635（含子目录）
 ```
 
-所有主文件均 ≤ 6,000 行；另外保留 plan/analyze/dml/txn/functions/values 等领域模块。
-
-注意：拆分不会减少总代码量；方法别名和新模块 import 会带来少量增量。
-CI 的行数预算已改为递归统计 `src/**/*.zig`。
-
-- 所有 `self.method()` 调用点未改动；
-- 只需把跨模块使用的内部方法标记为 `pub`；
-- `./test/run.sh` 18/18，PostgreSQL 18.6 官方回归 100/100。
-
-下一批：`txn.zig`、`values.zig`、`functions.zig`、`primitives.zig`。
+所有文件均 ≤ 6,000 行；主体 6 个文件在 4,000–5,700 行之间。
+拆分本身不减少代码量，别名/import 使总量比拆分前增加约 1,270 行，仍在 50,000 预算内。
