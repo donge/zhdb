@@ -6,14 +6,18 @@ const sql = @import("../sql.zig");
 const Value = engine_mod.Value;
 const Column = engine_mod.Column;
 const EngineError = engine_mod.EngineError;
+const InputErrorInfo = engine_mod.InputErrorInfo;
+const tryDup = engine_mod.tryDup;
+const parseBoolInput = engine_mod.parseBoolInput;
+const typeCharLen = engine_mod.typeCharLen;
+const findFloatOverflow = engine_mod.findFloatOverflow;
+const parseTypedInt = engine_mod.parseTypedInt;
 const formatValue = engine_mod.formatValue;
 const castValue = engine_mod.castValue;
 const applyBinary = engine_mod.applyBinary;
 const fmtKey = engine_mod.fmtKey;
 const jsonGet = engine_mod.jsonGet;
 const jsonValidate = engine_mod.jsonValidate;
-const pgToChar = engine_mod.pgToChar;
-const pgToCharDate = engine_mod.pgToCharDate;
 const cashWords = engine_mod.cashWords;
 const unicodeNormalize = engine_mod.unicodeNormalize;
 const unicodeIsNormalized = engine_mod.unicodeIsNormalized;
@@ -23,9 +27,6 @@ const nowSeconds = engine_mod.nowSeconds;
 const decodeViaIconv = engine_mod.decodeViaIconv;
 const encodeViaIconv = engine_mod.encodeViaIconv;
 const parseIdent = engine_mod.parseIdent;
-const hostOfUrl = engine_mod.hostOfUrl;
-const dateParts = engine_mod.dateParts;
-const epochSeconds = engine_mod.epochSeconds;
 const formatEpoch = engine_mod.formatEpoch;
 const civilFromDays = engine_mod.civilFromDays;
 const daysFromCivil = engine_mod.daysFromCivil;
@@ -33,10 +34,6 @@ const looksTimetzText = engine_mod.looksTimetzText;
 const parseTimeRaw = engine_mod.parseTimeRaw;
 const nowMillis = engine_mod.nowMillis;
 const uuidVariantOk = engine_mod.uuidVariantOk;
-const pgFormatString = engine_mod.pgFormatString;
-const parsePgArray = engine_mod.parsePgArray;
-const pgToDate = engine_mod.pgToDate;
-const inputErrorInfo = engine_mod.inputErrorInfo;
 const parseDec = engine_mod.parseDec;
 const decText = engine_mod.decText;
 const prettyInt = engine_mod.prettyInt;
@@ -95,11 +92,6 @@ const truthy = engine_mod.truthy;
 const regKindOf = Engine.regKindOf;
 const isSrfCall = engine_mod.isSrfCall;
 const snapBounds = engine_mod.snapBounds;
-const exprIntBits = engine_mod.exprIntBits;
-const exprIsNumeric = engine_mod.exprIsNumeric;
-const exprIsMoney = engine_mod.exprIsMoney;
-const exprIsMacaddr8Column = engine_mod.exprIsMacaddr8Column;
-const gcdLcmTyped = engine_mod.gcdLcmTyped;
 const amFromOid = Engine.amFromOid;
 const amProp = Engine.amProp;
 const indexProp = Engine.indexProp;
@@ -113,13 +105,10 @@ const sqlParamSubst = engine_mod.sqlParamSubst;
 const collationFlavorName = engine_mod.collationFlavorName;
 const xidArgU64 = engine_mod.xidArgU64;
 const isCastFuncName = engine_mod.isCastFuncName;
-const concatElemText = engine_mod.concatElemText;
-const reverseUtf8 = engine_mod.reverseUtf8;
-const pgQuoteLiteral = engine_mod.pgQuoteLiteral;
-const pgQuoteIdent = engine_mod.pgQuoteIdent;
 const text_mod = @import("text");
 const csv_mod = @import("csv");
 const hex_mod = @import("hex");
+const json = @import("json");
 const geometry = @import("geometry");
 const regex_mod = @import("regex");
 const formatGeomNum = geometry.formatGeomNum;
@@ -1955,4 +1944,1182 @@ pub fn srfEval(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Val
         return out.items;
     }
     return null;
+}
+
+pub fn digitsBefore(fmt: []const u8) usize {
+    var n: usize = 0;
+    for (fmt) |c| {
+        if (c == '.' or c == 'D' or c == 'V') break;
+        if (c == '9' or c == '0') n += 1;
+    }
+    return n;
+}
+pub fn pgRoman(alloc: std.mem.Allocator, n: u64) ![]const u8 {
+    if (n == 0) return "0";
+    if (n > 3999) return "###############";
+    const vals = [_]u64{ 1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1 };
+    const syms = [_][]const u8{ "M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I" };
+    var out = std.ArrayList(u8).empty;
+    var v = n;
+    for (vals, 0..) |x, i| while (v >= x) {
+        try out.appendSlice(alloc, syms[i]);
+        v -= x;
+    };
+    return out.toOwnedSlice(alloc);
+}
+pub fn ordinalSuffix(n: u64, lower: bool) []const u8 {
+    const mod: u64 = n % 100;
+    const upper: []const u8 = if (mod >= 11 and mod <= 13) "TH" else switch (n % 10) {
+        1 => "ST",
+        2 => "ND",
+        3 => "RD",
+        else => "TH",
+    };
+    if (!lower) return upper;
+    return if (std.mem.eql(u8, upper, "ST")) "st" else if (std.mem.eql(u8, upper, "ND")) "nd" else if (std.mem.eql(u8, upper, "RD")) "rd" else "th";
+}
+pub fn pgToCharSG(alloc: std.mem.Allocator, mag: u64, neg: bool, fmt: []const u8) ![]const u8 {
+    const s = try std.fmt.allocPrint(alloc, "{d}", .{mag});
+    const sg = std.mem.indexOf(u8, fmt, "SG") orelse 0;
+    var before: usize = 0;
+    var after_sg: usize = 0;
+    for (fmt[0..sg]) |c| if (c == '9' or c == '0') {
+        before += 1;
+    };
+    var k = sg + 2;
+    while (k < fmt.len) : (k += 1) {
+        const c = fmt[k];
+        if (c == '9' or c == '0') after_sg += 1;
+    }
+    var out = std.ArrayList(u8).empty;
+    const left_len = if (s.len > after_sg) s.len - after_sg else 0;
+    const left = if (left_len > 0) s[0..left_len] else "";
+    const right = if (left_len < s.len) s[left_len..] else "";
+    var pad: usize = 0;
+    while (pad + left.len < before) : (pad += 1) try out.append(alloc, ' ');
+    try out.appendSlice(alloc, left);
+    try out.append(alloc, if (neg) '-' else '+');
+    pad = 0;
+    while (pad + right.len < after_sg) : (pad += 1) try out.append(alloc, ' ');
+    try out.appendSlice(alloc, right);
+    if (!neg) {
+        if (std.mem.endsWith(u8, fmt, "th")) try out.appendSlice(alloc, ordinalSuffix(mag, true)) else if (std.mem.endsWith(u8, fmt, "TH")) try out.appendSlice(alloc, ordinalSuffix(mag, false));
+    }
+    return out.toOwnedSlice(alloc);
+}
+pub fn pgToCharSpaced(alloc: std.mem.Allocator, mag: u64, neg: bool, fmt: []const u8) ![]const u8 {
+    const ds = try std.fmt.allocPrint(alloc, "{d}", .{mag});
+    var int_slots: usize = 0;
+    var frac_slots: usize = 0;
+    var seen_dot = false;
+    for (fmt) |c| {
+        if (c == '.' or c == 'D') {
+            seen_dot = true;
+            continue;
+        }
+        if (c == '9' or c == '0') {
+            if (seen_dot) frac_slots += 1 else int_slots += 1;
+        }
+    }
+    const placed = @min(ds.len, int_slots);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    var int_idx: usize = 0;
+    var frac_idx: usize = 0;
+    var sign_done = false;
+    var seen_dot2 = false;
+    for (fmt) |c| {
+        if (c == 'S') continue;
+        if (c == '.' or c == 'D') {
+            seen_dot2 = true;
+            try out.append(alloc, c);
+            continue;
+        }
+        if (c == '9' or c == '0') {
+            if (!seen_dot2) {
+                const first_digit_slot = int_slots - placed;
+                const di = int_idx - first_digit_slot;
+                int_idx += 1;
+                if (int_idx > first_digit_slot) {
+                    if (!sign_done) {
+                        try out.append(alloc, if (neg) '-' else '+');
+                        sign_done = true;
+                    }
+                    try out.append(alloc, ds[di]);
+                } else {
+                    try out.append(alloc, ' ');
+                }
+            } else {
+                frac_idx += 1;
+                try out.append(alloc, '0');
+            }
+        } else {
+            try out.append(alloc, c);
+        }
+    }
+    if (!sign_done) try out.append(alloc, if (neg) '-' else '+');
+    return out.toOwnedSlice(alloc);
+}
+pub fn pgToCharLiteral(alloc: std.mem.Allocator, mag: u64, neg: bool, fmt: []const u8) ![]const u8 {
+    const ds = try std.fmt.allocPrint(alloc, "{d}", .{mag});
+    var int_slots: usize = 0;
+    var i: usize = 0;
+    while (i < fmt.len) : (i += 1) {
+        const c = fmt[i];
+        if (c == '9' or c == '0') {
+            int_slots += 1;
+            continue;
+        }
+        if (c == '"') {
+            i += 1;
+            while (i < fmt.len and fmt[i] != '"') : (i += 1) {
+                if (fmt[i] == '\\' and i + 1 < fmt.len) i += 1;
+            }
+        }
+    }
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, ' ');
+    const placed = @min(ds.len, int_slots);
+    const first_digit = int_slots - placed;
+    var first_value_pos: usize = 0;
+    var have_pos = false;
+    var slot_idx: usize = 0;
+    i = 0;
+    while (i < fmt.len) : (i += 1) {
+        const c = fmt[i];
+        if (c == '9' or c == '0') {
+            if (slot_idx >= first_digit) {
+                if (!have_pos) {
+                    first_value_pos = out.items.len;
+                    have_pos = true;
+                }
+                try out.append(alloc, ds[slot_idx - first_digit]);
+            } else try out.append(alloc, ' ');
+            slot_idx += 1;
+        } else if (c == '"') {
+            i += 1;
+            while (i < fmt.len and fmt[i] != '"') : (i += 1) {
+                if (fmt[i] == '\\' and i + 1 < fmt.len) {
+                    i += 1;
+                    try out.append(alloc, fmt[i]);
+                } else try out.append(alloc, fmt[i]);
+            }
+        } else if (c == 'S') {} else {
+            try out.append(alloc, c);
+        }
+    }
+    if (neg) {
+        out.items[0] = '-';
+    } else if (placed < int_slots and out.items.len > 0 and out.items[0] == ' ' and have_pos) {
+        out.items = out.items[1..];
+        try out.insert(alloc, first_value_pos - 1, ' ');
+    }
+    return out.toOwnedSlice(alloc);
+}
+pub fn aggElemText(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
+    return switch (v) {
+        .boolean => |b| if (b) "t" else "f",
+        .text => |t| t,
+        else => try formatValue(alloc, v),
+    };
+}
+pub fn aggArrayElem(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
+    switch (v) {
+        .text => |t| {
+            var needs = t.len == 0 or std.ascii.eqlIgnoreCase(t, "null");
+            for (t) |c| if (c == '"' or c == '{' or c == '}' or c == ',' or c == ' ' or c == '\t' or c == '\n') {
+                needs = true;
+                break;
+            };
+            if (!needs) return t;
+            var out = std.ArrayList(u8).empty;
+            try out.append(alloc, '"');
+            for (t) |c| {
+                if (c == '"' or c == '\\') try out.append(alloc, '\\');
+                try out.append(alloc, c);
+            }
+            try out.append(alloc, '"');
+            return out.toOwnedSlice(alloc);
+        },
+        .boolean => |b| return if (b) "t" else "f",
+        else => return try formatValue(alloc, v),
+    }
+}
+pub fn isoDateToPostgres(s: []const u8) ?[]const u8 {
+    if (s.len != 10 or s[4] != '-' or s[7] != '-') return null;
+    if (!std.ascii.isDigit(s[0]) or !std.ascii.isDigit(s[1]) or !std.ascii.isDigit(s[2]) or !std.ascii.isDigit(s[3])) return null;
+    return s;
+}
+pub fn concatElemText(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
+    switch (v) {
+        .boolean => |b| return if (b) "t" else "f",
+        .text => |t| {
+            if (isoDateToPostgres(t)) |d| {
+                return std.fmt.allocPrint(alloc, "{s}-{s}-{s}", .{ d[5..7], d[8..10], d[0..4] });
+            }
+            return t;
+        },
+        else => return try formatValue(alloc, v),
+    }
+}
+pub fn pgNeedsQuoteIdent(t: []const u8) bool {
+    if (t.len == 0) return true;
+    if (!(std.ascii.isLower(t[0]) or t[0] == '_')) return true;
+    for (t) |c| if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '_')) return true;
+    const reserved = [_][]const u8{ "select", "from", "where", "table", "user", "order", "group", "by", "all", "and", "or", "not", "null", "case", "when", "then", "else", "end", "join", "on", "as", "in", "is", "like", "between", "values", "create", "insert", "update", "delete", "drop", "alter", "index", "view", "type", "role", "default", "primary", "unique", "check", "column", "limit", "offset", "having", "distinct", "union", "intersect", "except", "true", "false" };
+    for (reserved) |r| if (std.ascii.eqlIgnoreCase(t, r)) return true;
+    return false;
+}
+pub fn pgQuoteIdent(alloc: std.mem.Allocator, t: []const u8) EngineError![]const u8 {
+    if (!pgNeedsQuoteIdent(t)) return try alloc.dupe(u8, t);
+    var out = std.ArrayList(u8).empty;
+    try out.append(alloc, '"');
+    for (t) |c| {
+        if (c == '"') try out.append(alloc, '"');
+        try out.append(alloc, c);
+    }
+    try out.append(alloc, '"');
+    return out.toOwnedSlice(alloc);
+}
+pub fn pgQuoteLiteral(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
+    const raw = switch (v) {
+        .null => return try alloc.dupe(u8, "NULL"),
+        .text => |t| t,
+        .boolean => |b| if (b) "t" else "f",
+        else => try formatValue(alloc, v),
+    };
+    var has_bs = false;
+    for (raw) |c| if (c == '\\') {
+        has_bs = true;
+        break;
+    };
+    var out = std.ArrayList(u8).empty;
+    if (has_bs) try out.append(alloc, 'E');
+    try out.append(alloc, '\'');
+    for (raw) |c| {
+        if (c == '\'') try out.append(alloc, '\'');
+        if (has_bs and c == '\\') try out.append(alloc, '\\');
+        try out.append(alloc, c);
+    }
+    try out.append(alloc, '\'');
+    return out.toOwnedSlice(alloc);
+}
+pub fn pgFormatString(alloc: std.mem.Allocator, args: []const Value) EngineError!Value {
+    if (args.len == 0) return .null;
+    const fmt = switch (args[0]) {
+        .null => return .null,
+        .text => |t| t,
+        else => try formatValue(alloc, args[0]),
+    };
+    var out = std.ArrayList(u8).empty;
+    var i: usize = 0;
+    var seq: usize = 1;
+    while (i < fmt.len) {
+        if (fmt[i] != '%') {
+            try out.append(alloc, fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i >= fmt.len) {
+            setDiag("unterminated format() type specifier\nHINT:  For a single \"%\" use \"%%\".", .{});
+            return error.RawDdlError;
+        }
+        if (fmt[i] == '%') {
+            try out.append(alloc, '%');
+            i += 1;
+            continue;
+        }
+        var argno: ?usize = null;
+        const save = i;
+        var dn: usize = 0;
+        while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) dn = dn * 10 + (fmt[i] - '0');
+        if (i < fmt.len and fmt[i] == '$') {
+            argno = dn;
+            i += 1;
+            if (argno.? == 0) {
+                setDiag("format specifies argument 0, but arguments are numbered from 1", .{});
+                return error.RawDdlError;
+            }
+        } else i = save;
+        var left = false;
+        if (i < fmt.len and fmt[i] == '-') {
+            left = true;
+            i += 1;
+        }
+        var width: i64 = 0;
+        if (i < fmt.len and fmt[i] == '*') {
+            i += 1;
+            var warg: ?usize = null;
+            const sw = i;
+            var wn: usize = 0;
+            while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) wn = wn * 10 + (fmt[i] - '0');
+            if (i < fmt.len and fmt[i] == '$') {
+                warg = wn;
+                i += 1;
+            } else i = sw;
+            if (warg != null and warg.? == 0) {
+                setDiag("format specifies argument 0, but arguments are numbered from 1", .{});
+                return error.RawDdlError;
+            }
+            if (warg) |wa| {
+                if (wa + 1 > seq) seq = wa + 1;
+            }
+            const wv: Value = if (warg) |wa| blk: {
+                if (wa >= args.len) {
+                    setDiag("too few arguments for format()", .{});
+                    return error.RawDdlError;
+                }
+                break :blk args[wa];
+            } else blk: {
+                if (seq >= args.len) {
+                    setDiag("too few arguments for format()", .{});
+                    return error.RawDdlError;
+                }
+                const r = args[seq];
+                seq += 1;
+                break :blk r;
+            };
+            width = switch (wv) {
+                .int => |x| x,
+                else => 0,
+            };
+            if (width < 0) {
+                left = true;
+                width = -width;
+            }
+        } else {
+            while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) width = width * 10 + (fmt[i] - '0');
+        }
+        if (i >= fmt.len) {
+            setDiag("unterminated format() type specifier\nHINT:  For a single \"%\" use \"%%\".", .{});
+            return error.RawDdlError;
+        }
+        const typ = fmt[i];
+        i += 1;
+        if (typ != 's' and typ != 'I' and typ != 'L') {
+            setDiag("unrecognized format() type specifier \"{c}\"\nHINT:  For a single \"%\" use \"%%\".", .{typ});
+            return error.RawDdlError;
+        }
+        const val: Value = if (argno) |an| blk: {
+            if (an >= args.len) {
+                setDiag("too few arguments for format()", .{});
+                return error.RawDdlError;
+            }
+            break :blk args[an];
+        } else blk: {
+            if (seq >= args.len) {
+                setDiag("too few arguments for format()", .{});
+                return error.RawDdlError;
+            }
+            const r = args[seq];
+            seq += 1;
+            break :blk r;
+        };
+        var piece: []const u8 = undefined;
+        if (typ == 'I') {
+            if (val.isNull()) {
+                setDiag("null values cannot be formatted as an SQL identifier", .{});
+                return error.RawDdlError;
+            }
+            const sv = switch (val) {
+                .text => |t| t,
+                else => try formatValue(alloc, val),
+            };
+            piece = try pgQuoteIdent(alloc, sv);
+        } else if (typ == 'L') {
+            piece = try pgQuoteLiteral(alloc, val);
+        } else {
+            piece = if (val.isNull()) "" else try aggElemText(alloc, val);
+        }
+        const w: usize = if (width > 0) @intCast(width) else 0;
+        if (piece.len < w) {
+            if (left) {
+                try out.appendSlice(alloc, piece);
+                var k = piece.len;
+                while (k < w) : (k += 1) try out.append(alloc, ' ');
+            } else {
+                var k = piece.len;
+                while (k < w) : (k += 1) try out.append(alloc, ' ');
+                try out.appendSlice(alloc, piece);
+            }
+        } else try out.appendSlice(alloc, piece);
+    }
+    return .{ .text = try out.toOwnedSlice(alloc) };
+}
+pub fn parsePgArray(alloc: std.mem.Allocator, txt: []const u8) EngineError![]Value {
+    var out = std.ArrayList(Value).empty;
+    if (txt.len < 2 or txt[0] != '{' or txt[txt.len - 1] != '}') return out.toOwnedSlice(alloc);
+    var i: usize = 1;
+    const end = txt.len - 1;
+    while (i < end) {
+        while (i < end and (txt[i] == ' ' or txt[i] == ',')) i += 1;
+        if (i >= end) break;
+        var elem = std.ArrayList(u8).empty;
+        if (txt[i] == '"') {
+            i += 1;
+            while (i < end) {
+                if (txt[i] == '"') {
+                    if (i + 1 < end and txt[i + 1] == '"') {
+                        try elem.append(alloc, '"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if (txt[i] == '\\' and i + 1 < end) {
+                    try elem.append(alloc, txt[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                try elem.append(alloc, txt[i]);
+                i += 1;
+            }
+            try out.append(alloc, .{ .text = try elem.toOwnedSlice(alloc) });
+        } else {
+            while (i < end and txt[i] != ',') : (i += 1) {
+                if (txt[i] == '\\' and i + 1 < end) {
+                    try elem.append(alloc, txt[i + 1]);
+                    i += 1;
+                    continue;
+                }
+                try elem.append(alloc, txt[i]);
+            }
+            const ev = try elem.toOwnedSlice(alloc);
+            if (std.ascii.eqlIgnoreCase(ev, "NULL")) try out.append(alloc, .null) else try out.append(alloc, .{ .text = ev });
+        }
+        while (i < end and txt[i] != ',') i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+pub fn pgToDate(alloc: std.mem.Allocator, s: []const u8, fmt: []const u8) EngineError!?[]const u8 {
+    var year: ?i64 = null;
+    var month: ?i64 = null;
+    var day: ?i64 = null;
+    var si: usize = 0;
+    var fi: usize = 0;
+    var nm = std.ArrayList(u8).empty;
+    while (si < s.len) {
+        if (fi >= fmt.len) {
+            if (std.ascii.isDigit(s[si]) and year == null and day != null) {
+                while (si < s.len and std.ascii.isDigit(s[si])) {
+                    try nm.append(alloc, s[si]);
+                    si += 1;
+                }
+                year = std.fmt.parseInt(i64, nm.items, 10) catch null;
+                nm.clearRetainingCapacity();
+                continue;
+            }
+            return null;
+        }
+        const c = fmt[fi];
+        if (c == 'Y' and fi + 3 < fmt.len and fmt[fi + 1] == 'Y' and fmt[fi + 2] == 'Y' and fmt[fi + 3] == 'Y') {
+            var n: i64 = 0;
+            var k: usize = 0;
+            while (si < s.len and std.ascii.isDigit(s[si]) and k < 4) : ({
+                si += 1;
+                k += 1;
+            }) n = n * 10 + (s[si] - '0');
+            if (k < 1) return null;
+            year = n;
+            fi += 4;
+            continue;
+        }
+        if (c == 'M' and fi + 1 < fmt.len and fmt[fi + 1] == 'M') {
+            if (si >= s.len or !std.ascii.isDigit(s[si])) return null;
+            var n: i64 = 0;
+            if (si < s.len and std.ascii.isDigit(s[si])) {
+                n = n * 10 + (s[si] - '0');
+                si += 1;
+            }
+            if (si < s.len and std.ascii.isDigit(s[si]) and fi + 2 < fmt.len and fmt[fi + 2] == 'D') {
+                n = n * 10 + (s[si] - '0');
+                si += 1;
+            }
+            month = n;
+            fi += 2;
+            continue;
+        }
+        if (c == 'D' and fi + 1 < fmt.len and fmt[fi + 1] == 'D') {
+            if (si >= s.len or !std.ascii.isDigit(s[si])) return null;
+            var n: i64 = 0;
+            if (si < s.len and std.ascii.isDigit(s[si])) {
+                n = n * 10 + (s[si] - '0');
+                si += 1;
+            }
+            if (si < s.len and std.ascii.isDigit(s[si]) and (fi + 2 >= fmt.len or fmt[fi + 2] != 'D')) {
+                n = n * 10 + (s[si] - '0');
+                si += 1;
+            }
+            day = n;
+            fi += 2;
+            continue;
+        }
+        if (si < s.len and s[si] == c) {
+            si += 1;
+            fi += 1;
+            continue;
+        }
+        if (c == ' ') {
+            fi += 1;
+            continue;
+        }
+        return null;
+    }
+    if (year == null or month == null or day == null) return null;
+    return try std.fmt.allocPrint(alloc, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(year.?)), @as(u32, @intCast(month.?)), @as(u32, @intCast(day.?)) });
+}
+pub fn reverseUtf8(alloc: std.mem.Allocator, s: []const u8) EngineError![]const u8 {
+    var out = try alloc.alloc(u8, s.len);
+    var oi: usize = 0;
+    var i: usize = s.len;
+    while (i > 0) {
+        var start = i - 1;
+        while (start > 0 and (s[start] & 0xC0) == 0x80) start -= 1;
+        const n = i - start;
+        @memcpy(out[oi .. oi + n], s[start..i]);
+        oi += n;
+        i = start;
+    }
+    return out;
+}
+pub fn dateParts(s: []const u8) [6]u32 {
+    var out = [6]u32{ 0, 0, 0, 0, 0, 0 };
+    if (s.len < 10) return out;
+    out[0] = std.fmt.parseInt(u32, s[0..4], 10) catch 0;
+    out[1] = std.fmt.parseInt(u32, s[5..7], 10) catch 0;
+    out[2] = std.fmt.parseInt(u32, s[8..10], 10) catch 0;
+    if (s.len >= 19) {
+        out[3] = std.fmt.parseInt(u32, s[11..13], 10) catch 0;
+        out[4] = std.fmt.parseInt(u32, s[14..16], 10) catch 0;
+        out[5] = std.fmt.parseInt(u32, s[17..19], 10) catch 0;
+    }
+    return out;
+}
+pub fn hostOfUrl(s: []const u8) ?[]const u8 {
+    var rest: []const u8 = undefined;
+    if (std.mem.startsWith(u8, s, "https://")) {
+        rest = s["https://".len..];
+    } else if (std.mem.startsWith(u8, s, "http://")) {
+        rest = s["http://".len..];
+    } else return null;
+    if (std.mem.startsWith(u8, rest, "www.")) rest = rest[4..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    if (slash == 0) return null;
+    return rest[0..slash];
+}
+pub fn epochSeconds(v: Value) EngineError!i64 {
+    return switch (v) {
+        .int => |x| x,
+        .float => |f| @intFromFloat(@floor(f)),
+        .text => |t| blk: {
+            const p = dateParts(t);
+            if (p[0] == 0) break :blk 0;
+            break :blk daysFromCivil(@intCast(p[0]), p[1], p[2]) * 86400 +
+                @as(i64, p[3]) * 3600 + @as(i64, p[4]) * 60 + @as(i64, p[5]);
+        },
+        else => 0,
+    };
+}
+pub fn likeMatch(text: []const u8, pattern: []const u8) bool {
+    return likeRec(text, 0, pattern, 0, false);
+}
+pub fn likeMatchCi(text: []const u8, pattern: []const u8) bool {
+    return likeRec(text, 0, pattern, 0, true);
+}
+pub fn likeRec(t: []const u8, ti: usize, p: []const u8, pi: usize, ci: bool) bool {
+    var i = pi;
+    var s = ti;
+    while (i < p.len) {
+        switch (p[i]) {
+            '%' => {
+                var k = s;
+                while (true) {
+                    if (likeRec(t, k, p, i + 1, ci)) return true;
+                    if (k >= t.len) return false;
+                    k += 1;
+                }
+            },
+            '_' => {
+                if (s >= t.len) return false;
+                s += 1;
+                i += 1;
+            },
+            else => {
+                if (s >= t.len) return false;
+                if (if (ci) std.ascii.toLower(t[s]) != std.ascii.toLower(p[i]) else t[s] != p[i]) return false;
+                s += 1;
+                i += 1;
+            },
+        }
+    }
+    return s == t.len;
+}
+pub fn exprIsNameColumn(e: *sql.Expr, cols: []Column) bool {
+    return switch (e.*) {
+        .column => |n| blk: {
+            const i = findColSlice(cols, n) orelse break :blk false;
+            break :blk cols[i].is_name;
+        },
+        .column_idx => |c| c.idx < cols.len and cols[c.idx].is_name,
+        .cast => |c| std.ascii.eqlIgnoreCase(c.type_name, "name") or std.ascii.eqlIgnoreCase(c.type_name, "name[]"),
+        else => false,
+    };
+}
+pub fn exprIsMacaddr8Column(e: *sql.Expr, cols: []Column) bool {
+    return switch (e.*) {
+        .column => |n| blk: {
+            const i = findColSlice(cols, n) orelse break :blk false;
+            break :blk cols[i].is_macaddr8;
+        },
+        .column_idx => |c| c.idx < cols.len and cols[c.idx].is_macaddr8,
+        else => false,
+    };
+}
+pub fn exprIsMoney(e: *sql.Expr, cols: []Column) bool {
+    return switch (e.*) {
+        .cast => |c| std.ascii.eqlIgnoreCase(c.type_name, "money"),
+        .negate => |x| exprIsMoney(x, cols),
+        .column => |n| blk: {
+            const i = findColSlice(cols, n) orelse break :blk false;
+            break :blk cols[i].is_money;
+        },
+        .column_idx => |c| c.idx < cols.len and cols[c.idx].is_money,
+        else => false,
+    };
+}
+pub fn exprIsNumeric(e: *sql.Expr, cols: []Column) bool {
+    return switch (e.*) {
+        .cast => |c| engine_mod.isNumericTypeName(c.type_name),
+        .negate => |x| exprIsNumeric(x, cols),
+        .column => |n| blk: {
+            const i = findColSlice(cols, n) orelse break :blk false;
+            break :blk cols[i].is_numeric;
+        },
+        .column_idx => |c| c.idx < cols.len and cols[c.idx].is_numeric,
+        else => false,
+    };
+}
+pub fn exprIntBits(e: *sql.Expr, cols: []Column) u8 {
+    return switch (e.*) {
+        .column => |n| blk: {
+            const i = findColSlice(cols, n) orelse break :blk 4;
+            break :blk cols[i].int_bits;
+        },
+        .column_idx => |c| if (c.idx < cols.len) cols[c.idx].int_bits else 4,
+        .cast => |c| engine_mod.intTypeBits(c.type_name),
+        .bitnot => |x| exprIntBits(x, cols),
+        .negate => |x| exprIntBits(x, cols),
+        .int => 4,
+        .binary => |b| @max(exprIntBits(b.lhs, cols), exprIntBits(b.rhs, cols)),
+        else => 4,
+    };
+}
+pub fn gcdLcmTyped(bits: u8, a: i64, b: i64, want_lcm: bool) EngineError!Value {
+    const absu = struct {
+        fn f(v: i64) u64 {
+            return if (v < 0) @as(u64, @intCast(-(v + 1))) + 1 else @intCast(v);
+        }
+    }.f;
+    if (want_lcm and (a == 0 or b == 0)) return .{ .int = 0 };
+    var x = absu(a);
+    var y = absu(b);
+    while (y != 0) {
+        const t = x % y;
+        x = y;
+        y = t;
+    }
+    const limit: u128 = if (bits == 2) 32767 else if (bits == 4) 2147483647 else 9223372036854775807;
+    if (!want_lcm) {
+        if (x > limit) return if (bits == 8) error.BigintOutOfRange else if (bits == 4) error.IntegerOutOfRange else error.SmallintOutOfRange;
+        return .{ .int = @intCast(x) };
+    }
+    const prod: u128 = (@as(u128, absu(a)) / x) * absu(b);
+    if (prod > limit) return if (bits == 8) error.BigintOutOfRange else if (bits == 4) error.IntegerOutOfRange else error.SmallintOutOfRange;
+    return .{ .int = @intCast(prod) };
+}
+
+pub fn inputErrorInfo(alloc: std.mem.Allocator, val: []const u8, typ: []const u8) ?InputErrorInfo {
+    var lbuf: [64]u8 = undefined;
+    const n = @min(typ.len, lbuf.len);
+    const lower = std.ascii.lowerString(lbuf[0..n], typ[0..n]);
+    if (std.mem.startsWith(u8, lower, "reg") or std.mem.startsWith(u8, lower, "to_reg")) {
+        const tk = if (std.mem.startsWith(u8, lower, "to_")) lower[3..] else lower;
+        var plain = val;
+        if (plain.len >= 2 and plain[0] == '"' and plain[plain.len - 1] == '"') plain = plain[1 .. plain.len - 1];
+        if (std.mem.eql(u8, tk, "regclass")) {
+            return .{ .message = std.fmt.allocPrint(alloc, "relation \"{s}\" does not exist", .{val}) catch "relation does not exist", .code = "42P01" };
+        }
+        if (std.mem.eql(u8, tk, "regconfig")) {
+            return .{ .message = std.fmt.allocPrint(alloc, "text search configuration \"{s}\" does not exist", .{val}) catch "text search configuration does not exist", .code = "42704" };
+        }
+        if (std.mem.eql(u8, tk, "regdictionary")) {
+            return .{ .message = std.fmt.allocPrint(alloc, "text search dictionary \"{s}\" does not exist", .{val}) catch "text search dictionary does not exist", .code = "42704" };
+        }
+        if (std.mem.eql(u8, tk, "regnamespace")) {
+            var nb: [256]u8 = undefined;
+            const nl = std.ascii.lowerString(nb[0..@min(plain.len, nb.len)], plain[0..@min(plain.len, nb.len)]);
+            return .{ .message = std.fmt.allocPrint(alloc, "schema \"{s}\" does not exist", .{nl}) catch "schema does not exist", .code = "3F000" };
+        }
+        if (std.mem.eql(u8, tk, "regoper")) {
+            if (std.mem.eql(u8, val, "-")) return .{ .message = tryDup(alloc, "more than one operator named -"), .code = "42725" };
+            return .{ .message = std.fmt.allocPrint(alloc, "operator does not exist: {s}", .{val}) catch "operator does not exist", .code = "42883" };
+        }
+        if (std.mem.eql(u8, tk, "regoperator")) {
+            if (std.mem.indexOfScalar(u8, val, '(') == null) return .{ .message = tryDup(alloc, "expected a left parenthesis"), .code = "22P02" };
+            return .{ .message = std.fmt.allocPrint(alloc, "operator does not exist: {s}", .{val}) catch "operator does not exist", .code = "42883" };
+        }
+        if (std.mem.eql(u8, tk, "regproc")) {
+            return .{ .message = std.fmt.allocPrint(alloc, "function \"{s}\" does not exist", .{val}) catch "function does not exist", .code = "42883" };
+        }
+        if (std.mem.eql(u8, tk, "regprocedure")) {
+            if (std.mem.indexOfScalar(u8, val, '(') != null and std.mem.indexOfScalar(u8, val, ')') == null) return .{ .message = tryDup(alloc, "expected a right parenthesis"), .code = "22P02" };
+            return .{ .message = std.fmt.allocPrint(alloc, "function \"{s}\" does not exist", .{val}) catch "function does not exist", .code = "42883" };
+        }
+        if (std.mem.eql(u8, tk, "regrole")) {
+            return .{ .message = std.fmt.allocPrint(alloc, "role \"{s}\" does not exist", .{plain}) catch "role does not exist", .code = "42704" };
+        }
+        if (std.mem.eql(u8, tk, "regtype")) {
+            return .{ .message = std.fmt.allocPrint(alloc, "type \"{s}\" does not exist", .{val}) catch "type does not exist", .code = "42704" };
+        }
+        if (std.mem.eql(u8, tk, "regcollation")) {
+            return .{ .message = std.fmt.allocPrint(alloc, "collation \"{s}\" does not exist", .{val}) catch "collation does not exist", .code = "42704" };
+        }
+    }
+    if (std.mem.eql(u8, lower, "xid") or std.mem.eql(u8, lower, "xid8")) {
+        const bits: u8 = if (std.mem.eql(u8, lower, "xid")) 32 else 64;
+        return switch (parseXidText(val, bits)) {
+            .value => null,
+            .invalid => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type {s}: \"{s}\"", .{ lower, val }) catch "invalid input", .code = "22P02" },
+            .out_of_range => .{ .message = std.fmt.allocPrint(alloc, "value \"{s}\" is out of range for type {s}", .{ val, lower }) catch "out of range", .code = "22003" },
+        };
+    }
+    if (std.mem.eql(u8, lower, "pg_snapshot") or std.mem.eql(u8, lower, "txid_snapshot")) {
+        _ = canonSnapshot(alloc, val) catch return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type pg_snapshot: \"{s}\"", .{val}) catch "invalid input", .code = "22P02" };
+        return null;
+    }
+    if (std.mem.startsWith(u8, lower, "bool")) {
+        if (parseBoolInput(val) != null) return null;
+        return .{
+            .message = std.fmt.allocPrint(alloc, "invalid input syntax for type boolean: \"{s}\"", .{val}) catch "invalid input syntax for type boolean",
+            .code = "22P02",
+        };
+    }
+    if (std.mem.startsWith(u8, lower, "char") or std.mem.startsWith(u8, lower, "varchar")) {
+        const max = typeCharLen(typ) orelse 0;
+        const trimmed = std.mem.trimEnd(u8, val, " ");
+        if (max == 0 or trimmed.len <= max) return null;
+        const kind = if (std.mem.startsWith(u8, lower, "varchar")) "character varying" else "character";
+        return .{
+            .message = std.fmt.allocPrint(alloc, "value too long for type {s}({d})", .{ kind, max }) catch "value too long",
+            .code = "22001",
+        };
+    }
+    if (std.mem.startsWith(u8, lower, "oidvector")) {
+        var it = std.mem.tokenizeAny(u8, val, " \t\r\n");
+        while (it.next()) |tok| {
+            switch (parseOidText(tok)) {
+                .value => {},
+                .invalid => {
+                    var bad = tok;
+                    while (bad.len > 0 and std.ascii.isDigit(bad[0])) bad = bad[1..];
+                    if (bad.len == 0) bad = tok;
+                    return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type oid: \"{s}\"", .{bad}) catch "invalid input syntax for type oid", .code = "22P02" };
+                },
+                .out_of_range => return .{ .message = std.fmt.allocPrint(alloc, "value \"{s}\" is out of range for type oid", .{tok}) catch "out of range for type oid", .code = "22003" },
+            }
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, lower, "point")) {
+        if (parsePoint(val) != null) return null;
+        if (findFloatOverflow(val)) |tok| return .{ .message = std.fmt.allocPrint(alloc, "\"{s}\" is out of range for type double precision", .{tok}) catch "out of range", .code = "22003" };
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type point: \"{s}\"", .{val}) catch "invalid input syntax for type point", .code = "22P02" };
+    }
+    if (std.mem.eql(u8, lower, "circle")) {
+        return switch (parseCircle(val)) {
+            .circle => null,
+            .bad_syntax, .negative_radius => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type circle: \"{s}\"", .{val}) catch "invalid input syntax for type circle", .code = "22P02" },
+            .overflow => |tok| .{ .message = std.fmt.allocPrint(alloc, "\"{s}\" is out of range for type double precision", .{tok}) catch "out of range", .code = "22003" },
+        };
+    }
+    if (std.mem.eql(u8, lower, "line")) {
+        return switch (parseLine(val)) {
+            .line => null,
+            .bad_syntax => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type line: \"{s}\"", .{val}) catch "invalid input syntax for type line", .code = "22P02" },
+            .ab_zero => .{ .message = "invalid line specification: A and B cannot both be zero", .code = "22P02" },
+            .same_points => .{ .message = "invalid line specification: must be two distinct points", .code = "22P02" },
+            .overflow => |tok| .{ .message = std.fmt.allocPrint(alloc, "\"{s}\" is out of range for type double precision", .{tok}) catch "out of range for type double precision", .code = "22003" },
+        };
+    }
+    if (std.mem.eql(u8, lower, "path")) {
+        if (parsePath(val) != null) return null;
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type path: \"{s}\"", .{val}) catch "invalid input syntax for type path", .code = "22P02" };
+    }
+    if (std.mem.eql(u8, lower, "tid")) {
+        if (parseTidText(val) != null) return null;
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type tid: \"{s}\"", .{val}) catch "invalid input syntax for type tid", .code = "22P02" };
+    }
+    if (std.mem.eql(u8, lower, "timetz") or std.mem.indexOf(u8, lower, "with time zone") != null) {
+        return switch (parseTimetzText(val, 6)) {
+            .ok => null,
+            .invalid => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type time with time zone: \"{s}\"", .{val}) catch "invalid input syntax for type time with time zone", .code = "22007" },
+            .out_of_range => .{ .message = std.fmt.allocPrint(alloc, "date/time field value out of range: \"{s}\"", .{val}) catch "date/time field value out of range", .code = "22008" },
+        };
+    }
+    if (std.mem.eql(u8, lower, "time") or std.mem.startsWith(u8, lower, "time ")) {
+        return switch (parseTimeRaw(val, 6)) {
+            .us => null,
+            .invalid => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type time: \"{s}\"", .{val}) catch "invalid input syntax for type time", .code = "22007" },
+            .out_of_range => .{ .message = std.fmt.allocPrint(alloc, "date/time field value out of range: \"{s}\"", .{val}) catch "date/time field value out of range", .code = "22008" },
+        };
+    }
+    if (std.mem.eql(u8, lower, "lseg")) {
+        if (parseLseg(val) != null) return null;
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type lseg: \"{s}\"", .{val}) catch "invalid input syntax for type lseg", .code = "22P02" };
+    }
+    if (std.mem.eql(u8, lower, "jsonb") or std.mem.eql(u8, lower, "json")) {
+        var i: usize = 0;
+        if (json.parseValue(alloc, val, &i, null, std.mem.eql(u8, lower, "jsonb"))) |_| {
+            return .{ .message = "invalid input syntax for type json", .code = "22P02" };
+        }
+        json.skipWs(val, &i);
+        if (i != val.len) return .{ .message = "invalid input syntax for type json", .code = "22P02" };
+        return null;
+    }
+    if (std.mem.eql(u8, lower, "pg_lsn")) {
+        if (parsePgLsn(val) != null) return null;
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type pg_lsn: \"{s}\"", .{val}) catch "invalid input syntax for type pg_lsn", .code = "22P02" };
+    }
+    if (std.mem.eql(u8, lower, "uuid")) {
+        if (parseUuid(val) != null) return null;
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type uuid: \"{s}\"", .{val}) catch "invalid input syntax for type uuid", .code = "22P02" };
+    }
+    if (std.mem.eql(u8, lower, "money")) {
+        return switch (parseMoney(val)) {
+            .cents => null,
+            .invalid => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type money: \"{s}\"", .{val}) catch "invalid input syntax for type money", .code = "22P02" },
+            .out_of_range => .{ .message = std.fmt.allocPrint(alloc, "value \"{s}\" is out of range for type money", .{val}) catch "value out of range for type money", .code = "22003" },
+        };
+    }
+    if (std.mem.eql(u8, lower, "macaddr8")) {
+        if (parseMacaddr8(val) != null) return null;
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type macaddr8: \"{s}\"", .{val}) catch "invalid input syntax for type macaddr8", .code = "22P02" };
+    }
+    if (std.mem.eql(u8, lower, "macaddr")) {
+        if (parseMacaddr(val) != null) return null;
+        return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type macaddr: \"{s}\"", .{val}) catch "invalid input syntax for type macaddr", .code = "22P02" };
+    }
+    if (std.mem.startsWith(u8, lower, "oid")) {
+        return switch (parseOidText(val)) {
+            .value => null,
+            .invalid => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type oid: \"{s}\"", .{val}) catch "invalid input syntax for type oid", .code = "22P02" },
+            .out_of_range => .{ .message = std.fmt.allocPrint(alloc, "value \"{s}\" is out of range for type oid", .{val}) catch "out of range for type oid", .code = "22003" },
+        };
+    }
+    if (std.mem.startsWith(u8, lower, "int2vector")) {
+        var it = std.mem.tokenizeAny(u8, val, " \t\r\n");
+        while (it.next()) |tok| switch (parseTypedInt(tok, 2)) {
+            .value => {},
+            .invalid => return .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type smallint: \"{s}\"", .{tok}) catch "invalid input syntax", .code = "22P02" },
+            .out_of_range => return .{ .message = std.fmt.allocPrint(alloc, "value \"{s}\" is out of range for type smallint", .{tok}) catch "out of range", .code = "22003" },
+        };
+        return null;
+    }
+    if (std.mem.startsWith(u8, lower, "int2") or std.mem.startsWith(u8, lower, "int4") or std.mem.startsWith(u8, lower, "int8")) {
+        const bits: u8 = if (std.mem.startsWith(u8, lower, "int2")) 2 else if (std.mem.startsWith(u8, lower, "int4")) 4 else 8;
+        const tname = if (bits == 2) "smallint" else if (bits == 4) "integer" else "bigint";
+        return switch (parseTypedInt(val, bits)) {
+            .value => null,
+            .invalid => .{ .message = std.fmt.allocPrint(alloc, "invalid input syntax for type {s}: \"{s}\"", .{ tname, val }) catch "invalid input syntax", .code = "22P02" },
+            .out_of_range => .{ .message = std.fmt.allocPrint(alloc, "value \"{s}\" is out of range for type {s}", .{ val, tname }) catch "out of range", .code = "22003" },
+        };
+    }
+    return null;
+}
+pub const month_names_full = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+pub const month_names_abbr = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+pub fn pgToCharDate(alloc: std.mem.Allocator, txt: []const u8, fmt: []const u8) EngineError![]const u8 {
+    const p = dateParts(txt);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < fmt.len) {
+        if (fmt[i] == '"') {
+            i += 1;
+            while (i < fmt.len and fmt[i] != '"') : (i += 1) try out.append(alloc, fmt[i]);
+            if (i < fmt.len) i += 1;
+            continue;
+        }
+        const rest = fmt[i..];
+        const tok = struct {
+            fn hit(s: []const u8, w: []const u8) bool {
+                return std.ascii.startsWithIgnoreCase(s, w);
+            }
+        };
+        if (tok.hit(rest, "YYYY")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>4}", .{p[0]}));
+            i += 4;
+        } else if (tok.hit(rest, "YYY")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>3}", .{p[0] % 1000}));
+            i += 3;
+        } else if (tok.hit(rest, "YY")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>2}", .{p[0] % 100}));
+            i += 2;
+        } else if (tok.hit(rest, "MM")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>2}", .{p[1]}));
+            i += 2;
+        } else if (tok.hit(rest, "DD")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>2}", .{p[2]}));
+            i += 2;
+        } else if (tok.hit(rest, "HH24")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>2}", .{p[3]}));
+            i += 4;
+        } else if (tok.hit(rest, "HH12") or tok.hit(rest, "HH")) {
+            const h = p[3] % 12;
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>2}", .{if (h == 0) 12 else h}));
+            i += if (tok.hit(rest, "HH12")) 4 else 2;
+        } else if (tok.hit(rest, "MI")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>2}", .{p[4]}));
+            i += 2;
+        } else if (tok.hit(rest, "SS")) {
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d:0>2}", .{p[5]}));
+            i += 2;
+        } else if (tok.hit(rest, "Month")) {
+            const m = if (p[1] >= 1 and p[1] <= 12) month_names_full[p[1] - 1] else "";
+            try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{s}", .{m}));
+            const w = if (m.len < 9) 9 else m.len;
+            var k = m.len;
+            while (k < w) : (k += 1) try out.append(alloc, ' ');
+            i += 5;
+        } else if (tok.hit(rest, "MONTH")) {
+            const m = if (p[1] >= 1 and p[1] <= 12) month_names_full[p[1] - 1] else "";
+            for (m) |c| try out.append(alloc, std.ascii.toUpper(c));
+            i += 5;
+        } else if (tok.hit(rest, "month")) {
+            const m = if (p[1] >= 1 and p[1] <= 12) month_names_full[p[1] - 1] else "";
+            for (m) |c| try out.append(alloc, std.ascii.toLower(c));
+            i += 5;
+        } else if (tok.hit(rest, "Mon")) {
+            if (p[1] >= 1 and p[1] <= 12) try out.appendSlice(alloc, month_names_abbr[p[1] - 1]);
+            i += 3;
+        } else if (tok.hit(rest, "MON")) {
+            if (p[1] >= 1 and p[1] <= 12) for (month_names_abbr[p[1] - 1]) |c| try out.append(alloc, std.ascii.toUpper(c));
+            i += 3;
+        } else if (tok.hit(rest, "mon")) {
+            if (p[1] >= 1 and p[1] <= 12) for (month_names_abbr[p[1] - 1]) |c| try out.append(alloc, std.ascii.toLower(c));
+            i += 3;
+        } else {
+            try out.append(alloc, fmt[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+pub fn pgToChar(alloc: std.mem.Allocator, value: Value, fmt: []const u8) EngineError![]const u8 {
+    var neg = false;
+    var mag: u64 = 0;
+    switch (value) {
+        .int => |x| {
+            neg = x < 0;
+            mag = if (x < 0) @as(u64, @intCast(-(x + 1))) + 1 else @intCast(x);
+        },
+        .float => |f| {
+            neg = f < 0;
+            mag = @intFromFloat(@abs(@round(f)));
+        },
+        else => return error.SyntaxError,
+    }
+    if (std.mem.eql(u8, fmt, "FMRN")) return pgRoman(alloc, mag);
+    if (std.mem.indexOf(u8, fmt, "EEEE") != null or std.mem.indexOf(u8, fmt, "eeee") != null) {
+        const s = try std.fmt.allocPrint(alloc, "{d}", .{mag});
+        const exp: i32 = @intCast(s.len - 1);
+        const lead = s[0];
+        const rest = if (s.len > 1) s[1..] else "0";
+        const frac = if (rest.len > 2) rest[0..2] else rest;
+        return std.fmt.allocPrint(alloc, "{s}{c}.{s}e{s}{d:0>2}", .{ if (neg) "-" else " ", lead, frac, if (exp >= 0) "+" else "-", @abs(exp) });
+    }
+    if (std.mem.indexOfScalar(u8, fmt, 'V')) |vp| {
+        var zeros: usize = 0;
+        for (fmt[vp + 1 ..]) |c| if (c == '9' or c == '0') {
+            zeros += 1;
+        };
+        var mul: u64 = 1;
+        var z: usize = 0;
+        while (z < zeros) : (z += 1) mul *= 10;
+        const v = mag * mul;
+        const before = digitsBefore(fmt);
+        const width = before + zeros;
+        const body = try std.fmt.allocPrint(alloc, "{d}", .{v});
+        var out = try alloc.alloc(u8, width + 1);
+        out[0] = if (neg) '-' else ' ';
+        @memset(out[1..], ' ');
+        const start = 1 + (if (body.len < width) width - body.len else 0);
+        if (start + body.len <= out.len) @memcpy(out[start .. start + body.len], body);
+        return out;
+    }
+    if (std.mem.indexOfScalar(u8, fmt, '"') != null) return pgToCharLiteral(alloc, mag, neg, fmt);
+    if (std.mem.startsWith(u8, fmt, "S 9")) return pgToCharSpaced(alloc, mag, neg, fmt);
+    if (std.mem.indexOf(u8, fmt, "SG") != null) return pgToCharSG(alloc, mag, neg, fmt);
+    const fm = std.mem.indexOf(u8, fmt, "FM") != null;
+    const pr = std.mem.endsWith(u8, fmt, "PR");
+    const th = std.mem.indexOf(u8, fmt, "TH") != null or std.mem.indexOf(u8, fmt, "th") != null;
+    const mi = std.mem.startsWith(u8, fmt, "MI");
+    const pl = std.mem.endsWith(u8, fmt, "PL");
+    const s_lead = (std.mem.startsWith(u8, fmt, "S") and !std.mem.startsWith(u8, fmt, "SG")) or std.mem.startsWith(u8, fmt, "FMS");
+    const s_trail = std.mem.endsWith(u8, fmt, "S");
+    const zero_pad = blk: {
+        for (fmt) |c| {
+            if (c == '9') break :blk false;
+            if (c == '0') break :blk true;
+        }
+        break :blk false;
+    };
+    const dec_pos = std.mem.indexOfScalar(u8, fmt, '.') orelse std.mem.indexOfScalar(u8, fmt, 'D');
+    const before = digitsBefore(fmt);
+    const after: usize = if (dec_pos) |dp| blk: {
+        var n: usize = 0;
+        for (fmt[dp + 1 ..]) |c| if (c == '9' or c == '0') {
+            n += 1;
+        };
+        break :blk n;
+    } else 0;
+    const group = blk: {
+        const end = dec_pos orelse fmt.len;
+        for (fmt[0..end]) |c| if (c == ',' or c == 'G') break :blk true;
+        break :blk false;
+    };
+    const frac_group = blk: {
+        if (dec_pos) |dp| {
+            for (fmt[dp + 1 ..]) |c| if (c == ',' or c == 'G') break :blk true;
+        }
+        break :blk false;
+    };
+    const frac_zero = blk: {
+        if (dec_pos) |dp| {
+            for (fmt[dp + 1 ..]) |c| if (c == '0') break :blk true;
+        }
+        break :blk false;
+    };
+    const ds = try std.fmt.allocPrint(alloc, "{d}", .{mag});
+    var grouped = std.ArrayList(u8).empty;
+    defer grouped.deinit(alloc);
+    var i: usize = 0;
+    while (i < ds.len) : (i += 1) {
+        if (group and i > 0 and (ds.len - i) % 3 == 0) try grouped.append(alloc, ',');
+        try grouped.append(alloc, ds[i]);
+    }
+    const base_width = before + (if (group and before > 3) (before - 1) / 3 else 0) + @as(usize, if (!fm) 1 else 0);
+    var frac = std.ArrayList(u8).empty;
+    defer frac.deinit(alloc);
+    if (after > 0 and (!fm or frac_zero)) {
+        var k: usize = 0;
+        while (k < after) : (k += 1) {
+            if (frac_group and k > 0 and k % 3 == 0) try frac.append(alloc, ',');
+            try frac.append(alloc, '0');
+        }
+    }
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(alloc);
+    try raw.appendSlice(alloc, grouped.items);
+    if (after > 0) {
+        try raw.append(alloc, '.');
+        try raw.appendSlice(alloc, frac.items);
+    }
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    if (pr) {
+        if (neg) {
+            if (!fm) {
+                var p: usize = 0;
+                while (p + grouped.items.len + 2 < base_width + 1) : (p += 1) try out.append(alloc, ' ');
+            }
+            try out.append(alloc, '<');
+            try out.appendSlice(alloc, raw.items);
+            try out.append(alloc, '>');
+        } else {
+            if (!fm) {
+                var p: usize = 0;
+                while (p + grouped.items.len + 1 < base_width + 1) : (p += 1) try out.append(alloc, ' ');
+            }
+            try out.appendSlice(alloc, raw.items);
+            if (!th) try out.append(alloc, ' ');
+        }
+    } else if (s_lead) {
+        if (!fm) {
+            if (zero_pad) {
+                try out.append(alloc, if (neg) '-' else '+');
+                var p: usize = 1;
+                while (p + grouped.items.len < base_width) : (p += 1) try out.append(alloc, '0');
+            } else {
+                var p: usize = 0;
+                while (p + grouped.items.len + 1 < base_width) : (p += 1) try out.append(alloc, ' ');
+                try out.append(alloc, if (neg) '-' else '+');
+            }
+        } else try out.append(alloc, if (neg) '-' else '+');
+        try out.appendSlice(alloc, raw.items);
+    } else if (mi) {
+        if (!neg) {
+            if (!fm) {
+                var p: usize = 0;
+                while (p + grouped.items.len < base_width) : (p += 1) try out.append(alloc, ' ');
+            }
+            try out.appendSlice(alloc, raw.items);
+        } else {
+            try out.append(alloc, '-');
+            try out.appendSlice(alloc, raw.items);
+        }
+    } else if (s_trail) {
+        if (!fm) {
+            var p: usize = 0;
+            while (p + grouped.items.len + 1 < base_width) : (p += 1) try out.append(alloc, ' ');
+        }
+        try out.appendSlice(alloc, raw.items);
+        try out.append(alloc, if (neg) '-' else '+');
+    } else if (pl) {
+        if (!fm and !neg) {
+            var p: usize = 0;
+            while (p + grouped.items.len + 1 < base_width + 1) : (p += 1) try out.append(alloc, ' ');
+        }
+        if (neg) {
+            try out.append(alloc, '-');
+            try out.appendSlice(alloc, raw.items);
+            try out.append(alloc, ' ');
+        } else {
+            try out.appendSlice(alloc, raw.items);
+            try out.append(alloc, '+');
+        }
+    } else {
+        if (!fm) {
+            var p: usize = 0;
+            if (zero_pad and base_width > grouped.items.len) {
+                try out.append(alloc, ' ');
+                p = 1;
+            }
+            while (p + grouped.items.len < base_width) : (p += 1) try out.append(alloc, if (zero_pad) '0' else ' ');
+            if (neg) {
+                if (out.items.len > 0 and out.items[0] == ' ') out.items[0] = '-' else try out.append(alloc, '-');
+            }
+        } else {
+            if (zero_pad) {
+                if (neg) try out.append(alloc, '-');
+                var p: usize = 0;
+                while (p + grouped.items.len < before) : (p += 1) try out.append(alloc, '0');
+            } else if (neg) try out.append(alloc, '-');
+        }
+        try out.appendSlice(alloc, raw.items);
+    }
+    if (th) {
+        const suf: []const u8 = ordinalSuffix(mag, std.mem.indexOf(u8, fmt, "th") != null);
+        if (!(neg and pr)) try out.appendSlice(alloc, suf);
+    }
+    if (std.mem.indexOfScalar(u8, fmt, 'L') != null and !std.mem.endsWith(u8, fmt, "PL")) {
+        var with_cur = std.ArrayList(u8).empty;
+        try with_cur.append(alloc, ' ');
+        try with_cur.appendSlice(alloc, out.items);
+        return with_cur.toOwnedSlice(alloc);
+    }
+    return out.toOwnedSlice(alloc);
 }

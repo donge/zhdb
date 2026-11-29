@@ -357,13 +357,26 @@ PG18_JOBS=4 ./test/pg18/run.sh
 | `engine/functions.zig` | 1,958 | `scalarFunc`、`evalCall`、`srfEval`、标量函数分发 |
 | `engine/select.zig` | 1,455 | `execSelect`/`execSimple`/applyTail/聚合/窗口 |
 
+后续按“每文件 5,000–6,000 行”重组，把剩余 Engine 方法按运行时分块：
+
+| 文件 | 行数 | 内容 |
+|---|---:|---|
+| `engine.zig` | 5,655 | 共享类型、Engine 字段、方法别名、顶层 dispatch |
+| `engine/runtime.zig` | 4,367 | 初始化、表/列存储、事务视图、临时对象 |
+| `engine/ddl.zig` | 4,192 | CREATE/DROP/ALTER、索引、约束、raw DDL |
+| `engine/catalog.zig` | 4,021 | catalog、角色/ACL、pg_get_*、系统视图 |
+| `engine/join.zig` | 4,307 | JOIN 规划/执行、fanout、连接统计 |
+| `engine/query.zig` | 5,052 | 选择率、子查询、表达式辅助、WHERE/OR |
+
 结果：
 
 ```text
-engine.zig      36,239 → 28,068
-engine/*.zig            8,476
-核心 src 合计          48,999（含子目录）
+engine.zig      36,239 → 5,655
+6 个主文件       28,594
+核心 src 合计          49,692（含子目录）
 ```
+
+所有主文件均 ≤ 6,000 行；另外保留 plan/analyze/dml/txn/functions/values 等领域模块。
 
 注意：拆分不会减少总代码量；方法别名和新模块 import 会带来少量增量。
 CI 的行数预算已改为递归统计 `src/**/*.zig`。
