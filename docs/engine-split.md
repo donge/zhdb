@@ -355,13 +355,14 @@ PG18_JOBS=4 ./test/pg18/run.sh
 | `engine/primitives.zig` | 459 | 列查找、绑定、key/行渲染等基础工具 |
 | `engine/values.zig` | 1,381 | coerce/cast/applyBinary、LIKE/正则、money、format |
 | `engine/functions.zig` | 1,958 | `scalarFunc`、`evalCall`、`srfEval`、标量函数分发 |
+| `engine/select.zig` | 1,455 | `execSelect`/`execSimple`/applyTail/聚合/窗口 |
 
 结果：
 
 ```text
-engine.zig      36,239 → 29,433
-engine/*.zig            6,884
-核心 src 合计          48,909（含子目录）
+engine.zig      36,239 → 28,068
+engine/*.zig            8,476
+核心 src 合计          48,999（含子目录）
 ```
 
 注意：拆分不会减少总代码量；方法别名和新模块 import 会带来少量增量。
