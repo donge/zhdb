@@ -352,14 +352,15 @@ PG18_JOBS=4 ./test/pg18/run.sh
 | `engine/analyze.zig` | 746 | `execAnalyze`、统计收集 |
 | `engine/dml.zig` | 1,276 | INSERT/UPDATE/DELETE/COPY/触发器/约束检查 |
 | `engine/txn.zig` | 839 | savepoint、GC、vacuum、compaction、WAL/cost 持久化 |
-| `engine/primitives.zig` | 457 | 列查找、绑定、key/行渲染等基础工具 |
+| `engine/primitives.zig` | 459 | 列查找、绑定、key/行渲染等基础工具 |
+| `engine/values.zig` | 1,381 | coerce/cast/applyBinary、LIKE/正则、money、format |
 
 结果：
 
 ```text
-engine.zig      36,239 → 32,538
-engine/*.zig            3,835
-核心 src 合计          48,674（含子目录）
+engine.zig      36,239 → 31,258
+engine/*.zig            4,926
+核心 src 合计          48,776（含子目录）
 ```
 
 注意：拆分不会减少总代码量；方法别名和新模块 import 会带来少量增量。
