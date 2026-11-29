@@ -354,13 +354,14 @@ PG18_JOBS=4 ./test/pg18/run.sh
 | `engine/txn.zig` | 839 | savepoint、GC、vacuum、compaction、WAL/cost 持久化 |
 | `engine/primitives.zig` | 459 | 列查找、绑定、key/行渲染等基础工具 |
 | `engine/values.zig` | 1,381 | coerce/cast/applyBinary、LIKE/正则、money、format |
+| `engine/functions.zig` | 1,958 | `scalarFunc`、`evalCall`、`srfEval`、标量函数分发 |
 
 结果：
 
 ```text
-engine.zig      36,239 → 31,258
-engine/*.zig            4,926
-核心 src 合计          48,776（含子目录）
+engine.zig      36,239 → 29,433
+engine/*.zig            6,884
+核心 src 合计          48,909（含子目录）
 ```
 
 注意：拆分不会减少总代码量；方法别名和新模块 import 会带来少量增量。
