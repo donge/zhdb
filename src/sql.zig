@@ -4500,7 +4500,10 @@ pub const Parser = struct {
                 }
                 if (self.eatKw("join")) {
                     var jt = try self.expectIdent();
-                    if (self.eatSym(.dot)) jt = try self.expectIdent();
+                    if (self.eatSym(.dot)) {
+                        const jp = try self.expectIdent();
+                        jt = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ jt, jp });
+                    }
                     var jalias: ?[]const u8 = null;
                     if (self.eatKw("as")) {
                         jalias = try self.expectIdent();
@@ -4571,7 +4574,10 @@ pub const Parser = struct {
                         }
                         if (!self.eatKw("join")) break;
                         var jt2 = try self.expectIdent();
-                        if (self.eatSym(.dot)) jt2 = try self.expectIdent();
+                        if (self.eatSym(.dot)) {
+                            const jp2 = try self.expectIdent();
+                            jt2 = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ jt2, jp2 });
+                        }
                         var jailas2: ?[]const u8 = null;
                         if (self.eatKw("as")) {
                             jailas2 = try self.expectIdent();

@@ -4325,15 +4325,24 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
         .{ .name = "column_default", .type_name = "text" },        .{ .name = "is_nullable", .type_name = "text" },
         .{ .name = "data_type", .type_name = "text" },             .{ .name = "udt_name", .type_name = "text" },
         .{ .name = "character_maximum_length", .type_name = "int" }, .{ .name = "numeric_precision", .type_name = "int" },
-        .{ .name = "numeric_scale", .type_name = "int" },
+        .{ .name = "numeric_scale", .type_name = "int" }, .{ .name = "table_catalog", .type_name = "text" },
+        .{ .name = "numeric_precision_radix", .type_name = "int" },
+        .{ .name = "datetime_precision", .type_name = "int" }, .{ .name = "identity_increment", .type_name = "text" },
     };
     const defs_schemata = [_]sql.ColumnDef{
         .{ .name = "catalog_name", .type_name = "text" }, .{ .name = "schema_name", .type_name = "text" }, .{ .name = "schema_owner", .type_name = "text" },
     };
     const defs_cons = [_]sql.ColumnDef{
-        .{ .name = "constraint_schema", .type_name = "text" }, .{ .name = "constraint_name", .type_name = "text" },
-        .{ .name = "table_schema", .type_name = "text" },      .{ .name = "table_name", .type_name = "text" },
+        .{ .name = "constraint_catalog", .type_name = "text" }, .{ .name = "constraint_schema", .type_name = "text" },
+        .{ .name = "constraint_name", .type_name = "text" },    .{ .name = "table_catalog", .type_name = "text" },
+        .{ .name = "table_schema", .type_name = "text" },       .{ .name = "table_name", .type_name = "text" },
         .{ .name = "constraint_type", .type_name = "text" },
+    };
+    const defs_ccu = [_]sql.ColumnDef{
+        .{ .name = "constraint_catalog", .type_name = "text" }, .{ .name = "constraint_schema", .type_name = "text" },
+        .{ .name = "constraint_name", .type_name = "text" },    .{ .name = "table_catalog", .type_name = "text" },
+        .{ .name = "table_schema", .type_name = "text" },       .{ .name = "table_name", .type_name = "text" },
+        .{ .name = "column_name", .type_name = "text" },
     };
     const defs_kcu = [_]sql.ColumnDef{
         .{ .name = "table_schema", .type_name = "text" }, .{ .name = "table_name", .type_name = "text" },
@@ -4342,7 +4351,7 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
     const defs_stats = [_]sql.ColumnDef{
         .{ .name = "table_schema", .type_name = "text" }, .{ .name = "table_name", .type_name = "text" }, .{ .name = "index_name", .type_name = "text" },
     };
-    const defs: ?[]const sql.ColumnDef = if (std.mem.eql(u8, base, "tables")) &defs_tables else if (std.mem.eql(u8, base, "columns")) &defs_columns else if (std.mem.eql(u8, base, "schemata")) &defs_schemata else if (std.mem.eql(u8, base, "table_constraints")) &defs_cons else if (std.mem.eql(u8, base, "key_column_usage")) &defs_kcu else if (std.mem.eql(u8, base, "statistics")) &defs_stats else null;
+    const defs: ?[]const sql.ColumnDef = if (std.mem.eql(u8, base, "tables")) &defs_tables else if (std.mem.eql(u8, base, "columns")) &defs_columns else if (std.mem.eql(u8, base, "schemata")) &defs_schemata else if (std.mem.eql(u8, base, "table_constraints")) &defs_cons else if (std.mem.eql(u8, base, "key_column_usage")) &defs_kcu else if (std.mem.eql(u8, base, "statistics")) &defs_stats else if (std.mem.eql(u8, base, "constraint_column_usage")) &defs_ccu else null;
     const dd = defs orelse return null;
     const t = Table.create(self.gpa, name, dd) catch return null;
     if (std.mem.eql(u8, base, "tables") or std.mem.eql(u8, base, "columns")) {
@@ -4357,7 +4366,7 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
             } else {
                 for (tt.cols, 0..) |c, ci| {
                     const tn = if (c.type_name.len > 0) c.type_name else engine_mod.typeName(c.ty);
-                    _ = engine_mod.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = c.name }, .{ .int = @intCast(ci + 1) }, if (c.default_text.len > 0) .{ .text = c.default_text } else .null, .{ .text = if (c.not_null) "NO" else "YES" }, .{ .text = tn }, .{ .text = tn }, if (c.max_len > 0) .{ .int = c.max_len } else .null, .null, .null }) catch continue;
+                    _ = engine_mod.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = c.name }, .{ .int = @intCast(ci + 1) }, if (c.default_text.len > 0) .{ .text = c.default_text } else .null, .{ .text = if (c.not_null) "NO" else "YES" }, .{ .text = tn }, .{ .text = tn }, if (c.max_len > 0) .{ .int = c.max_len } else .null, .null, .null, .{ .text = "postgres" } }) catch continue;
                 }
             }
         }

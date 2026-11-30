@@ -1286,12 +1286,13 @@ pub fn execJoinImpl(
     self: *Engine,
     alloc: std.mem.Allocator,
     sel: *sql.Select,
-    j: sql.Join,
+    j_in: sql.Join,
     finalize: bool,
     lfilt: ?*sql.Expr,
     rfilt: ?*sql.Expr,
     lquals: ?[]const engine_mod.ChainQual,
 ) EngineError!Result {
+    var j = j_in;
     if (std.c.getenv("ZHDB_DBG_JOIN2") != null) std.debug.print("[join] enter table={s} on={any} left={}\n", .{ j.table, j.on.*, j.left });
     const lname = switch (sel.from.?) {
         .table => |n| self.resolveTableName(n),
@@ -1303,6 +1304,10 @@ pub fn execJoinImpl(
     self.ensureRowsMaterialized(j.table);
     self.noteScan(lname);
     self.noteScan(j.table);
+    // For a LEFT JOIN with an empty right side, every left row is emitted with
+    // NULLs regardless of the ON condition. Skip unsupported extra predicates
+    // (e.g. correlated scalar subqueries) instead of failing the whole join.
+    if (j.left and !j.right and rt.rows.items.len == 0) j.extra_eqs = &.{};
     if (j.on.* != .binary) return error.UnsupportedJoin;
     if (j.on.binary.op != .eq) return self.execRangeJoin(alloc, sel, j);
     if (finalize and !j.left and !j.right) {
