@@ -3185,13 +3185,17 @@ pub fn refreshCatalog(self: *Engine) void {
     };
     const defs_cl = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },           .{ .name = "relname", .type_name = "text" },    .{ .name = "relnamespace", .type_name = "int" },  .{ .name = "relkind", .type_name = "text" },
-        .{ .name = "relowner", .type_name = "text" },     .{ .name = "relfilenode", .type_name = "int" }, .{ .name = "reltoastrelid", .type_name = "int" }, .{ .name = "relhassubclass", .type_name = "bool" },
+        .{ .name = "relowner", .type_name = "int" },     .{ .name = "relfilenode", .type_name = "int" }, .{ .name = "reltoastrelid", .type_name = "int" }, .{ .name = "relhassubclass", .type_name = "bool" },
         .{ .name = "reltuples", .type_name = "int" },     .{ .name = "reloftype", .type_name = "text" },  .{ .name = "relacl", .type_name = "text" },       .{ .name = "reloptions", .type_name = "text" },
         .{ .name = "relreplident", .type_name = "text" }, .{ .name = "relam", .type_name = "int" },
         .{ .name = "relpersistence", .type_name = "text" }, .{ .name = "relhasindex", .type_name = "bool" }, .{ .name = "relchecks", .type_name = "int" },
         .{ .name = "relhasrules", .type_name = "bool" },   .{ .name = "relhastriggers", .type_name = "bool" }, .{ .name = "relrowsecurity", .type_name = "bool" },
         .{ .name = "relforcerowsecurity", .type_name = "bool" }, .{ .name = "relispartition", .type_name = "bool" }, .{ .name = "reltablespace", .type_name = "int" },
         .{ .name = "relpartbound", .type_name = "text" },
+        .{ .name = "reltype", .type_name = "int" },        .{ .name = "relpages", .type_name = "int" },
+        .{ .name = "relallvisible", .type_name = "int" },  .{ .name = "relallfrozen", .type_name = "int" },
+        .{ .name = "relfrozenxid", .type_name = "int" },   .{ .name = "relminmxid", .type_name = "int" },
+        .{ .name = "relispopulated", .type_name = "bool" },
     };
     const defs_idx = [_]sql.ColumnDef{
         .{ .name = "indexrelid", .type_name = "int" },      .{ .name = "indrelid", .type_name = "int" },
@@ -3457,10 +3461,14 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .oid = 2606, .name = "pg_constraint", .pk = true },           .{ .oid = 2608, .name = "pg_depend", .pk = false },
         .{ .oid = 1214, .name = "pg_shdepend", .pk = false },            .{ .oid = 2605, .name = "pg_cast", .pk = true },
         .{ .oid = 2617, .name = "pg_operator", .pk = true },             .{ .oid = 3079, .name = "pg_extension", .pk = true },
-        .{ .oid = 1213, .name = "pg_tablespace", .pk = true },
+        .{ .oid = 1213, .name = "pg_tablespace", .pk = true },           .{ .oid = 2615, .name = "pg_namespace", .pk = true },
+        .{ .oid = 1247, .name = "pg_type", .pk = true },                 .{ .oid = 1255, .name = "pg_proc", .pk = true },
+        .{ .oid = 2601, .name = "pg_am", .pk = true },                   .{ .oid = 2610, .name = "pg_index", .pk = true },
+        .{ .oid = 2609, .name = "pg_description", .pk = true },          .{ .oid = 3456, .name = "pg_collation", .pk = true },
+        .{ .oid = 1262, .name = "pg_database", .pk = true },
     };
     for (sys_rels) |sr| {
-        add(self, "pg_class", &.{ .{ .int = sr.oid }, .{ .text = sr.name }, .{ .int = 11 }, .{ .text = "r" }, .{ .text = "zhdb" }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
+        add(self, "pg_class", &.{ .{ .int = sr.oid }, .{ .text = sr.name }, .{ .int = 11 }, .{ .text = "r" }, .{ .int = roleOid("zhdb") }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
     }
     for (sys_rels) |sr| {
         if (!sr.pk) continue;
@@ -3510,7 +3518,7 @@ pub fn refreshCatalog(self: *Engine) void {
         if (toid == 0) continue;
         const cowner = self.catDup(self.ownerOf("type", cname));
         add(self, "pg_type", &.{ .{ .int = toid }, .{ .text = cname }, .{ .int = toid }, .{ .text = cowner }, .null });
-        add(self, "pg_class", &.{ .{ .int = toid }, .{ .text = cname }, .{ .int = 2200 }, .{ .text = "c" }, .{ .text = cowner }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
+        add(self, "pg_class", &.{ .{ .int = toid }, .{ .text = cname }, .{ .int = 2200 }, .{ .text = "c" }, .{ .int = roleOid(cowner) }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
     }
     var dom_it = self.domains.iterator();
     var dom_keys = std.ArrayList([]const u8).empty;
@@ -3550,7 +3558,7 @@ pub fn refreshCatalog(self: *Engine) void {
         const row_oid = self.index_oids.get(k.*) orelse blk: {
             break :blk @as(i64, 30000);
         };
-        add(self, "pg_class", &.{ .{ .int = row_oid }, .{ .text = k.* }, .{ .int = 2200 }, .{ .text = "i" }, .{ .text = "zhdb" }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, self.reloptValue(k.*, false), .{ .text = "n" } });
+        add(self, "pg_class", &.{ .{ .int = row_oid }, .{ .text = k.* }, .{ .int = 2200 }, .{ .text = "i" }, .{ .int = roleOid("zhdb") }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, self.reloptValue(k.*, false), .{ .text = "n" } });
         if (self.index_meta.get(k.*)) |m| {
             for (m.cols, 0..) |ic, ii| {
                 var ty: i64 = 25;
@@ -3711,11 +3719,11 @@ pub fn refreshCatalog(self: *Engine) void {
             const kl = std.ascii.lowerString(kb[0..@min(tbase.len, kb.len)], tbase[0..@min(tbase.len, kb.len)]);
             break :blk4 if (self.matviews.get(t.name) != null or self.matviews.get(kl) != null) "m" else if (self.partitioned.contains(kl)) "p" else "r";
         };
-        add(self, "pg_class", &.{ .{ .int = oid }, .{ .text = tbase }, .{ .int = nsoid }, .{ .text = tkind }, .{ .text = self.catDup(self.ownerOf("table", t.name)) }, .{ .int = 0 }, .{ .int = toast_oid }, .{ .boolean = has_sub }, .{ .int = 0 }, .{ .text = reloftype }, .{ .text = self.catDup(self.aclTextAlloc(self.gpa, "table", t.name) catch "") }, self.reloptValue(t.name, false), .{ .text = rep_char } });
+        add(self, "pg_class", &.{ .{ .int = oid }, .{ .text = tbase }, .{ .int = nsoid }, .{ .text = tkind }, .{ .int = roleOid(self.ownerOf("table", t.name)) }, .{ .int = 0 }, .{ .int = toast_oid }, .{ .boolean = has_sub }, .{ .int = 0 }, .{ .text = reloftype }, .{ .text = self.catDup(self.aclTextAlloc(self.gpa, "table", t.name) catch "") }, self.reloptValue(t.name, false), .{ .text = rep_char } });
         add(self, "pg_class", &.{ .{ .int = toast_oid }, .{ .text = self.catDup(blk2: {
             var nb2: [64]u8 = undefined;
             break :blk2 std.fmt.bufPrint(&nb2, "pg_toast_{d}", .{toast_oid}) catch "pg_toast";
-        }) }, .{ .int = 99 }, .{ .text = "t" }, .{ .text = self.catDup(self.ownerOf("table", t.name)) }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, self.reloptValue(t.name, true), .{ .text = "n" } });
+        }) }, .{ .int = 99 }, .{ .text = "t" }, .{ .int = roleOid(self.ownerOf("table", t.name)) }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, self.reloptValue(t.name, true), .{ .text = "n" } });
         var ixt = self.index_names.iterator();
         while (ixt.next()) |ie| {
             if (!std.ascii.eqlIgnoreCase(ie.value_ptr.*, t.name)) continue;
@@ -3879,7 +3887,7 @@ pub fn refreshCatalog(self: *Engine) void {
         };
         const robj = 18000 + @as(i64, @intCast(oi));
         const obase = stripSchema(o.name);
-        if (o.kind != .table or self.find(o.name) == null) add(self, "pg_class", &.{ .{ .int = robj }, .{ .text = obase }, .{ .int = nsoid }, .{ .text = kind }, .{ .text = "zhdb" } });
+        if (o.kind != .table or self.find(o.name) == null) add(self, "pg_class", &.{ .{ .int = robj }, .{ .text = obase }, .{ .int = nsoid }, .{ .text = kind }, .{ .int = roleOid("zhdb") } });
         if (o.kind == .table) {
             if (self.find(o.name)) |t| {
                 for (t.cols, 0..) |c, ci| {
@@ -3903,7 +3911,7 @@ pub fn refreshCatalog(self: *Engine) void {
         var vns: i64 = 2200;
         if (std.mem.lastIndexOfScalar(u8, vfull, '.')) |d| vns = self.schema_oids.get(vfull[0..d]) orelse 2200;
         const v_oid: i64 = 19000 + @as(i64, @intCast(voi));
-        add(self, "pg_class", &.{ .{ .int = v_oid }, .{ .text = vbase }, .{ .int = vns }, .{ .text = "v" }, .{ .text = self.catDup(self.ownerOf("table", vbase)) }, .null, .null, .null, .null, .null, .null, .null, .{ .text = "d" } });
+        add(self, "pg_class", &.{ .{ .int = v_oid }, .{ .text = vbase }, .{ .int = vns }, .{ .text = "v" }, .{ .int = roleOid(self.ownerOf("table", vbase)) }, .null, .null, .null, .null, .null, .null, .null, .{ .text = "d" } });
         const vsel = sql.parseSelectText(gpa, e.value_ptr.select_text) catch null;
         if (vsel) |vs| for (vs.items, 0..) |vit, vi| {
             const nm = vit.alias orelse exprName(vit.expr);

@@ -450,9 +450,12 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     defer filter_names.deinit(self.gpa);
     try filter_names.append(self.gpa, lname);
     for (pending.items) |j| try filter_names.append(self.gpa, j.table);
+    if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] buildJoinFilters...\n", .{});
     const join_filters = try self.buildJoinFilters(alloc, sel, filter_names.items);
+    if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] buildJoinFilters ok\n", .{});
     self.ensureStats(lname);
     for (pending.items) |j| self.ensureStats(j.table);
+    if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] stats ok tables={d}\n", .{pending.items.len});
     const m = @min(pending.items.len, 8);
     const nmask: usize = @as(usize, 1) << @intCast(m);
     var cost: [256]f64 = undefined;
@@ -891,6 +894,7 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
             cur_filt = null;
             next_filt = null;
         }
+        if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] step -> {s}\n", .{j2.table});
         _ = try self.execJoinImpl(alloc, &step, j2, false, cur_filt, next_filt, cur_quals.items);
         const next = engine_mod.tls_kept_join orelse return error.UnsupportedJoin;
         const step_actual: usize = if (self.tempTables().get(next)) |tp| tp.rows.items.len else 0;
@@ -953,13 +957,22 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     return self.execSelect(alloc, &final, true);
 }
 pub fn joinConnects(self: *Engine, cur: []const u8, cur_alias: ?[]const u8, j: sql.Join) bool {
-    if (j.on.* != .binary or j.on.binary.op != .eq) return false;
+    if (joinEqConnects(self, cur, cur_alias, j.table, j.alias, j.on)) return true;
+    // The parser may keep a constant conjunct as j.on and store the actual
+    // two-table equality in extra_eqs.
+    for (j.extra_eqs) |e| {
+        if (joinEqConnects(self, cur, cur_alias, j.table, j.alias, e)) return true;
+    }
+    return false;
+}
+fn joinEqConnects(self: *Engine, cur: []const u8, cur_alias: ?[]const u8, jtable: []const u8, jalias: ?[]const u8, e: *sql.Expr) bool {
+    if (e.* != .binary or e.binary.op != .eq) return false;
     const lt = self.find(cur) orelse return false;
-    const rt = self.find(j.table) orelse return false;
-    const a_in_cur = engine_mod.colOfSide(lt, cur, cur_alias, j.on.binary.lhs) != null;
-    const b_in_cur = engine_mod.colOfSide(lt, cur, cur_alias, j.on.binary.rhs) != null;
-    const a_in_new = engine_mod.colOfSide(rt, j.table, j.alias, j.on.binary.lhs) != null;
-    const b_in_new = engine_mod.colOfSide(rt, j.table, j.alias, j.on.binary.rhs) != null;
+    const rt = self.find(jtable) orelse return false;
+    const a_in_cur = engine_mod.colOfSide(lt, cur, cur_alias, e.binary.lhs) != null;
+    const b_in_cur = engine_mod.colOfSide(lt, cur, cur_alias, e.binary.rhs) != null;
+    const a_in_new = engine_mod.colOfSide(rt, jtable, jalias, e.binary.lhs) != null;
+    const b_in_new = engine_mod.colOfSide(rt, jtable, jalias, e.binary.rhs) != null;
     return (a_in_cur and b_in_new) or (b_in_cur and a_in_new);
 }
 pub fn tableColOf(self: *Engine, table: []const u8, e: *sql.Expr) ?usize {

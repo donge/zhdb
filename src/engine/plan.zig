@@ -199,7 +199,8 @@ pub fn appendTableRow(self: *Engine, alloc: std.mem.Allocator, t: *Table, ri: us
     @memcpy(rr[0..br.len], br);
     var sx: usize = br.len;
     if (want_tableoid) {
-        rr[sx] = .{ .text = stripSchema(src_name) };
+        // PostgreSQL exposes tableoid as the relation OID, not the name.
+        rr[sx] = .{ .int = self.relOidOf(src_name) };
         sx += 1;
     }
     if (want_ctid) {

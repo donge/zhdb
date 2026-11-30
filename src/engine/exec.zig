@@ -3329,7 +3329,7 @@ pub fn execSimple(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, app
                     const q = sel.alias orelse t.name;
                     var sx: usize = cols.len;
                     if (want_tableoid) {
-                        c2[sx] = .{ .name = "tableoid", .ty = .text, .source = q, .table_name = t.name, .type_name = "regclass", .sys = true };
+                        c2[sx] = .{ .name = "tableoid", .ty = .int, .source = q, .table_name = t.name, .type_name = "oid", .sys = true };
                         sx += 1;
                     }
                     if (want_ctid) {
