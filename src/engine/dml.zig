@@ -1619,7 +1619,31 @@ pub fn compactTable(self: *Engine, name: []const u8) void {
     t.free_slots.clearRetainingCapacity();
     t.free_head = 0;
     t.seg_free_rows.clearRetainingCapacity();
-    for (t.nulls) |*slot| slot.* = null;
+    // Rows store typed sentinels for NULLs; the per-column null bitmap is the
+    // source of truth. Remap it together with the surviving rows instead of
+    // re-deriving nulls from the sentinel cell values (which would drop every
+    // NULL when a transaction commits).
+    const nwords = (t.rows.items.len + 7) / 8;
+    for (t.nulls, 0..) |slot, ci| {
+        const bits = slot orelse continue;
+        const nb = self.gpa.alloc(u8, @max(nwords, 1)) catch {
+            self.gpa.free(bits);
+            t.nulls[ci] = null;
+            continue;
+        };
+        @memset(nb, 0xff);
+        var ri: usize = 0;
+        while (ri < remap.items.len) : (ri += 1) {
+            const nw = remap.items[ri];
+            if (nw == 0xFFFF_FFFF) continue;
+            if (ri / 8 >= bits.len) continue;
+            if ((bits[ri / 8] >> @intCast(ri % 8)) & 1 == 0 and nw / 8 < nb.len) {
+                nb[nw / 8] &= ~(@as(u8, 1) << @intCast(nw % 8));
+            }
+        }
+        self.gpa.free(bits);
+        t.nulls[ci] = nb;
+    }
     for (t.rows.items, 0..) |row, ri| {
         for (0..t.cols.len) |ci| {
             if (row[ci] == .null) tableSetNull(self.gpa, t, ci, ri, true) catch {};
