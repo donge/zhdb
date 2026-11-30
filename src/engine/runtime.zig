@@ -920,6 +920,9 @@ pub fn find(self: *Engine, name: []const u8) ?*Table {
     // qualification must not change which table is found.
     const bare = Engine.bareSchemaName(name);
     if (bare.len != name.len) return self.findRaw(bare);
+    // Virtual information_schema / pg_tables relations must be resolvable
+    // from JOIN paths too, which go through find().
+    if (self.infoSchemaTable(name)) |t| return t;
     return null;
 }
 pub fn findRaw(self: *Engine, name: []const u8) ?*Table {

@@ -3191,6 +3191,7 @@ pub fn refreshCatalog(self: *Engine) void {
     const defs_ty = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },       .{ .name = "typname", .type_name = "text" }, .{ .name = "typrelid", .type_name = "int" },
         .{ .name = "typowner", .type_name = "text" }, .{ .name = "typdefaultbin", .type_name = "text" }, .{ .name = "typcollation", .type_name = "int" },
+        .{ .name = "typlen", .type_name = "int" },
     };
     const defs_stx = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },         .{ .name = "stxrelid", .type_name = "int" },    .{ .name = "stxname", .type_name = "text" },
@@ -3447,13 +3448,23 @@ pub fn refreshCatalog(self: *Engine) void {
         add(self, "pg_attribute", &.{ .{ .int = sa.rel }, .{ .text = sa.name }, .{ .int = sa.typ }, .{ .int = @intCast(si + 1) }, .{ .text = "x" }, .null, .null, .{ .text = "" } });
     }
     add(self, "pg_database", &.{ .{ .int = 5 }, .{ .text = "postgres" }, .{ .int = 10 }, .{ .int = 6 }, .{ .text = "b" }, .{ .text = "C" }, .{ .text = "C" }, .null, .null, .{ .int = -1 }, .null, .{ .boolean = false }, .{ .boolean = true }, .{ .boolean = self.hasEnabledLoginTrigger() } });
-    const types = [_]struct { oid: i64, name: []const u8 }{
-        .{ .oid = 23, .name = "int4" },
-        .{ .oid = 701, .name = "float8" },
-        .{ .oid = 25, .name = "text" },
-        .{ .oid = 16, .name = "bool" },
+    const types = [_]struct { oid: i64, name: []const u8, len: i64 }{
+        .{ .oid = 20, .name = "int8", .len = 8 },       .{ .oid = 20, .name = "bigint", .len = 8 },
+        .{ .oid = 23, .name = "int4", .len = 4 },       .{ .oid = 23, .name = "integer", .len = 4 },
+        .{ .oid = 21, .name = "int2", .len = 2 },       .{ .oid = 21, .name = "smallint", .len = 2 },
+        .{ .oid = 701, .name = "float8", .len = 8 },    .{ .oid = 701, .name = "double precision", .len = 8 },
+        .{ .oid = 700, .name = "float4", .len = 4 },    .{ .oid = 700, .name = "real", .len = 4 },
+        .{ .oid = 1700, .name = "numeric", .len = -1 },
+        .{ .oid = 25, .name = "text", .len = -1 },      .{ .oid = 1043, .name = "varchar", .len = -1 },
+        .{ .oid = 1043, .name = "character varying", .len = -1 },
+        .{ .oid = 16, .name = "bool", .len = 1 },       .{ .oid = 16, .name = "boolean", .len = 1 },
+        .{ .oid = 114, .name = "json", .len = -1 },     .{ .oid = 3802, .name = "jsonb", .len = -1 },
+        .{ .oid = 1184, .name = "timestamptz", .len = 8 }, .{ .oid = 1184, .name = "timestamp with time zone", .len = 8 },
+        .{ .oid = 1114, .name = "timestamp", .len = 8 },   .{ .oid = 1114, .name = "timestamp without time zone", .len = 8 },
+        .{ .oid = 1082, .name = "date", .len = 4 },     .{ .oid = 2950, .name = "uuid", .len = 16 },
+        .{ .oid = 17, .name = "bytea", .len = -1 },
     };
-    for (types) |ty| add(self, "pg_type", &.{ .{ .int = ty.oid }, .{ .text = ty.name }, .{ .int = 0 }, .{ .text = "zhdb" }, .null });
+    for (types) |ty| add(self, "pg_type", &.{ .{ .int = ty.oid }, .{ .text = ty.name }, .{ .int = 0 }, .{ .text = "zhdb" }, .null, .{ .int = 0 }, .{ .int = ty.len } });
     var comp_it = self.composites.iterator();
     var comp_keys = std.ArrayList([]const u8).empty;
     defer comp_keys.deinit(gpa);
