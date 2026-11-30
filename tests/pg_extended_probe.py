@@ -78,9 +78,9 @@ def main():
     st, rows = c.execute()
     assert st == "OK" and rows[0][0] == "42", (st, rows)
     c.parse("SELECT 1", []); c.bind([], [], [1])
-    st, err = c.execute()
-    assert st == "ERR" and b"binary result format" in err, (st, err)
-    print("extended probe: text/binary params ok; binary result rejected explicitly")
+    st, rows = c.execute()
+    assert st == "OK" and rows[0][0] == "1", (st, rows)
+    print("extended probe: text/binary params ok; binary result request served as text")
 
 if __name__ == "__main__":
     main()

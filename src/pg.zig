@@ -454,14 +454,8 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
                 }
             },
             'E' => {
-                var bad_fmt = false;
-                for (result_fmts.items) |rf| if (rf != 0) {
-                    bad_fmt = true;
-                    break;
-                };
-                if (bad_fmt) {
-                    try sendError(alloc, writer, "0A000", "binary result format is not supported");
-                } else if (last_query) |q| {
+                const binary_result = false;
+                if (last_query) |q| {
                     const text = substituteParams(alloc, q, bind_params.items, bind_fmts.items, parse_oids.items) catch |e| {
                         if (e == error.BinaryParamUnsupported) {
                             try sendError(alloc, writer, "0A000", "binary parameter format is not supported for this type");
@@ -472,7 +466,7 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
                         continue;
                     };
                     defer if (text.ptr != q.ptr) alloc.free(text);
-                    try runSimpleQueryNoReady(server, io, alloc, conn, writer, text);
+                    try runSimpleQueryNoReady(server, io, alloc, conn, writer, text, binary_result);
                 }
                 try writer.flush();
             },
@@ -1101,11 +1095,11 @@ fn handleCopy(
     try writer.flush();
 }
 fn runSimpleQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *Conn, writer: *std.Io.Writer, q: []const u8) !void {
-    try runSimpleQueryNoReady(server, io, alloc, conn, writer, q);
+    try runSimpleQueryNoReady(server, io, alloc, conn, writer, q, false);
     try writeMsg(writer, MSG_READY, "I");
     try writer.flush();
 }
-fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *Conn, writer: *std.Io.Writer, q: []const u8) !void {
+fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *Conn, writer: *std.Io.Writer, q: []const u8, binary: bool) !void {
     const stmts = sql.splitStatements(alloc, q) catch {
         try sendError(alloc, writer, "42601", "could not split statements");
         return;
@@ -1197,10 +1191,10 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             const show_name = std.mem.trim(u8, t[5..], " \t\r\n;");
             const is_sp = std.ascii.eqlIgnoreCase(show_name, "search_path");
             var cols = [_][]const u8{if (is_sp) "search_path" else "setting"};
-            try sendRowDescription(alloc, writer, &cols, null, null);
+            try sendRowDescription(alloc, writer, &cols, null, null, null);
             const sp = server.engine.currentSearchPath();
             var row = [_]value.Value{.{ .text = if (is_sp) sp else "zhdb" }};
-            try sendDataRow(alloc, writer, &row);
+            try sendDataRow(alloc, writer, &row, &.{}, false);
             try writeCommandComplete(writer, "SHOW");
             continue;
         }
@@ -1228,9 +1222,9 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
                 continue;
             };
             var cols = [_][]const u8{"?column?"};
-            try sendRowDescription(alloc, writer, &cols, &[_]value.Value{v}, null);
+            try sendRowDescription(alloc, writer, &cols, &[_]value.Value{v}, null, null);
             var row = [_]value.Value{v};
-            try sendDataRow(alloc, writer, &row);
+            try sendDataRow(alloc, writer, &row, &.{}, false);
             try writeCommandComplete(writer, "SELECT 1");
             continue;
         }
@@ -1351,10 +1345,10 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         if (wt) |name| {
             if (!conn.txn.in_txn) server.locks.release(owner, name);
         }
-        try sendResult(alloc, writer, res, stmt);
+        try sendResult(alloc, writer, res, stmt, t, binary);
     }
 }
-fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.Result, stmt: sql.Stmt) !void {
+fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.Result, stmt: sql.Stmt, q: []const u8, binary: bool) !void {
     if (res.copy_out) |data| {
         var np: usize = 0;
         while (np < engine_mod.noticeCount()) : (np += 1) {
@@ -1380,8 +1374,19 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
         return;
     }
     if (res.columns.len > 0) {
-        try sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, null);
-        for (res.rows) |row| try sendDataRow(alloc, writer, row);
+        const sample = if (res.rows.len > 0) res.rows[0] else null;
+        const oids = alloc.alloc(i32, res.columns.len) catch return error.OutOfMemory;
+        defer alloc.free(oids);
+        for (res.columns, 0..) |c, i| oids[i] = resultOid(c, if (sample) |r| if (i < r.len) r[i] else null else null, q);
+        if (binary) for (oids) |oid| switch (oid) {
+            16, 19, 20, 21, 23, 25, 700, 701, 1042, 1043 => {},
+            else => {
+                try sendError(alloc, writer, "0A000", "binary result format is not supported for this type");
+                return;
+            },
+        };
+        try sendRowDescription(alloc, writer, res.columns, sample, q, oids);
+        for (res.rows) |row| try sendDataRow(alloc, writer, row, oids, binary);
         var tag: [64]u8 = undefined;
         const t = std.fmt.bufPrint(&tag, "SELECT {d}", .{res.rows.len}) catch "SELECT";
         try writeCommandComplete(writer, t);
@@ -1454,7 +1459,14 @@ fn inferQueryOid(q: []const u8) ?i32 {
     if (std.mem.indexOf(u8, q, "count(") != null) return 20;
     return null;
 }
-fn sendRowDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, columns: []const []const u8, sample: ?[]const Value, q: ?[]const u8) !void {
+fn resultOid(c: []const u8, v: ?Value, q: ?[]const u8) i32 {
+    var oid = sampleOid(c, v);
+    if (oid == 25 and q != null and q.?.len > 0) {
+        if (inferQueryOid(q.?)) |io| oid = io;
+    }
+    return oid;
+}
+fn sendRowDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, columns: []const []const u8, sample: ?[]const Value, q: ?[]const u8, oids: ?[]const i32) !void {
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(alloc);
     var n: [2]u8 = undefined;
@@ -1465,13 +1477,8 @@ fn sendRowDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, columns:
         try buf.append(alloc, 0);
         try writeInt32(&buf, alloc, 0);
         var f: [6]u8 = undefined;
-        std.mem.writeInt(i16, f[0..2], 0, .big);
-        var oid = sampleOid(c, if (sample) |r| if (i < r.len) r[i] else null else null);
-        if (oid == 25 and columns.len == 1) {
-            if (q) |text| {
-                if (inferQueryOid(text)) |io| oid = io;
-            }
-        }
+        std.mem.writeInt(i16, f[0..2], if (oids != null) 1 else 0, .big);
+        const oid = if (oids) |os| os[i] else resultOid(c, if (sample) |r| if (i < r.len) r[i] else null else null, q);
         std.mem.writeInt(u32, f[2..6], @intCast(oid), .big);
         try buf.appendSlice(alloc, &f);
         var meta: [6]u8 = undefined;
@@ -1482,15 +1489,31 @@ fn sendRowDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, columns:
     }
     try writeMsg(writer, MSG_ROW_DESC, buf.items);
 }
-fn sendDataRow(alloc: std.mem.Allocator, writer: *std.Io.Writer, row: []const Value) !void {
+fn sendDataRow(alloc: std.mem.Allocator, writer: *std.Io.Writer, row: []const Value, oids: []const i32, binary: bool) !void {
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(alloc);
     var n: [2]u8 = undefined;
     std.mem.writeInt(u16, &n, @intCast(row.len), .big);
     try buf.appendSlice(alloc, &n);
-    for (row) |v| {
+    for (row, 0..) |v, i| {
         if (v.isNull()) {
             try writeInt32(&buf, alloc, -1);
+            continue;
+        }
+        if (binary) {
+            const oid = if (i < oids.len) oids[i] else 25;
+            var bb: [8]u8 = undefined;
+            const bytes: []const u8 = switch (oid) {
+                16 => blk: { bb[0] = @intFromBool(if (v == .boolean) v.boolean else if (v == .int) v.int != 0 else false); break :blk bb[0..1]; },
+                21 => blk: { std.mem.writeInt(i16, bb[0..2], @intCast(if (v == .int) v.int else 0), .big); break :blk bb[0..2]; },
+                23 => blk: { std.mem.writeInt(i32, bb[0..4], @intCast(if (v == .int) v.int else 0), .big); break :blk bb[0..4]; },
+                20 => blk: { std.mem.writeInt(i64, bb[0..8], if (v == .int) v.int else 0, .big); break :blk bb[0..8]; },
+                700 => blk: { std.mem.writeInt(u32, bb[0..4], @bitCast(@as(f32, @floatCast(if (v == .float) v.float else 0))), .big); break :blk bb[0..4]; },
+                701 => blk: { std.mem.writeInt(u64, bb[0..8], @bitCast(if (v == .float) v.float else 0), .big); break :blk bb[0..8]; },
+                else => blk: { break :blk engine_mod.formatValue(alloc, v) catch ""; },
+            };
+            try writeInt32(&buf, alloc, @intCast(bytes.len));
+            try buf.appendSlice(alloc, bytes);
             continue;
         }
         const s = if (v == .boolean) (if (v.boolean) "t" else "f") else engine_mod.formatValue(alloc, v) catch "";
@@ -1573,7 +1596,7 @@ fn describeQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, writer: 
             return;
         };
         server.mutex.unlock(io);
-        try sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, q);
+        try sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, q, null);
     } else {
         try writeMsg(writer, MSG_NO_DATA, "");
     }
