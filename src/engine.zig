@@ -72,6 +72,8 @@ pub const exprIsNameColumn = functions_mod.exprIsNameColumn;
 pub const likeRec = functions_mod.likeRec;
 pub const likeMatchCi = functions_mod.likeMatchCi;
 pub const likeMatch = functions_mod.likeMatch;
+pub const likeMatchEscape = functions_mod.likeMatchEscape;
+pub const likeMatchCiEscape = functions_mod.likeMatchCiEscape;
 pub const epochSeconds = functions_mod.epochSeconds;
 pub const hostOfUrl = functions_mod.hostOfUrl;
 pub const dateParts = functions_mod.dateParts;
@@ -1884,9 +1886,44 @@ pub fn jsonObjectValue(alloc: std.mem.Allocator, src: []const u8, key: []const u
         return null;
     }
 }
+fn jsonArrayValue(alloc: std.mem.Allocator, src: []const u8, idx: i64) EngineError!?JsonRawVal {
+    var i: usize = 0;
+    json.skipWs(src, &i);
+    if (i >= src.len or src[i] != '[') return null;
+    i += 1;
+    var starts = std.ArrayList(usize).empty;
+    var ends = std.ArrayList(usize).empty;
+    defer starts.deinit(alloc);
+    defer ends.deinit(alloc);
+    json.skipWs(src, &i);
+    if (i < src.len and src[i] == ']') return null;
+    while (true) {
+        json.skipWs(src, &i);
+        const st = i;
+        if (json.parseValue(alloc, src, &i, null, false)) |e| return jsonRaise(alloc, src, e);
+        try starts.append(alloc, st);
+        try ends.append(alloc, i);
+        json.skipWs(src, &i);
+        if (i < src.len and src[i] == ',') {
+            i += 1;
+            continue;
+        }
+        if (i < src.len and src[i] == ']') break;
+        return null;
+    }
+    const n: i64 = @intCast(starts.items.len);
+    const k = if (idx < 0) n + idx else idx;
+    if (k < 0 or k >= n) return null;
+    const ui: usize = @intCast(k);
+    return .{ .text = src[starts.items[ui]..ends.items[ui]], .start = starts.items[ui] };
+}
+
 pub fn jsonGet(alloc: std.mem.Allocator, src: []const u8, key: []const u8, as_text: bool, is_jsonb: bool) EngineError!Value {
-    const found = (try jsonObjectValue(alloc, src, key)) orelse return .null;
-    const raw = found.text;
+    var found: ?JsonRawVal = null;
+    if (std.fmt.parseInt(i64, key, 10) catch null) |aidx| found = try jsonArrayValue(alloc, src, aidx);
+    if (found == null) found = try jsonObjectValue(alloc, src, key);
+    const f = found orelse return .null;
+    const raw = f.text;
     if (as_text) {
         var i: usize = 0;
         json.skipWs(raw, &i);
@@ -1894,7 +1931,7 @@ pub fn jsonGet(alloc: std.mem.Allocator, src: []const u8, key: []const u8, as_te
             switch (json.parseString(alloc, raw, &i, true)) {
                 .err => |e| {
                     var e2 = e;
-                    e2.term += found.start;
+                    e2.term += f.start;
                     return jsonRaise(alloc, src, e2);
                 },
                 .ok => |dec| return .{ .text = dec },
@@ -1908,7 +1945,7 @@ pub fn jsonGet(alloc: std.mem.Allocator, src: []const u8, key: []const u8, as_te
     defer out.deinit(alloc);
     if (json.parseValue(alloc, raw, &i, &out, true)) |e| {
         var e2 = e;
-        e2.term += found.start;
+        e2.term += f.start;
         return jsonRaise(alloc, src, e2);
     }
     return .{ .text = out.toOwnedSlice(alloc) catch return error.OutOfMemory };
@@ -4510,7 +4547,7 @@ pub fn evalPredCtx(c: EvalCtx, e: *sql.Expr, idx: usize) bool {
             const v = ctxScalar(c, l.operand, idx);
             const pat = ctxScalar(c, l.pattern, idx);
             if (v != .text or pat != .text) return false;
-            const m = if (l.similar) similarMatch(std.heap.page_allocator, v.text, pat.text) else if (l.ci) likeMatchCi(v.text, pat.text) else likeMatch(v.text, pat.text);
+            const m = if (l.similar) similarMatch(std.heap.page_allocator, v.text, pat.text) else if (l.ci) likeMatchCiEscape(v.text, pat.text, l.escape) else likeMatchEscape(v.text, pat.text, l.escape);
             return if (l.negated) !m else m;
         },
         else => {

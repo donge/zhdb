@@ -80,7 +80,7 @@ pub const Expr = union(enum) {
     call: Call,
     case_expr: Case,
     is_null: struct { operand: *Expr, negated: bool },
-    like: struct { operand: *Expr, pattern: *Expr, negated: bool, ci: bool = false, similar: bool = false },
+    like: struct { operand: *Expr, pattern: *Expr, negated: bool, ci: bool = false, similar: bool = false, escape: u8 = '\\' },
     in_list: struct { operand: *Expr, items: []*Expr, negated: bool },
     in_subquery: struct { operand: *Expr, sub: *Select, negated: bool },
     exists: struct { sub: *Select, negated: bool },
@@ -209,7 +209,7 @@ pub fn cloneExprDeep(a: std.mem.Allocator, e: *Expr) std.mem.Allocator.Error!*Ex
             },
             .like => |x| {
                 const n = try a.create(Expr);
-                n.* = .{ .like = .{ .operand = try cloneExprDeep(a, x.operand), .pattern = try cloneExprDeep(a, x.pattern), .negated = x.negated, .ci = x.ci, .similar = x.similar } };
+                n.* = .{ .like = .{ .operand = try cloneExprDeep(a, x.operand), .pattern = try cloneExprDeep(a, x.pattern), .negated = x.negated, .ci = x.ci, .similar = x.similar, .escape = x.escape } };
                 return n;
             },
             .in_list => |x| {
@@ -4210,6 +4210,12 @@ pub const Parser = struct {
         }
         return extra.toOwnedSlice(self.alloc);
     }
+    fn parseLikeEscape(self: *Parser) Error!u8 {
+        if (!self.eatKw("escape")) return '\\';
+        const e = try self.parseAdditive();
+        if (e.* == .string) return if (e.string.len == 0) 0 else e.string[0];
+        return '\\';
+    }
     fn parseSelect(self: *Parser) Error!*Select {
         if (self.atKw("values")) {
             _ = self.next();
@@ -4807,27 +4813,27 @@ pub const Parser = struct {
                 _ = self.next();
                 const pat = try self.parseAdditive();
                 const e = try self.alloc.create(Expr);
-                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = false } };
+                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = false, .escape = try self.parseLikeEscape() } };
                 lhs = e;
             } else if (self.atKw("ilike")) {
                 _ = self.next();
                 const pat = try self.parseAdditive();
                 const e = try self.alloc.create(Expr);
-                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = false, .ci = true } };
+                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = false, .ci = true, .escape = try self.parseLikeEscape() } };
                 lhs = e;
             } else if (self.atKw("similar")) {
                 _ = self.next();
                 try self.expectKw("to");
                 const pat = try self.parseAdditive();
                 const e = try self.alloc.create(Expr);
-                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = false, .ci = false, .similar = true } };
+                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = false, .ci = false, .similar = true, .escape = try self.parseLikeEscape() } };
                 lhs = e;
             } else if (self.atKw("not") and self.i + 2 < self.toks.len and std.ascii.eqlIgnoreCase(self.toks[self.i + 1].text, "ilike")) {
                 _ = self.next();
                 _ = self.next();
                 const pat = try self.parseAdditive();
                 const e = try self.alloc.create(Expr);
-                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = true, .ci = true } };
+                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = true, .ci = true, .escape = try self.parseLikeEscape() } };
                 lhs = e;
             } else if (self.atKw("not") and self.i + 2 < self.toks.len and std.ascii.eqlIgnoreCase(self.toks[self.i + 1].text, "similar")) {
                 _ = self.next();
@@ -4835,14 +4841,14 @@ pub const Parser = struct {
                 _ = self.eatKw("to");
                 const pat = try self.parseAdditive();
                 const e = try self.alloc.create(Expr);
-                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = true, .ci = false, .similar = true } };
+                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = true, .ci = false, .similar = true, .escape = try self.parseLikeEscape() } };
                 lhs = e;
             } else if (self.atKw("not") and self.i + 1 < self.toks.len and std.ascii.eqlIgnoreCase(self.toks[self.i + 1].text, "like")) {
                 _ = self.next();
                 _ = self.next();
                 const pat = try self.parseAdditive();
                 const e = try self.alloc.create(Expr);
-                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = true } };
+                e.* = .{ .like = .{ .operand = lhs, .pattern = pat, .negated = true, .escape = try self.parseLikeEscape() } };
                 lhs = e;
             } else if (self.atKw("isnull") or self.atKw("notnull")) {
                 const neg = self.eatKw("notnull");

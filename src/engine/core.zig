@@ -719,6 +719,13 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
         const m = parseMacaddr(raw) orelse return error.InvalidMacaddr;
         return .{ .text = try formatMacaddr(t.arena.allocator(), m) };
     }
+    if (t.cols[idx].ty == .boolean and v == .text) {
+        const b = parseBoolInput(v.text) orelse {
+            setDiag("invalid input syntax for type boolean: \"{s}\"", .{v.text});
+            return error.InvalidBoolean;
+        };
+        return .{ .boolean = b };
+    }
     const ty = t.cols[idx].ty;
     const out: Value = switch (ty) {
         .int => blk: {
@@ -782,7 +789,10 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
         .boolean => switch (v) {
             .boolean => v,
             .int => |i| .{ .boolean = i != 0 },
-            else => .{ .boolean = false },
+            .uint => |i| .{ .boolean = i != 0 },
+            .float => |f| .{ .boolean = f != 0 },
+            .text => .{ .boolean = false },
+            .null => .null,
         },
     };
     return out;

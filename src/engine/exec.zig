@@ -2524,20 +2524,34 @@ pub fn epochSeconds(v: Value) EngineError!i64 {
     };
 }
 pub fn likeMatch(text: []const u8, pattern: []const u8) bool {
-    return likeRec(text, 0, pattern, 0, false);
+    return likeRec(text, 0, pattern, 0, false, '\\');
 }
 pub fn likeMatchCi(text: []const u8, pattern: []const u8) bool {
-    return likeRec(text, 0, pattern, 0, true);
+    return likeRec(text, 0, pattern, 0, true, '\\');
 }
-pub fn likeRec(t: []const u8, ti: usize, p: []const u8, pi: usize, ci: bool) bool {
+pub fn likeMatchEscape(text: []const u8, pattern: []const u8, esc: u8) bool {
+    return likeRec(text, 0, pattern, 0, false, esc);
+}
+pub fn likeMatchCiEscape(text: []const u8, pattern: []const u8, esc: u8) bool {
+    return likeRec(text, 0, pattern, 0, true, esc);
+}
+pub fn likeRec(t: []const u8, ti: usize, p: []const u8, pi: usize, ci: bool, esc: u8) bool {
     var i = pi;
     var s = ti;
     while (i < p.len) {
+        if (esc != 0 and p[i] == esc and i + 1 < p.len) {
+            if (s >= t.len) return false;
+            const want = p[i + 1];
+            if (if (ci) std.ascii.toLower(t[s]) != std.ascii.toLower(want) else t[s] != want) return false;
+            s += 1;
+            i += 2;
+            continue;
+        }
         switch (p[i]) {
             '%' => {
                 var k = s;
                 while (true) {
-                    if (likeRec(t, k, p, i + 1, ci)) return true;
+                    if (likeRec(t, k, p, i + 1, ci, esc)) return true;
                     if (k >= t.len) return false;
                     k += 1;
                 }

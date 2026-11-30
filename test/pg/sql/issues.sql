@@ -35,3 +35,12 @@ select count(*) > 0 from pg_catalog.pg_class c join pg_catalog.pg_namespace n on
 select c.relname from pg_catalog.pg_class c where c.relname OPERATOR(pg_catalog.~) '^(issue_t)$' COLLATE pg_catalog.default;
 select 'q' ~ '^(q)$';
 select 'q' ~ '^(q|z)$';
+create table issue_bool(b boolean);
+insert into issue_bool values ('true'),('t'),('1'),('false'),('f'),('0');
+select * from issue_bool;
+select 'a%b' like '%\%%', 'a_b' like '%\_%', 'a%b' like '%!%%' escape '!';
+create table issue_json(a jsonb, b json);
+insert into issue_json values ('["x","y","z"]', '{"k":"v"}');
+select b->>'k', b->'k', a->>0, a->0, a->>-1, a->>9 from issue_json;
+select count(*) from pg_namespace where nspowner is not null;
+select rolname from pg_roles where rolname = 'zhdb';

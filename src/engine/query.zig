@@ -27,6 +27,8 @@ const moneyArith = engine_mod.moneyArith;
 const similarMatch = engine_mod.similarMatch;
 const likeMatch = engine_mod.likeMatch;
 const likeMatchCi = engine_mod.likeMatchCi;
+const likeMatchEscape = engine_mod.likeMatchEscape;
+const likeMatchCiEscape = engine_mod.likeMatchCiEscape;
 const exprEqLoose = engine_mod.exprEqLoose;
 const jsonGet = engine_mod.jsonGet;
 const exprIsJsonb = engine_mod.exprIsJsonb;
@@ -4804,7 +4806,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
             if (v.isNull() or p.isNull()) return .null;
             const vs = try formatValue(alloc, v);
             const ps = try formatValue(alloc, p);
-            const m = if (l.similar) similarMatch(alloc, vs, ps) else if (l.ci) likeMatchCi(vs, ps) else likeMatch(vs, ps);
+            const m = if (l.similar) similarMatch(alloc, vs, ps) else if (l.ci) likeMatchCiEscape(vs, ps, l.escape) else likeMatchEscape(vs, ps, l.escape);
             return .{ .boolean = if (l.negated) !m else m };
         },
         .in_list => |in| {
@@ -4849,8 +4851,15 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
         .json_get => |x| {
             const v = try self.eval(alloc, x.operand, row, cols, group);
             const kv = try self.eval(alloc, x.key, row, cols, group);
-            if (v != .text or kv != .text) return .null;
-            return try jsonGet(alloc, v.text, kv.text, x.as_text, exprIsJsonb(x.operand, cols));
+            if (v != .text) return .null;
+            var kb: [32]u8 = undefined;
+            const ks = switch (kv) {
+                .text => |t| t,
+                .int => |n| std.fmt.bufPrint(&kb, "{d}", .{n}) catch return .null,
+                .uint => |n| std.fmt.bufPrint(&kb, "{d}", .{n}) catch return .null,
+                else => return .null,
+            };
+            return try jsonGet(alloc, v.text, ks, x.as_text, exprIsJsonb(x.operand, cols));
         },
         .subscript => |x| {
             const v = try self.eval(alloc, x.operand, row, cols, group);

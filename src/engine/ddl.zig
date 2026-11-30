@@ -3159,7 +3159,13 @@ pub fn refreshCatalog(self: *Engine) void {
     const gpa = self.gpa;
     for (self.cat_scratch.items) |x| gpa.free(x);
     self.cat_scratch.clearRetainingCapacity();
-    const defs_ns = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "nspname", .type_name = "text" } };
+    const defs_ns = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "nspname", .type_name = "text" }, .{ .name = "nspowner", .type_name = "int" }, .{ .name = "nspacl", .type_name = "text" } };
+    const defs_roles = [_]sql.ColumnDef{
+        .{ .name = "rolname", .type_name = "text" },     .{ .name = "rolsuper", .type_name = "bool" },    .{ .name = "rolinherit", .type_name = "bool" },
+        .{ .name = "rolcreaterole", .type_name = "bool" }, .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" },
+        .{ .name = "rolconnlimit", .type_name = "int" }, .{ .name = "rolvaliduntil", .type_name = "text" }, .{ .name = "rolreplication", .type_name = "bool" },
+        .{ .name = "rolbypassrls", .type_name = "bool" },
+    };
     const defs_cl = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },           .{ .name = "relname", .type_name = "text" },    .{ .name = "relnamespace", .type_name = "int" },  .{ .name = "relkind", .type_name = "text" },
         .{ .name = "relowner", .type_name = "text" },     .{ .name = "relfilenode", .type_name = "int" }, .{ .name = "reltoastrelid", .type_name = "int" }, .{ .name = "relhassubclass", .type_name = "bool" },
@@ -3282,6 +3288,14 @@ pub fn refreshCatalog(self: *Engine) void {
     const defs_db = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },
         .{ .name = "datname", .type_name = "name" },
+        .{ .name = "datdba", .type_name = "int" },
+        .{ .name = "encoding", .type_name = "int" },
+        .{ .name = "datlocprovider", .type_name = "text" },
+        .{ .name = "datcollate", .type_name = "text" },
+        .{ .name = "datctype", .type_name = "text" },
+        .{ .name = "datlocale", .type_name = "text" },
+        .{ .name = "daticurules", .type_name = "text" },
+        .{ .name = "datconnlimit", .type_name = "int" },
         .{ .name = "datacl", .type_name = "text" },
         .{ .name = "datistemplate", .type_name = "bool" },
         .{ .name = "datallowconn", .type_name = "bool" },
@@ -3305,6 +3319,7 @@ pub fn refreshCatalog(self: *Engine) void {
     };
     const cats = [_]struct { name: []const u8, defs: []const sql.ColumnDef }{
         .{ .name = "pg_namespace", .defs = &defs_ns },
+        .{ .name = "pg_roles", .defs = &defs_roles },
         .{ .name = "pg_class", .defs = &defs_cl },
         .{ .name = "pg_type", .defs = &defs_ty },
         .{ .name = "pg_statistic_ext", .defs = &defs_stx },
@@ -3372,12 +3387,19 @@ pub fn refreshCatalog(self: *Engine) void {
             t.rows.append(e.gpa, r) catch return;
         }
     }.row;
-    add(self, "pg_namespace", &.{ .{ .int = 2200 }, .{ .text = "public" } });
-    add(self, "pg_namespace", &.{ .{ .int = 11 }, .{ .text = "pg_catalog" } });
+    add(self, "pg_namespace", &.{ .{ .int = 2200 }, .{ .text = "public" }, .{ .int = 10 }, .null });
+    add(self, "pg_namespace", &.{ .{ .int = 11 }, .{ .text = "pg_catalog" }, .{ .int = 10 }, .null });
+    add(self, "pg_roles", &.{ .{ .text = "zhdb" }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .int = -1 }, .null, .{ .boolean = false }, .{ .boolean = false } });
+    var role_it = self.roles.iterator();
+    while (role_it.next()) |re| {
+        const rs = re.value_ptr.*;
+        if (std.ascii.eqlIgnoreCase(re.key_ptr.*, "zhdb")) continue;
+        add(self, "pg_roles", &.{ .{ .text = re.key_ptr.* }, .{ .boolean = rs.superuser }, .{ .boolean = rs.inherit }, .{ .boolean = rs.createrole }, .{ .boolean = rs.createdb }, .{ .boolean = rs.canlogin }, .{ .int = rs.connlimit }, .null, .{ .boolean = rs.replication }, .{ .boolean = rs.bypassrls } });
+    }
     var ns_it = self.schema_oids.iterator();
     while (ns_it.next()) |e| {
         const nm = self.gpa.dupe(u8, e.key_ptr.*) catch continue;
-        add(self, "pg_namespace", &.{ .{ .int = e.value_ptr.* }, .{ .text = nm } });
+        add(self, "pg_namespace", &.{ .{ .int = e.value_ptr.* }, .{ .text = nm }, .{ .int = 10 }, .null });
     }
     add(self, "pg_init_privs", &.{.{ .int = 1255 }});
     add(self, "pg_collation", &.{ .{ .int = 100 }, .{ .text = "default" } });
@@ -3411,7 +3433,7 @@ pub fn refreshCatalog(self: *Engine) void {
     for (sys_atts, 0..) |sa, si| {
         add(self, "pg_attribute", &.{ .{ .int = sa.rel }, .{ .text = sa.name }, .{ .int = sa.typ }, .{ .int = @intCast(si + 1) }, .{ .text = "x" }, .null, .null, .{ .text = "" } });
     }
-    add(self, "pg_database", &.{ .{ .int = 5 }, .{ .text = "postgres" }, .null, .{ .boolean = false }, .{ .boolean = true }, .{ .boolean = self.hasEnabledLoginTrigger() } });
+    add(self, "pg_database", &.{ .{ .int = 5 }, .{ .text = "postgres" }, .{ .int = 10 }, .{ .int = 6 }, .{ .text = "b" }, .{ .text = "C" }, .{ .text = "C" }, .null, .null, .{ .int = -1 }, .null, .{ .boolean = false }, .{ .boolean = true }, .{ .boolean = self.hasEnabledLoginTrigger() } });
     const types = [_]struct { oid: i64, name: []const u8 }{
         .{ .oid = 23, .name = "int4" },
         .{ .oid = 701, .name = "float8" },
