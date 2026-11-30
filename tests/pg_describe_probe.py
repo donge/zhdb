@@ -69,6 +69,19 @@ def describe(s, sql, oids):
     return tags, param_oids, row_oids
 
 
+def simple(s, sql):
+    s.sendall(msg(b"Q", sql.encode() + b"\x00"))
+    err = None
+    while True:
+        tag, body = recv(s)
+        if tag == b"E":
+            err = body
+        elif tag == b"Z":
+            break
+    if err is not None:
+        raise AssertionError(err)
+
+
 def main():
     s = connect()
     tags, params, rows = describe(s, "select $1::int", [23])
@@ -86,6 +99,32 @@ def main():
     for sql, want in cases:
         _, _, got = describe(s, sql, [])
         assert got == want, (sql, got, want)
+
+    simple(s, "drop table if exists oid_probe")
+    simple(
+        s,
+        "create table oid_probe (i2 smallint, i8 bigint, u uuid, by bytea, d date, "
+        "j json, js jsonb, tz timestamptz, n numeric, tm time, b bool, v varchar(20))",
+    )
+    table_cases = [
+        ("select i2 from oid_probe", [21]),
+        ("select i8 from oid_probe", [20]),
+        ("select u from oid_probe", [2950]),
+        ("select by from oid_probe", [17]),
+        ("select d from oid_probe", [1082]),
+        ("select j from oid_probe", [114]),
+        ("select js from oid_probe", [3802]),
+        ("select tz from oid_probe", [1184]),
+        ("select n from oid_probe", [1700]),
+        ("select tm from oid_probe", [1083]),
+        ("select b from oid_probe", [16]),
+        ("select v from oid_probe", [1043]),
+        ("select * from oid_probe", [21, 20, 2950, 17, 1082, 114, 3802, 1184, 1700, 1083, 16, 1043]),
+    ]
+    for sql, want in table_cases:
+        _, _, got = describe(s, sql, [])
+        assert got == want, (sql, got, want)
+    simple(s, "drop table oid_probe")
 
     s.close()
     print("describe probe: ParameterDescription and result OIDs ok")

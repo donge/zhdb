@@ -109,21 +109,8 @@ pub fn typeOid(self: *Engine, t: []const u8) i64 {
     if (std.mem.eql(u8, tl, "boolean")) return 16;
     if (std.mem.eql(u8, tl, "real") or std.mem.eql(u8, tl, "float4")) return 700;
     if (std.mem.eql(u8, tl, "double precision") or std.mem.eql(u8, tl, "float8")) return 701;
-    if (std.mem.eql(u8, tl, "numeric") or std.mem.eql(u8, tl, "decimal")) return 1700;
-    if (std.mem.eql(u8, tl, "varchar") or std.mem.eql(u8, tl, "character varying")) return 1043;
-    if (std.mem.eql(u8, tl, "char") or std.mem.eql(u8, tl, "character")) return 18;
-    if (std.mem.eql(u8, tl, "json")) return 114;
-    if (std.mem.eql(u8, tl, "jsonb")) return 3802;
-    if (std.mem.eql(u8, tl, "timestamptz") or std.mem.eql(u8, tl, "timestamp with time zone")) return 1184;
-    if (std.mem.eql(u8, tl, "timestamp") or std.mem.eql(u8, tl, "timestamp without time zone")) return 1114;
-    if (std.mem.eql(u8, tl, "date")) return 1082;
-    if (std.mem.eql(u8, tl, "time") or std.mem.eql(u8, tl, "time without time zone")) return 1083;
-    if (std.mem.eql(u8, tl, "uuid")) return 2950;
-    if (std.mem.eql(u8, tl, "bytea")) return 17;
-    if (std.mem.eql(u8, tl, "interval")) return 1186;
-    if (std.mem.eql(u8, tl, "inet")) return 869;
-    if (std.mem.eql(u8, tl, "cidr")) return 650;
-    if (std.mem.eql(u8, tl, "macaddr")) return 829;
+    const shared = engine_mod.pgAttrTypeOid(.{ .name = "", .ty = .text, .type_name = tl });
+    if (shared != 25) return shared;
     if (std.mem.eql(u8, tl, "internal")) return 2281;
     return 0;
 }

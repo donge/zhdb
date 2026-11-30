@@ -755,16 +755,13 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     // reordering: a later ON may reference a table that the cost-based order
     // has not joined yet. Execute such chains in the declared order.
     var force_original = false;
-    for (pending.items) |jj| {
-        if (jj.using_cols.len > 0 or jj.extra_eqs.len > 1) {
-            force_original = true;
-            break;
-        }
-    }
+    for (pending.items) |jj| if (jj.using_cols.len > 0 or jj.extra_eqs.len > 1) {
+        force_original = true;
+        break;
+    };
     if (force_original) {
         seq.clearRetainingCapacity();
-        var oi: usize = 0;
-        while (oi < pending.items.len) : (oi += 1) try seq.append(self.gpa, oi);
+        for (0..pending.items.len) |oi| try seq.append(self.gpa, oi);
     }
     var cur: []const u8 = lname;
     var cur_tmp = false;
@@ -976,6 +973,7 @@ pub fn tableColOfAlias(self: *Engine, table: []const u8, e: *sql.Expr, alias: ?[
                 const q = name[0..dot];
                 const qb = stripSchema(q);
                 const ok = std.ascii.eqlIgnoreCase(q, table) or std.ascii.eqlIgnoreCase(qb, table) or
+                    std.ascii.eqlIgnoreCase(q, stripSchema(table)) or std.ascii.eqlIgnoreCase(qb, stripSchema(table)) or
                     (alias != null and (std.ascii.eqlIgnoreCase(q, alias.?) or std.ascii.eqlIgnoreCase(qb, alias.?)));
                 if (!ok) break :blk null;
                 break :blk findCol(t, name[dot + 1 ..]);
@@ -5031,6 +5029,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                         2950 => "uuid",
                         3220 => "pg_lsn",
                         2281 => "internal",
+                        1700 => "numeric",
                         20 => "bigint",
                         21 => "smallint",
                         603 => "box",

@@ -811,6 +811,7 @@ pub fn exprToUsize(v: Value) EngineError!usize {
     return switch (v) {
         .int => |i| if (i < 0) 0 else @intCast(i),
         .float => |f| if (f < 0) 0 else @intFromFloat(f),
+        .text => |t| std.fmt.parseInt(usize, std.mem.trim(u8, t, " \t\r\n"), 10) catch 0,
         else => 0,
     };
 }

@@ -1097,44 +1097,6 @@ pub fn foldWhereEq(
     }
     return false;
 }
-fn exprHasSubquery(e: *sql.Expr) bool {
-    return switch (e.*) {
-        .scalar_sub, .in_subquery, .exists => true,
-        .binary => |b| exprHasSubquery(b.lhs) or exprHasSubquery(b.rhs),
-        .negate => |x| exprHasSubquery(x),
-        .bitnot => |x| exprHasSubquery(x),
-        .not => |x| exprHasSubquery(x),
-        .cast => |c| exprHasSubquery(c.operand),
-        .field => |f| exprHasSubquery(f.base),
-        .prefix_op => |x| exprHasSubquery(x.operand),
-        .at_zone => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.zone),
-        .at_local => |x| exprHasSubquery(x.operand),
-        .subscript => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.index),
-        .is_null => |x| exprHasSubquery(x.operand),
-        .like => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.pattern),
-        .in_list => |x| blk: {
-            if (exprHasSubquery(x.operand)) break :blk true;
-            for (x.items) |it| if (exprHasSubquery(it)) break :blk true;
-            break :blk false;
-        },
-        .between => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.low) or exprHasSubquery(x.high),
-        .call => |c| blk: {
-            for (c.args) |a| if (exprHasSubquery(a)) break :blk true;
-            break :blk false;
-        },
-        .case_expr => |c| blk: {
-            for (c.whens) |w| if (exprHasSubquery(w.cond) or exprHasSubquery(w.then)) break :blk true;
-            if (c.else_expr) |x| if (exprHasSubquery(x)) break :blk true;
-            break :blk false;
-        },
-        .row => |xs| blk: {
-            for (xs) |x| if (exprHasSubquery(x)) break :blk true;
-            break :blk false;
-        },
-        else => false,
-    };
-}
-
 pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!*sql.Select {
     var changed = false;
     var extra_where = std.ArrayList(*sql.Expr).empty;
@@ -1165,10 +1127,10 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
             if (eqs.items.len >= 1) {
                 j.on = eqs.items[0];
                 for (eqs.items[1..]) |e| {
-                    if (exprHasSubquery(e)) try deferred.append(alloc, e) else try more_extra[i].append(alloc, e);
+                    if (engine_mod.exprHasSubquery(e)) try deferred.append(alloc, e) else try more_extra[i].append(alloc, e);
                 }
                 for (others.items) |o| {
-                    if (exprHasSubquery(o)) try deferred.append(alloc, o) else try more_extra[i].append(alloc, o);
+                    if (engine_mod.exprHasSubquery(o)) try deferred.append(alloc, o) else try more_extra[i].append(alloc, o);
                 }
                 changed = true;
             }
@@ -1185,10 +1147,10 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
         if (eqs.items.len >= 1) {
             first.on = eqs.items[0];
             for (eqs.items[1..]) |e| {
-                if (exprHasSubquery(e)) try deferred.append(alloc, e) else try first_extra.append(alloc, e);
+                if (engine_mod.exprHasSubquery(e)) try deferred.append(alloc, e) else try first_extra.append(alloc, e);
             }
             for (others.items) |o| {
-                if (exprHasSubquery(o)) try deferred.append(alloc, o) else try first_extra.append(alloc, o);
+                if (engine_mod.exprHasSubquery(o)) try deferred.append(alloc, o) else try first_extra.append(alloc, o);
             }
             changed = true;
         }
@@ -1200,7 +1162,7 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
         if (j.extra_eqs.len == 0 or j.left or j.right) continue;
         var kept = std.ArrayList(*sql.Expr).empty;
         for (j.extra_eqs) |e| {
-            if (exprHasSubquery(e)) {
+            if (engine_mod.exprHasSubquery(e)) {
                 try deferred.append(alloc, e);
                 changed = true;
             } else try kept.append(alloc, e);
@@ -1211,7 +1173,7 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
     if (first.extra_eqs.len > 0 and !first.left and !first.right) {
         var kept = std.ArrayList(*sql.Expr).empty;
         for (first.extra_eqs) |e| {
-            if (exprHasSubquery(e)) {
+            if (engine_mod.exprHasSubquery(e)) {
                 try deferred.append(alloc, e);
                 changed = true;
             } else try kept.append(alloc, e);

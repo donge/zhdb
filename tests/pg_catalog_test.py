@@ -152,6 +152,43 @@ def main():
         "SELECT zc.v, zr.w FROM zc RIGHT JOIN zr ON zc.k = zr.k ORDER BY zr.k",
         [["a", "p"], [None, "q"]],
     )
+
+    # GORM/pgx metadata queries: pg_description, pg_type.typlen, the 3-way
+    # constraint view join, and bigserial identity assignment.
+    check("pg_description", "SELECT COUNT(*) FROM pg_catalog.pg_description", [["0"]])
+    check(
+        "gorm ColumnTypes",
+        "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, "
+        "c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, "
+        "8 * pgt.typlen, c.column_default, pd.description, c.identity_increment "
+        "FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname "
+        "LEFT JOIN pg_catalog.pg_description AS pd ON pd.objsubid = c.ordinal_position "
+        "AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name "
+        "AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) "
+        "WHERE table_catalog = 'postgres' AND table_schema = CURRENT_SCHEMA() AND table_name = 'zc'",
+    )
+    check(
+        "gorm constraint views",
+        "SELECT c.column_name, constraint_name, constraint_type "
+        "FROM information_schema.table_constraints tc "
+        "JOIN information_schema.constraint_column_usage AS ccu "
+        "USING (constraint_schema, constraint_catalog, table_name, constraint_name) "
+        "JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema "
+        "AND tc.table_name = c.table_name AND ccu.column_name = c.column_name "
+        "WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = 'postgres' "
+        "AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = 'zc'",
+    )
+    check("create serial", "CREATE TABLE zs (id bigserial PRIMARY KEY, name text)", [])
+    check("insert serial", "INSERT INTO zs(name) VALUES ('a') RETURNING id", [["1"]])
+    check("insert serial 2", "INSERT INTO zs(name) VALUES ('b') RETURNING id", [["2"]])
+
+    _ = query(sock, "BEGIN; SELECT * FROM z_no_such_table;")
+    checks += 1
+    _, abort_err = query(sock, "SELECT 1")
+    if abort_err is None or "current transaction is aborted" not in abort_err:
+        failures.append(f"aborted txn: {abort_err}")
+    query(sock, "ROLLBACK")
+    check("after rollback", "SELECT 1", [["1"]])
     # --- semi / anti join: IN (subquery) and EXISTS -----------------------
     check("create sa", "CREATE TABLE sa (k int, v int)", [])
     check("insert sa", "INSERT INTO sa VALUES (1,10),(2,20),(3,30),(4,40)", [])

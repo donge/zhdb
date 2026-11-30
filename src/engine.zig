@@ -971,6 +971,7 @@ pub fn colOfSide(t: *Table, tname: []const u8, alias: ?[]const u8, e: *sql.Expr)
                 if (std.mem.startsWith(u8, tname, "__join_")) return findColSlice(t.cols, n);
                 const qb = if (std.mem.lastIndexOfScalar(u8, q, '.')) |d| q[d + 1 ..] else q;
                 const ok = std.ascii.eqlIgnoreCase(q, tname) or std.ascii.eqlIgnoreCase(qb, tname) or
+                    std.ascii.eqlIgnoreCase(q, Engine.stripSchema(tname)) or std.ascii.eqlIgnoreCase(qb, Engine.stripSchema(tname)) or
                     (alias != null and (std.ascii.eqlIgnoreCase(q, alias.?) or std.ascii.eqlIgnoreCase(qb, alias.?)));
                 if (!ok) return null;
                 return findCol(t, n[dot + 1 ..]);
@@ -4560,6 +4561,26 @@ pub fn evalPredCtx(c: EvalCtx, e: *sql.Expr, idx: usize) bool {
             };
         },
     }
+}
+pub fn exprHasSubquery(e: *sql.Expr) bool {
+    return switch (e.*) {
+        .scalar_sub, .in_subquery, .exists => true,
+        .binary => |b| exprHasSubquery(b.lhs) or exprHasSubquery(b.rhs),
+        .negate, .bitnot, .not => |x| exprHasSubquery(x),
+        .cast => |c| exprHasSubquery(c.operand),
+        .is_null => |x| exprHasSubquery(x.operand),
+        .like => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.pattern),
+        .call => |c| blk: {
+            for (c.args) |a| if (exprHasSubquery(a)) break :blk true;
+            break :blk false;
+        },
+        .case_expr => |c| blk: {
+            for (c.whens) |w| if (exprHasSubquery(w.cond) or exprHasSubquery(w.then)) break :blk true;
+            if (c.else_expr) |x| if (exprHasSubquery(x)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
 }
 pub fn evalPredRow(e: *sql.Expr, row: []const Value) bool {
     return evalPredCtx(.{ .row = row }, e, 0);
