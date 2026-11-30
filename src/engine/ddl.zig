@@ -3208,8 +3208,11 @@ pub fn refreshCatalog(self: *Engine) void {
     };
     const defs_ty = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },       .{ .name = "typname", .type_name = "text" }, .{ .name = "typrelid", .type_name = "int" },
-        .{ .name = "typowner", .type_name = "text" }, .{ .name = "typdefaultbin", .type_name = "text" }, .{ .name = "typcollation", .type_name = "int" },
+        .{ .name = "typowner", .type_name = "int" },  .{ .name = "typdefaultbin", .type_name = "text" }, .{ .name = "typcollation", .type_name = "int" },
         .{ .name = "typlen", .type_name = "int" },
+        .{ .name = "typnamespace", .type_name = "int" }, .{ .name = "typacl", .type_name = "text" },
+        .{ .name = "typelem", .type_name = "int" },      .{ .name = "typarray", .type_name = "int" },
+        .{ .name = "typtype", .type_name = "text" },     .{ .name = "typisdefined", .type_name = "bool" },
     };
     const defs_stx = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },         .{ .name = "stxrelid", .type_name = "int" },    .{ .name = "stxname", .type_name = "text" },
@@ -3278,11 +3281,15 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "oid", .type_name = "int" },
         .{ .name = "amname", .type_name = "text" },
         .{ .name = "amtype", .type_name = "text" },
+        .{ .name = "amhandler", .type_name = "text" },
     };
     const defs_cast = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },
         .{ .name = "castsource", .type_name = "int" },
         .{ .name = "casttarget", .type_name = "int" },
+        .{ .name = "castfunc", .type_name = "int" },
+        .{ .name = "castcontext", .type_name = "text" },
+        .{ .name = "castmethod", .type_name = "text" },
     };
     const defs_pub = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "pubname", .type_name = "text" }, .{ .name = "puballtables", .type_name = "bool" } };
     const defs_pubns = [_]sql.ColumnDef{ .{ .name = "pnpubid", .type_name = "int" }, .{ .name = "pnnspid", .type_name = "int" } };
@@ -3331,7 +3338,80 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "datallowconn", .type_name = "bool" },
         .{ .name = "dathasloginevt", .type_name = "bool" },
     };
-    const defs_ip = [_]sql.ColumnDef{.{ .name = "objoid", .type_name = "int" }};
+    const defs_ip = [_]sql.ColumnDef{
+        .{ .name = "objoid", .type_name = "int" },   .{ .name = "classoid", .type_name = "int" },
+        .{ .name = "objsubid", .type_name = "int" }, .{ .name = "privtype", .type_name = "text" },
+        .{ .name = "initprivs", .type_name = "text" },
+    };
+    const defs_proc = [_]sql.ColumnDef{
+        .{ .name = "tableoid", .type_name = "int" },   .{ .name = "oid", .type_name = "int" },
+        .{ .name = "proname", .type_name = "text" },   .{ .name = "pronamespace", .type_name = "int" },
+        .{ .name = "proowner", .type_name = "int" },   .{ .name = "prolang", .type_name = "int" },
+        .{ .name = "pronargs", .type_name = "int" },   .{ .name = "proargtypes", .type_name = "text" },
+        .{ .name = "prorettype", .type_name = "int" }, .{ .name = "proacl", .type_name = "text" },
+        .{ .name = "prokind", .type_name = "text" },
+    };
+    const defs_opc = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },         .{ .name = "opcmethod", .type_name = "int" },
+        .{ .name = "opcname", .type_name = "text" },    .{ .name = "opcnamespace", .type_name = "int" },
+        .{ .name = "opcowner", .type_name = "int" },    .{ .name = "opcfamily", .type_name = "int" },
+        .{ .name = "opcintype", .type_name = "int" },   .{ .name = "opcdefault", .type_name = "bool" },
+        .{ .name = "opckeytype", .type_name = "int" },
+    };
+    const defs_opf = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },         .{ .name = "opfmethod", .type_name = "int" },
+        .{ .name = "opfname", .type_name = "text" },    .{ .name = "opfnamespace", .type_name = "int" },
+        .{ .name = "opfowner", .type_name = "int" },
+    };
+    const defs_amo = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },         .{ .name = "amopfamily", .type_name = "int" },
+        .{ .name = "amoplefttype", .type_name = "int" }, .{ .name = "amoprighttype", .type_name = "int" },
+        .{ .name = "amopstrategy", .type_name = "int" }, .{ .name = "amoppurpose", .type_name = "text" },
+        .{ .name = "amopopr", .type_name = "int" },     .{ .name = "amopmethod", .type_name = "int" },
+        .{ .name = "amopsortfamily", .type_name = "int" },
+    };
+    const defs_amp = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },          .{ .name = "amprocfamily", .type_name = "int" },
+        .{ .name = "amproclefttype", .type_name = "int" }, .{ .name = "amprocrighttype", .type_name = "int" },
+        .{ .name = "amprocnum", .type_name = "int" },    .{ .name = "amproc", .type_name = "int" },
+    };
+    const defs_prs = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "prsname", .type_name = "text" },
+        .{ .name = "prsnamespace", .type_name = "int" }, .{ .name = "prsstart", .type_name = "int" },
+        .{ .name = "prstoken", .type_name = "int" },   .{ .name = "prsend", .type_name = "int" },
+        .{ .name = "prsheadline", .type_name = "int" }, .{ .name = "prslextype", .type_name = "int" },
+    };
+    const defs_dict = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },         .{ .name = "dictname", .type_name = "text" },
+        .{ .name = "dictnamespace", .type_name = "int" }, .{ .name = "dictowner", .type_name = "int" },
+        .{ .name = "dicttemplate", .type_name = "int" }, .{ .name = "dictinitoption", .type_name = "text" },
+    };
+    const defs_tmpl = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },         .{ .name = "tmplname", .type_name = "text" },
+        .{ .name = "tmplnamespace", .type_name = "int" }, .{ .name = "tmplinit", .type_name = "int" },
+        .{ .name = "tmpllexize", .type_name = "int" },
+    };
+    const defs_cfg = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },         .{ .name = "cfgname", .type_name = "text" },
+        .{ .name = "cfgnamespace", .type_name = "int" }, .{ .name = "cfgowner", .type_name = "int" },
+        .{ .name = "cfgparser", .type_name = "int" },
+    };
+    const defs_cfgmap = [_]sql.ColumnDef{
+        .{ .name = "mapcfg", .type_name = "int" },      .{ .name = "maptokentype", .type_name = "int" },
+        .{ .name = "mapseqno", .type_name = "int" },    .{ .name = "mapdict", .type_name = "int" },
+    };
+    const defs_lang = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },          .{ .name = "lanname", .type_name = "text" },
+        .{ .name = "lanispl", .type_name = "bool" },     .{ .name = "lanpltrusted", .type_name = "bool" },
+        .{ .name = "lanplcallfoid", .type_name = "int" }, .{ .name = "laninline", .type_name = "int" },
+        .{ .name = "lanvalidator", .type_name = "int" }, .{ .name = "lanacl", .type_name = "text" },
+        .{ .name = "lanowner", .type_name = "int" },
+    };
+    const defs_trf = [_]sql.ColumnDef{
+        .{ .name = "tableoid", .type_name = "int" },  .{ .name = "oid", .type_name = "int" },
+        .{ .name = "trftype", .type_name = "int" },   .{ .name = "trfmethod", .type_name = "text" },
+        .{ .name = "trffromsql", .type_name = "int" }, .{ .name = "trftosql", .type_name = "int" },
+    };
     const defs_numa = [_]sql.ColumnDef{.{ .name = "name", .type_name = "text" }};
     const defs_prep = [_]sql.ColumnDef{
         .{ .name = "name", .type_name = "text" },     .{ .name = "statement", .type_name = "text" },    .{ .name = "parameter_types", .type_name = "text" }, .{ .name = "result_types", .type_name = "text" },
@@ -3358,6 +3438,8 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "ctid", .type_name = "int" },         .{ .name = "oid", .type_name = "int" },         .{ .name = "oprcom", .type_name = "int" },   .{ .name = "oprnegate", .type_name = "int" }, .{ .name = "oprname", .type_name = "text" },
         .{ .name = "oprleft", .type_name = "int" },      .{ .name = "oprright", .type_name = "int" },    .{ .name = "oprcode", .type_name = "text" }, .{ .name = "oprrest", .type_name = "text" },  .{ .name = "oprjoin", .type_name = "text" },
         .{ .name = "oprcanmerge", .type_name = "bool" }, .{ .name = "oprcanhash", .type_name = "bool" },
+        .{ .name = "oprnamespace", .type_name = "int" },  .{ .name = "oprowner", .type_name = "int" },
+        .{ .name = "oprkind", .type_name = "text" },
     };
     const cats = [_]struct { name: []const u8, defs: []const sql.ColumnDef }{
         .{ .name = "pg_namespace", .defs = &defs_ns },
@@ -3375,6 +3457,18 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_authid", .defs = &defs_auth },
         .{ .name = "pg_extension", .defs = &defs_ext },
         .{ .name = "pg_tablespace", .defs = &defs_tsp },
+        .{ .name = "pg_proc", .defs = &defs_proc },
+        .{ .name = "pg_transform", .defs = &defs_trf },
+        .{ .name = "pg_language", .defs = &defs_lang },
+        .{ .name = "pg_opclass", .defs = &defs_opc },
+        .{ .name = "pg_opfamily", .defs = &defs_opf },
+        .{ .name = "pg_amop", .defs = &defs_amo },
+        .{ .name = "pg_amproc", .defs = &defs_amp },
+        .{ .name = "pg_ts_parser", .defs = &defs_prs },
+        .{ .name = "pg_ts_dict", .defs = &defs_dict },
+        .{ .name = "pg_ts_template", .defs = &defs_tmpl },
+        .{ .name = "pg_ts_config", .defs = &defs_cfg },
+        .{ .name = "pg_ts_config_map", .defs = &defs_cfgmap },
         .{ .name = "pg_prepared_statements", .defs = &defs_prep },
         .{ .name = "pg_depend", .defs = &defs_dep },
         .{ .name = "pg_shdepend", .defs = &defs_shdep },
@@ -3465,7 +3559,11 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .oid = 1247, .name = "pg_type", .pk = true },                 .{ .oid = 1255, .name = "pg_proc", .pk = true },
         .{ .oid = 2601, .name = "pg_am", .pk = true },                   .{ .oid = 2610, .name = "pg_index", .pk = true },
         .{ .oid = 2609, .name = "pg_description", .pk = true },          .{ .oid = 3456, .name = "pg_collation", .pk = true },
-        .{ .oid = 1262, .name = "pg_database", .pk = true },
+        .{ .oid = 1262, .name = "pg_database", .pk = true },             .{ .oid = 3576, .name = "pg_transform", .pk = true },            .{ .oid = 2612, .name = "pg_language", .pk = true },             .{ .oid = 2616, .name = "pg_opclass", .pk = true },
+        .{ .oid = 2753, .name = "pg_opfamily", .pk = true },             .{ .oid = 2602, .name = "pg_amop", .pk = true },
+        .{ .oid = 2603, .name = "pg_amproc", .pk = true },              .{ .oid = 3601, .name = "pg_ts_parser", .pk = true },
+        .{ .oid = 3600, .name = "pg_ts_dict", .pk = true },              .{ .oid = 3764, .name = "pg_ts_template", .pk = true },
+        .{ .oid = 3602, .name = "pg_ts_config", .pk = true },            .{ .oid = 3603, .name = "pg_ts_config_map", .pk = true },
     };
     for (sys_rels) |sr| {
         add(self, "pg_class", &.{ .{ .int = sr.oid }, .{ .text = sr.name }, .{ .int = 11 }, .{ .text = "r" }, .{ .int = roleOid("zhdb") }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
@@ -3503,7 +3601,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .oid = 1082, .name = "date", .len = 4 },     .{ .oid = 2950, .name = "uuid", .len = 16 },
         .{ .oid = 17, .name = "bytea", .len = -1 },
     };
-    for (types) |ty| add(self, "pg_type", &.{ .{ .int = ty.oid }, .{ .text = ty.name }, .{ .int = 0 }, .{ .text = "zhdb" }, .null, .{ .int = 0 }, .{ .int = ty.len } });
+    for (types) |ty| add(self, "pg_type", &.{ .{ .int = ty.oid }, .{ .text = ty.name }, .{ .int = 0 }, .{ .int = roleOid("zhdb") }, .null, .{ .int = 0 }, .{ .int = ty.len }, .{ .int = 11 }, .null, .{ .int = 0 }, .{ .int = 0 }, .{ .text = "b" }, .{ .boolean = true } });
     var comp_it = self.composites.iterator();
     var comp_keys = std.ArrayList([]const u8).empty;
     defer comp_keys.deinit(gpa);
@@ -3517,7 +3615,7 @@ pub fn refreshCatalog(self: *Engine) void {
         const toid = self.comp_oids.get(cname) orelse 0;
         if (toid == 0) continue;
         const cowner = self.catDup(self.ownerOf("type", cname));
-        add(self, "pg_type", &.{ .{ .int = toid }, .{ .text = cname }, .{ .int = toid }, .{ .text = cowner }, .null });
+        add(self, "pg_type", &.{ .{ .int = toid }, .{ .text = cname }, .{ .int = toid }, .{ .int = roleOid(cowner) }, .null, .null, .null, .{ .int = 2200 }, .null, .{ .int = 0 }, .{ .int = 0 }, .{ .text = "c" }, .{ .boolean = true } });
         add(self, "pg_class", &.{ .{ .int = toid }, .{ .text = cname }, .{ .int = 2200 }, .{ .text = "c" }, .{ .int = roleOid(cowner) }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
     }
     var dom_it = self.domains.iterator();
@@ -3533,7 +3631,7 @@ pub fn refreshCatalog(self: *Engine) void {
         const doid = self.domain_oids.get(dname) orelse 0;
         if (doid == 0) continue;
         const dflt: Value = if (self.domain_defaults.get(dname)) |dt| .{ .text = self.catDup(dt) } else .null;
-        add(self, "pg_type", &.{ .{ .int = doid }, .{ .text = dname }, .{ .int = 0 }, .{ .text = "zhdb" }, dflt });
+        add(self, "pg_type", &.{ .{ .int = doid }, .{ .text = dname }, .{ .int = 0 }, .{ .int = roleOid("zhdb") }, dflt, .null, .null, .{ .int = 2200 }, .null, .{ .int = 0 }, .{ .int = 0 }, .{ .text = "d" }, .{ .boolean = true } });
     }
     var st_it = self.stats_defs.iterator();
     while (st_it.next()) |e| {
@@ -3594,7 +3692,7 @@ pub fn refreshCatalog(self: *Engine) void {
     }
     const Ams = struct { oid: i64, name: []const u8 };
     const ams = [_]Ams{ .{ .oid = 403, .name = "btree" }, .{ .oid = 405, .name = "hash" }, .{ .oid = 783, .name = "gist" }, .{ .oid = 4000, .name = "spgist" }, .{ .oid = 2742, .name = "gin" }, .{ .oid = 3580, .name = "brin" } };
-    for (ams) |a2| add(self, "pg_am", &.{ .{ .int = a2.oid }, .{ .text = a2.name }, .{ .text = "i" } });
+    for (ams) |a2| add(self, "pg_am", &.{ .{ .int = a2.oid }, .{ .text = a2.name }, .{ .text = "i" }, .{ .text = "heap_tableam_handler" } });
     for (self.agg_seq.items) |k| {
         const ag = self.aggs.get(k) orelse continue;
         var nb2: [256]u8 = undefined;
@@ -3669,7 +3767,7 @@ pub fn refreshCatalog(self: *Engine) void {
     var opit = self.ops.iterator();
     while (opit.next()) |e| {
         const op = e.value_ptr.*;
-        add(self, "pg_operator", &.{ .{ .int = 0 }, .{ .int = op.oid }, .{ .int = op.commutator }, .{ .int = op.negator }, .{ .text = op.name }, .{ .int = self.typeOid(op.left) }, .{ .int = self.typeOid(op.right) }, .{ .text = op.proc }, .{ .text = op.restrict }, .{ .text = op.join_sel }, .{ .boolean = op.canmerge }, .{ .boolean = op.canhash } });
+        add(self, "pg_operator", &.{ .{ .int = 0 }, .{ .int = op.oid }, .{ .int = op.commutator }, .{ .int = op.negator }, .{ .text = op.name }, .{ .int = self.typeOid(op.left) }, .{ .int = self.typeOid(op.right) }, .{ .text = op.proc }, .{ .text = op.restrict }, .{ .text = op.join_sel }, .{ .boolean = op.canmerge }, .{ .boolean = op.canhash }, .{ .int = 11 }, .{ .int = roleOid("zhdb") }, .{ .text = "b" } });
         if (self.func_oids.get(op.proc)) |fo| {
             add(self, "pg_depend", &.{ .{ .int = 2617 }, .{ .int = op.oid }, .{ .int = 0 }, .{ .int = 1255 }, .{ .int = fo }, .{ .int = 0 }, .{ .text = "n" } });
         }
