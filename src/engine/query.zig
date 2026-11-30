@@ -4289,6 +4289,30 @@ pub fn clearSubqueries(self: *Engine, sets_base: usize, exists_base: usize) void
 pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
     var lb: [128]u8 = undefined;
     const nl = std.ascii.lowerString(lb[0..@min(name.len, lb.len)], name[0..@min(name.len, lb.len)]);
+    if (std.ascii.eqlIgnoreCase(nl, "pg_tables") or std.ascii.eqlIgnoreCase(nl, "pg_catalog.pg_tables")) {
+        if (self.info_tables.get(nl)) |t| return t;
+        const defs_pgt = [_]sql.ColumnDef{
+            .{ .name = "schemaname", .type_name = "text" }, .{ .name = "tablename", .type_name = "text" },
+            .{ .name = "tableowner", .type_name = "text" }, .{ .name = "tablespace", .type_name = "text" },
+            .{ .name = "hasindexes", .type_name = "bool" }, .{ .name = "hasrules", .type_name = "bool" },
+            .{ .name = "hastriggers", .type_name = "bool" }, .{ .name = "rowsecurity", .type_name = "bool" },
+        };
+        const t = Table.create(self.gpa, name, &defs_pgt) catch return null;
+        var it = self.tables.iterator();
+        while (it.next()) |e| {
+            const tt = e.value_ptr.*;
+            const base_name = stripSchema(tt.name);
+            if (std.mem.startsWith(u8, base_name, "pg_") or std.mem.startsWith(u8, base_name, "__")) continue;
+            const schema = if (std.mem.lastIndexOfScalar(u8, tt.name, '.')) |d| tt.name[0..d] else "public";
+            _ = engine_mod.appendStoredRow(self.gpa, t, &.{
+                .{ .text = schema }, .{ .text = base_name }, .{ .text = "zhdb" }, .{ .text = "" },
+                .{ .boolean = false }, .{ .boolean = false }, .{ .boolean = false }, .{ .boolean = false },
+            }) catch continue;
+        }
+        const key = self.gpa.dupe(u8, nl) catch return t;
+        self.info_tables.put(key, t) catch {};
+        return t;
+    }
     if (!std.mem.startsWith(u8, nl, "information_schema.")) return null;
     if (self.info_tables.get(nl)) |t| return t;
     const base = nl["information_schema.".len..];

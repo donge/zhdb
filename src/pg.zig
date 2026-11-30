@@ -1362,7 +1362,16 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
         try body.appendSlice(alloc, &nc);
         for (0..res.copy_cols) |_| try body.appendSlice(alloc, &[_]u8{ 0, 0 });
         try writeMsg(writer, 'H', body.items);
-        if (data.len > 0) try writeMsg(writer, 'd', data);
+        if (data.len > 0) {
+            // PostgreSQL sends COPY TO data one row per CopyData message; clients
+            // such as libpqxx `stream_from` rely on row boundaries being visible.
+            var start: usize = 0;
+            while (start < data.len) {
+                const end = if (std.mem.indexOfScalarPos(u8, data, start, '\n')) |nl| nl + 1 else data.len;
+                try writeMsg(writer, 'd', data[start..end]);
+                start = end;
+            }
+        }
         try writeMsg(writer, 'c', "");
         var nn: usize = 0;
         while (nn < engine_mod.noticeCount()) : (nn += 1) {

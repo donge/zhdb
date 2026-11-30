@@ -3207,6 +3207,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "atthasdef", .type_name = "bool" },      .{ .name = "attcollation", .type_name = "int" },  .{ .name = "attidentity", .type_name = "text" },
         .{ .name = "attgenerated", .type_name = "text" },   .{ .name = "attisdropped", .type_name = "bool" }, .{ .name = "attislocal", .type_name = "bool" },
         .{ .name = "attinhcount", .type_name = "int" }, .{ .name = "attstattarget", .type_name = "int" },
+        .{ .name = "attndims", .type_name = "int" },
     };
     const defs_attrdef = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "adrelid", .type_name = "int" }, .{ .name = "adnum", .type_name = "int" }, .{ .name = "adbin", .type_name = "text" } };
     const defs_collation = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "collname", .type_name = "text" } };
@@ -3507,7 +3508,7 @@ pub fn refreshCatalog(self: *Engine) void {
                         ty = engine_mod.pgAttrTypeOid(itb.cols[ici]);
                     };
                 }
-                add(self, "pg_attribute", &.{ .{ .int = row_oid }, .{ .text = ic.name }, .{ .int = ty }, .{ .int = @intCast(ii + 1) }, .{ .text = "x" }, .{ .boolean = false }, .{ .text = "" }, .{ .text = "" }, .{ .int = -1 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 } });
+                add(self, "pg_attribute", &.{ .{ .int = row_oid }, .{ .text = ic.name }, .{ .int = ty }, .{ .int = @intCast(ii + 1) }, .{ .text = "x" }, .{ .boolean = false }, .{ .text = "" }, .{ .text = "" }, .{ .int = -1 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 }, .{ .int = 0 } });
             }
         }
     }
@@ -3813,7 +3814,7 @@ pub fn refreshCatalog(self: *Engine) void {
         }
         for (t.cols, 0..) |c, i| {
             const ty: i64 = engine_mod.pgAttrTypeOid(c);
-            add(self, "pg_attribute", &.{ .{ .int = oid }, .{ .text = c.name }, .{ .int = ty }, .{ .int = @intCast(i + 1) }, .{ .text = if (c.storage.len > 0) c.storage else if (c.ty == .text or c.ty == .date or c.ty == .timestamp) "x" else "p" }, .{ .boolean = c.not_null }, .{ .text = c.default_text }, .{ .text = c.compression }, .{ .int = engine_mod.pgAttrTypmod(c) }, .{ .boolean = c.default_text.len > 0 }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 } });
+            add(self, "pg_attribute", &.{ .{ .int = oid }, .{ .text = c.name }, .{ .int = ty }, .{ .int = @intCast(i + 1) }, .{ .text = if (c.storage.len > 0) c.storage else if (c.ty == .text or c.ty == .date or c.ty == .timestamp) "x" else "p" }, .{ .boolean = c.not_null }, .{ .text = c.default_text }, .{ .text = c.compression }, .{ .int = engine_mod.pgAttrTypmod(c) }, .{ .boolean = c.default_text.len > 0 }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 }, .{ .int = 0 } });
             if (c.default_text.len > 0) add(self, "pg_attrdef", &.{ .{ .int = oid * 100 + @as(i64, @intCast(i + 1)) }, .{ .int = oid }, .{ .int = @intCast(i + 1) }, .{ .text = c.default_text } });
         }
     }
@@ -3832,7 +3833,7 @@ pub fn refreshCatalog(self: *Engine) void {
             if (self.find(o.name)) |t| {
                 for (t.cols, 0..) |c, ci| {
                     const ty: i64 = engine_mod.pgAttrTypeOid(c);
-                    add(self, "pg_attribute", &.{ .{ .int = robj }, .{ .text = c.name }, .{ .int = ty }, .{ .int = @intCast(ci + 1) }, .{ .text = "" }, .{ .boolean = c.not_null }, .{ .text = c.default_text }, .{ .text = "" }, .{ .int = engine_mod.pgAttrTypmod(c) }, .{ .boolean = c.default_text.len > 0 }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 } });
+                    add(self, "pg_attribute", &.{ .{ .int = robj }, .{ .text = c.name }, .{ .int = ty }, .{ .int = @intCast(ci + 1) }, .{ .text = "" }, .{ .boolean = c.not_null }, .{ .text = c.default_text }, .{ .text = "" }, .{ .int = engine_mod.pgAttrTypmod(c) }, .{ .boolean = c.default_text.len > 0 }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 }, .{ .int = 0 } });
                     if (c.default_text.len > 0) add(self, "pg_attrdef", &.{ .{ .int = robj * 100 + @as(i64, @intCast(ci + 1)) }, .{ .int = robj }, .{ .int = @intCast(ci + 1) }, .{ .text = c.default_text } });
                 }
             }
@@ -3860,7 +3861,7 @@ pub fn refreshCatalog(self: *Engine) void {
                 var vt = self.tables.iterator();
                 while (vt.next()) |te| if (findCol(te.value_ptr.*, vit.expr.column)) |vci| { vty = engine_mod.pgAttrTypeOid(te.value_ptr.*.cols[vci]); break; };
             }
-            add(self, "pg_attribute", &.{ .{ .int = v_oid }, .{ .text = nm }, .{ .int = vty }, .{ .int = @intCast(vi + 1) }, .{ .text = "x" }, .{ .boolean = false }, .{ .text = "" }, .{ .text = "" }, .{ .int = -1 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 } });
+            add(self, "pg_attribute", &.{ .{ .int = v_oid }, .{ .text = nm }, .{ .int = vty }, .{ .int = @intCast(vi + 1) }, .{ .text = "x" }, .{ .boolean = false }, .{ .text = "" }, .{ .text = "" }, .{ .int = -1 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .boolean = false }, .{ .boolean = true }, .{ .int = 0 }, .{ .int = -1 }, .{ .int = 0 } });
         };
         voi += 1;
     }
