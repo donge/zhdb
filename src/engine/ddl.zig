@@ -3268,6 +3268,13 @@ pub fn refreshCatalog(self: *Engine) void {
     const defs_pub = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "pubname", .type_name = "text" }, .{ .name = "puballtables", .type_name = "bool" } };
     const defs_pubns = [_]sql.ColumnDef{ .{ .name = "pnpubid", .type_name = "int" }, .{ .name = "pnnspid", .type_name = "int" } };
     const defs_pubrel = [_]sql.ColumnDef{ .{ .name = "prpubid", .type_name = "int" }, .{ .name = "prrelid", .type_name = "int" }, .{ .name = "prqual", .type_name = "text" }, .{ .name = "prattrs", .type_name = "text" } };
+    const defs_description = [_]sql.ColumnDef{
+        .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" },
+        .{ .name = "objsubid", .type_name = "int" }, .{ .name = "description", .type_name = "text" },
+    };
+    const defs_shdescription = [_]sql.ColumnDef{
+        .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" }, .{ .name = "description", .type_name = "text" },
+    };
     const defs_policy = [_]sql.ColumnDef{ .{ .name = "polname", .type_name = "text" }, .{ .name = "polpermissive", .type_name = "bool" }, .{ .name = "polroles", .type_name = "text" }, .{ .name = "polqual", .type_name = "text" }, .{ .name = "polwithcheck", .type_name = "text" }, .{ .name = "polcmd", .type_name = "text" }, .{ .name = "polrelid", .type_name = "int" } };
     const defs_con = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },
@@ -3340,6 +3347,8 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_shdepend", .defs = &defs_shdep },
         .{ .name = "pg_constraint", .defs = &defs_con },
         .{ .name = "pg_policy", .defs = &defs_policy },
+        .{ .name = "pg_description", .defs = &defs_description },
+        .{ .name = "pg_shdescription", .defs = &defs_shdescription },
         .{ .name = "pg_publication", .defs = &defs_pub },
         .{ .name = "pg_publication_namespace", .defs = &defs_pubns },
         .{ .name = "pg_publication_rel", .defs = &defs_pubrel },
