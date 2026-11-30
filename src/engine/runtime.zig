@@ -880,19 +880,7 @@ pub fn borrowScratch(self: *Engine, need: usize) []u8 {
 }
 pub fn returnScratch(self: *Engine, buf: []u8) void {
     if (buf.len == 0) return;
-    self.scratch_lock.lock();
-    if (self.scratch_pool.items.len < 3) {
-        self.scratch_pool.append(self.gpa, buf) catch {
-            self.scratch_lock.unlock();
-            self.gpa.free(buf);
-            return;
-        };
-    } else {
-        self.scratch_lock.unlock();
-        self.gpa.free(buf);
-        return;
-    }
-    self.scratch_lock.unlock();
+    self.gpa.free(buf);
 }
 pub fn tempTables(self: *Engine) *std.StringHashMap(*Table) {
     if (engine_mod.tls_temp_tables == null) engine_mod.tls_temp_tables = std.StringHashMap(*Table).init(self.gpa);

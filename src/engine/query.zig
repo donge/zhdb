@@ -3921,6 +3921,7 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                 rids.clearRetainingCapacity();
                 try ridx.?.range(self.gpa, lo, hi, &rids);
                 for (rids.items) |ri| {
+                    if (ri >= rt.rows.items.len or rt.rows.items[ri].len != rt.cols.len) continue;
                     matched = true;
                     const rrow = rt.rows.items[ri];
                     const row = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);

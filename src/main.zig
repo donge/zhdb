@@ -1474,7 +1474,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
         var best: f64 = std.math.inf(f64);
         var rows: usize = 0;
         var attempt: usize = 0;
-        var qarena = std.heap.ArenaAllocator.init(if (std.c.getenv("ZHDB_QARENA_GPA") != null) gpa else std.heap.page_allocator);
+        var qarena = std.heap.ArenaAllocator.init(gpa);
         while (attempt < repeat) : (attempt += 1) {
             _ = qarena.reset(.retain_capacity);
             const a = qarena.allocator();

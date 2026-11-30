@@ -21,16 +21,16 @@ const rr_alloc = owner orelse a; const rr = rr_alloc.alloc(u32, nrows) catch ret
 self.row_ref = rr; self.row_len = rl; self.refs_owner = owner; } const off = self.patched.len; const need = off + text.len; if (need > self.patched_cap) { const newcap = @max(need, @max(64, self.patched_cap * 2));
 const buf_alloc = owner orelse a; const nb = buf_alloc.alloc(u8, newcap) catch return false; if (off > 0) @memcpy(nb[0..off], self.patched); if (self.patched_owner) |o| { if (self.patched_cap > 0) o.free(self.patched.ptr[0..self.patched_cap]);
 } self.patched = nb[0..off]; self.patched_cap = newcap; self.patched_owner = owner; } if (text.len > 0) @memcpy(self.patched.ptr[off..need], text); self.patched = self.patched.ptr[0..need]; self.row_ref.?[ri] = @intCast(off);
-self.row_len.?[ri] = @intCast(text.len); return true; } }; pub const DictLoad = struct { tab: []u64 = &.{}, mask: usize = 0, offs: []u32, bytes: []u8, ids: []u32, used: usize = 0,
+self.row_len.?[ri] = @intCast(text.len); return true; } }; pub const DictLoad = struct { tab: []u32 = &.{}, mask: usize = 0, offs: []u32, bytes: []u8, ids: []u32, used: usize = 0,
 ndv: usize = 0, gpa: std.mem.Allocator, fn hashOf(text: []const u8) u32 { const len = text.len; var a: u64 = @as(u64, len) *% 0x9E3779B97F4A7C15; if (len >= 8) { a ^= std.mem.readInt(u64, text[0..8], .little);
 a ^= std.mem.readInt(u64, text[len - 8 ..][0..8], .little) *% 0xC2B2AE3D27D4EB4F; if (len >= 32) { const mid = (len / 2) - 4; a ^= std.mem.readInt(u64, text[mid..][0..8], .little) *% 0x165667B19E3779F9;
 } } else if (len > 0) { var v: u64 = 0; for (text, 0..) |b, i| v |= @as(u64, b) << @intCast(8 * i); a ^= v; } a ^= a >> 33; a *%= 0xFF51AFD7ED558CCD; a ^= a >> 33; return @as(u32, @truncate(a)) | 1;
-} fn grow(self: *DictLoad) !void { const ncap: usize = if (self.tab.len == 0) 1 << 12 else self.tab.len * 2; const nt = try self.gpa.alloc(u64, ncap); @memset(nt, 0); const nmask = ncap - 1;
-for (0..self.ndv) |id| { const h = hashOf(self.bytes[self.offs[id]..self.offs[id + 1]]); var slot = @as(usize, h) & nmask; while (nt[slot] != 0) slot = (slot + 1) & nmask; nt[slot] = (@as(u64, h) << 32) | @as(u64, id + 1);
-} if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = nt; self.mask = nmask; } fn intern(self: *DictLoad, text: []const u8) !u32 { if (self.tab.len == 0 or (self.ndv + 1) * 10 >= self.tab.len * 7) try self.grow();
+} fn grow(self: *DictLoad) !void { const ncap: usize = if (self.tab.len == 0) 1 << 12 else self.tab.len * 2; const nt = try self.gpa.alloc(u32, ncap); @memset(nt, 0); const nmask = ncap - 1;
+for (0..self.ndv) |id| { const h = hashOf(self.bytes[self.offs[id]..self.offs[id + 1]]); var slot = @as(usize, h) & nmask; while (nt[slot] != 0) slot = (slot + 1) & nmask; nt[slot] = @intCast(id + 1);
+} if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = nt; self.mask = nmask; } fn intern(self: *DictLoad, text: []const u8) !u32 { if (self.tab.len == 0 or (self.ndv + 1) * 10 >= self.tab.len * 8) try self.grow();
 const h = hashOf(text); var slot = @as(usize, h) & self.mask; while (true) { const e = self.tab[slot]; if (e == 0) { if (self.used + text.len > self.bytes.len or self.ndv + 1 >= self.offs.len) return error.NoSpaceLeft;
 const off = self.used; if (text.len > 0) @memcpy(self.bytes[off .. off + text.len], text); self.used += text.len; self.offs[self.ndv] = @intCast(off); self.ndv += 1; self.offs[self.ndv] = @intCast(self.used);
-const id: u32 = @intCast(self.ndv - 1); self.tab[slot] = (@as(u64, h) << 32) | @as(u64, id + 1); return id; } const id: u32 = @as(u32, @truncate(e)) - 1; if (@as(u32, @truncate(e >> 32)) == h and
+const id: u32 = @intCast(self.ndv - 1); self.tab[slot] = id + 1; return id; } const id: u32 = e - 1; if (
 std.mem.eql(u8, text, self.bytes[self.offs[id]..self.offs[id + 1]])) return id; slot = (slot + 1) & self.mask; } } fn deinit(self: *DictLoad) void { if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = &.{};
 } }; pub const Data = union(enum) { ints: []i64, ints8: []i8, ints16: []i16, ints32: []i32, floats: []f64, strs: StrData, pub inline fn isInt(self: Data) bool { return switch (self) {
 .ints, .ints8, .ints16, .ints32 => true, else => false, }; } pub inline fn intAt(self: Data, ri: usize) i64 { return switch (self) { .ints => |a| a[ri], .ints8 => |a| a[ri], .ints16 => |a| a[ri],
@@ -86,7 +86,7 @@ const off = if (sd.offsets.len > self.nrows) sd.offsets else (a.alloc(u32, self.
 } sd.offsets = off; sd.bytes = sd.patched; sd.bytes_owner = sd.patched_owner; sd.bytes_cap = sd.patched_cap; sd.offsets_cap = 0; if (sd.refs_owner) |o| { if (sd.row_ref) |rr| o.free(rr); if (sd.row_len) |rl| o.free(rl);
 sd.refs_owner = null; } sd.row_ref = null; sd.row_len = null; sd.patched = &.{}; sd.patched_cap = 0; sd.patched_owner = null; } } fn finishDictLoad(self: *Table) !void { const a = self.arena.allocator();
 for (0..self.dict_load.len) |ci| { const dlp = &self.dict_load[ci]; if (dlp.* == null) continue; const dl = &dlp.*.?; const nrows = self.nrows; if (dl.ndv == 0) { self.data[ci] = .{ .strs = .{ .offsets = &.{}, .bytes = &.{} } };
-dl.deinit(); dlp.* = null; continue; } const first = try a.alloc(u32, dl.ndv); @memset(first, std.math.maxInt(u32)); for (dl.ids[0..nrows], 0..) |id, ri| { if (first[id] == std.math.maxInt(u32)) first[id] = @intCast(ri);
+dl.deinit(); dlp.* = null; continue; } if (dl.tab.len > 0) { self.heap.free(dl.tab); dl.tab = &.{}; } const first = try a.alloc(u32, dl.ndv); @memset(first, std.math.maxInt(u32)); for (dl.ids[0..nrows], 0..) |id, ri| { if (first[id] == std.math.maxInt(u32)) first[id] = @intCast(ri);
 } const counts = try a.alloc(u32, dl.ndv); @memset(counts, 0); for (dl.ids[0..nrows]) |id| counts[id] += 1; var rank: []u32 = &.{}; var byrank: []u32 = &.{}; if (dl.ndv <= 100_000 and dl.ndv > 1) {
 const ord_opt: ?[]u32 = a.alloc(u32, dl.ndv) catch null; const rk_opt: ?[]u32 = a.alloc(u32, dl.ndv) catch null; if (ord_opt != null and rk_opt != null) { const ord = ord_opt.?; const rk = rk_opt.?; for (ord, 0..) |*o, i| o.* = @intCast(i);
 const Ctx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { const sx = ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]]; const sy = ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]];
@@ -211,7 +211,7 @@ if (ri >= self.nrows) return; if (self.tomb == null) { if (!deleted) return; con
 if (!self.data[ci].isInt()) return; const nb = (self.nrows + self.block_rows - 1) / self.block_rows; if (nb == 0) return; const st = try a.alloc(BlockStat, nb); var b: usize = 0; while (b < nb) : (b += 1) {
 const r0 = b * self.block_rows; const r1 = @min(r0 + self.block_rows, self.nrows); var mn = self.data[ci].intAt(r0); var mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
 mx = @max(mx, v); } st[b] = .{ .min = mn, .max = mx }; } self.stats[ci] = st; } pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
-if (std.c.getenv("ZHDB_NO_INTENC") != null) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
+if (std.c.getenv("ZHDB_NO_INTENC") != null or self.nrows > 5_000_000) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
 for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) continue;
 } } const limit: usize = @max(1024, self.nrows / 4); const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);

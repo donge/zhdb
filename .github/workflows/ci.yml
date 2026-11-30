@@ -125,6 +125,7 @@ jobs:
           python3 tests/pg_protocol_test.py 5432
           python3 tests/pg_extended_probe.py 5432
           python3 tests/pg_describe_probe.py 5432
+          python3 tests/pg_concurrency_probe.py 5432
           python3 tests/pg_protocol_probe.py 5433 postgres
       - name: Server logs
         if: always()

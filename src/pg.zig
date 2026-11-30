@@ -913,11 +913,11 @@ fn materializeReferenced(server: *Server, io: std.Io, stmt: sql.Stmt) void {
     server.mutex.unlock(io);
 }
 fn canShareSelect(server: *Server, sel: *sql.Select) bool {
-    var names: [64][]const u8 = undefined;
-    var n: usize = 0;
-    if (!collectTables(sel, &names, &n, 0)) return false;
+    var names: [64][]const u8 = undefined; var n: usize = 0;
+    if (!collectTables(sel, &names, &n, 0) or sel.join != null or sel.more_joins.len > 0 or sel.extra_from.len > 0) return false;
     for (0..n) |i| {
         const nm = names[i];
+        if (std.mem.startsWith(u8, nm, "pg_") or std.mem.startsWith(u8, nm, "information_schema.")) return false;
         const rc = server.engine.rowCount(nm) orelse return false;
         if (rc == 0 and server.engine.isLazy(nm)) return false;
     }

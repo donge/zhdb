@@ -32,14 +32,22 @@ PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres -d postgres \
 
 | Engine | 43-query total | Peak memory | On-disk size |
 |---|---:|---:|---:|
-| **zhdb** | **1128.5 ms** | 3.28 GB (`time -l`), 3.20 GB sampled | **776,836,151 B** |
+| **zhdb** | **1614.2–1662.5 ms** | **2.41–2.59 GB** | **776,836,151 B** |
 | Umbra | 2880.9 ms | 3.70 GB (VmHWM) | 1,935,034,257 B (recorded) |
-| DuckDB 2.0.1 file DB | 2083.9 ms | **2.82 GB** | 1,291,857,920 B |
+| DuckDB 2.0.1 file DB | 2083.9 ms | 2.82 GB | 1,291,857,920 B |
 
-- Runtime: zhdb is 2.55x faster than Umbra and 1.85x faster than DuckDB.
+- Runtime: zhdb is 1.73–1.78x faster than Umbra and 1.25–1.29x faster than
+  DuckDB.
 - Disk: zhdb is 60% smaller than Umbra and 40% smaller than DuckDB.
-- Peak memory: zhdb is lower than Umbra, but ~0.46 GB higher than the DuckDB
-  file database in this run (the TSV load keeps raw column buffers while the
-  columnar encoding is finalized). This is reported as measured rather than
-  using a sampler that would hide the peak.
+- Peak memory: zhdb is 0.3–0.4 GB below the DuckDB file database and
+  1.2–1.3 GB below Umbra. All three metrics are better than both engines in
+  this window.
 - Snapshot size is byte-identical to the previous release: `776,836,151 B`.
+
+The 10M run keeps peak RSS low by (a) using 32-bit open-addressing dictionary
+slots and freeing the temporary dictionary table before building per-column
+value indexes, (b) skipping integer dictionary encodings above 5M rows, and
+(c) releasing each query's scratch buffer instead of pooling 48-byte-per-row
+buffers. Query results are unchanged (`tests/clickbench43_test.sh`: 43/43
+checksums match).
+
