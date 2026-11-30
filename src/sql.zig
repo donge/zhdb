@@ -520,7 +520,7 @@ pub const Stmt = union(enum) {
     update: struct { table: []const u8, assignments: []Assignment, where: ?*Expr, returning: []*Expr = &.{} },
     truncate: []const u8,
     analyze: []const u8,
-    create_index: struct { name: []const u8, table: []const u8, col: []const u8, unique: bool = false, fillfactor: ?i64 = null, expr_func: []const u8 = "", am: []const u8 = "btree", index_cols: []IndexCol = &.{}, include: []const []const u8 = &.{}, reloptions: []RelOption = &.{}, where_text: []const u8 = "", expr_cols: []const []const u8 = &.{} },
+    create_index: struct { name: []const u8, table: []const u8, col: []const u8, unique: bool = false, fillfactor: ?i64 = null, expr_func: []const u8 = "", am: []const u8 = "btree", index_cols: []IndexCol = &.{}, include: []const []const u8 = &.{}, reloptions: []RelOption = &.{}, where_text: []const u8 = "", expr_cols: []const []const u8 = &.{}, if_not_exists: bool = false },
     vacuum: ?[]const u8,
     security_label: struct { provider: ?[]const u8 },
     create_role: struct { name: []const u8, is_user: bool, opts: RoleOpts },
@@ -1976,9 +1976,12 @@ pub const Parser = struct {
         if (self.eatKw("unique")) unique_index = true;
         if (self.eatKw("index")) {
             _ = self.eatKw("concurrently");
-            _ = self.eatKw("if");
-            _ = self.eatKw("not");
-            _ = self.eatKw("exists");
+            var idx_if = false;
+            if (self.eatKw("if")) {
+                _ = self.eatKw("not");
+                _ = self.eatKw("exists");
+                idx_if = true;
+            }
             var name: []const u8 = "";
             if (!self.atKw("on")) name = try self.expectIdent();
             try self.expectKw("on");
@@ -2104,7 +2107,7 @@ pub const Parser = struct {
                 try nb.appendSlice(self.alloc, "_idx");
                 name = try nb.toOwnedSlice(self.alloc);
             }
-            return .{ .create_index = .{ .name = name, .table = table, .col = col, .unique = unique_index, .fillfactor = fillfactor, .expr_func = expr_func, .am = am, .index_cols = try icols.toOwnedSlice(self.alloc), .include = try inc.toOwnedSlice(self.alloc), .reloptions = relopts, .where_text = where_text, .expr_cols = try ecols.toOwnedSlice(self.alloc) } };
+            return .{ .create_index = .{ .name = name, .table = table, .col = col, .unique = unique_index, .fillfactor = fillfactor, .expr_func = expr_func, .am = am, .index_cols = try icols.toOwnedSlice(self.alloc), .include = try inc.toOwnedSlice(self.alloc), .reloptions = relopts, .where_text = where_text, .expr_cols = try ecols.toOwnedSlice(self.alloc), .if_not_exists = idx_if } };
         }
         if (self.eatKw("materialized")) return .{ .raw = self.src };
         const or_replace = or_replace_top;

@@ -4321,6 +4321,23 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
     const defs: ?[]const sql.ColumnDef = if (std.mem.eql(u8, base, "tables")) &defs_tables else if (std.mem.eql(u8, base, "columns")) &defs_columns else if (std.mem.eql(u8, base, "schemata")) &defs_schemata else if (std.mem.eql(u8, base, "table_constraints")) &defs_cons else if (std.mem.eql(u8, base, "key_column_usage")) &defs_kcu else if (std.mem.eql(u8, base, "statistics")) &defs_stats else null;
     const dd = defs orelse return null;
     const t = Table.create(self.gpa, name, dd) catch return null;
+    if (std.mem.eql(u8, base, "tables") or std.mem.eql(u8, base, "columns")) {
+        var it = self.tables.iterator();
+        while (it.next()) |e| {
+            const tt = e.value_ptr.*;
+            const base_name = stripSchema(tt.name);
+            if (std.mem.startsWith(u8, base_name, "pg_") or std.mem.startsWith(u8, base_name, "__")) continue;
+            const schema = if (std.mem.lastIndexOfScalar(u8, tt.name, '.')) |d| tt.name[0..d] else "public";
+            if (std.mem.eql(u8, base, "tables")) {
+                _ = engine_mod.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = "BASE TABLE" } }) catch continue;
+            } else {
+                for (tt.cols, 0..) |c, ci| {
+                    const tn = if (c.type_name.len > 0) c.type_name else engine_mod.typeName(c.ty);
+                    _ = engine_mod.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = c.name }, .{ .int = @intCast(ci + 1) }, if (c.default_text.len > 0) .{ .text = c.default_text } else .null, .{ .text = if (c.not_null) "NO" else "YES" }, .{ .text = tn }, .{ .text = tn }, if (c.max_len > 0) .{ .int = c.max_len } else .null, .null, .null }) catch continue;
+                }
+            }
+        }
+    }
     const key = self.gpa.dupe(u8, nl) catch return t;
     self.info_tables.put(key, t) catch {};
     return t;

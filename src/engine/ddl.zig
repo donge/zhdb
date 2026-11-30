@@ -1280,7 +1280,7 @@ pub fn execCreateSchema(self: *Engine, alloc: std.mem.Allocator, name: ?[]const 
         var tbl = ci.table;
         if (std.mem.indexOfScalar(u8, tbl, '.') == null) tbl = std.fmt.allocPrint(alloc, "{s}.{s}", .{ sname, tbl }) catch return error.OutOfMemory;
         if (std.c.getenv("ZHDB_NS_DEBUG") != null) std.debug.print("[ns] index {s} on {s}\n", .{ ci.name, tbl });
-        _ = self.execCreateIndex(ci.name, tbl, ci.col, ci.unique, ci.fillfactor, ci.expr_func) catch |e| {
+        _ = self.execCreateIndex(ci.name, tbl, ci.col, ci.unique, ci.fillfactor, ci.expr_func, ci.if_not_exists) catch |e| {
             if (std.c.getenv("ZHDB_NS_DEBUG") != null) std.debug.print("[ns] index failed: {s}\n", .{@errorName(e)});
         };
     }
@@ -3153,6 +3153,9 @@ pub fn refreshCatalogIfNeeded(self: *Engine) void {
     self.catalogs_fresh.store(true, .release);
 }
 pub fn invalidateCatalogs(self: *Engine) void {
+    var it = self.info_tables.iterator();
+    while (it.next()) |e| e.value_ptr.*.destroy(self.gpa);
+    self.info_tables.clearRetainingCapacity();
     self.catalogs_fresh.store(false, .release);
 }
 pub fn refreshCatalog(self: *Engine) void {

@@ -543,7 +543,12 @@ pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur
     _ = &missing;
     return .{};
 }
-pub fn execCreateIndex(self: *Engine, name: []const u8, table: []const u8, col: []const u8, unique: bool, fillfactor: ?i64, expr_func: []const u8) EngineError!Result {
+pub fn execCreateIndex(self: *Engine, name: []const u8, table: []const u8, col: []const u8, unique: bool, fillfactor: ?i64, expr_func: []const u8, if_not_exists: bool) EngineError!Result {
+    if (if_not_exists) {
+        var ib: [256]u8 = undefined;
+        const il = std.ascii.lowerString(ib[0..@min(name.len, ib.len)], name[0..@min(name.len, ib.len)]);
+        if (self.index_names.contains(il)) return .{};
+    }
     if (fillfactor) |ff| {
         if (ff < 10 or ff > 100) {
             setDiag("value {d} out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are between \"10\" and \"100\".", .{ff});

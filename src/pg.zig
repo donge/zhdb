@@ -446,6 +446,7 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
             'D' => {
                 const kind = payload[0];
                 if (kind == 'S' and last_query != null) {
+                    try sendParamDescription(alloc, writer, last_query.?, parse_oids.items);
                     try describeQuery(server, io, alloc, writer, last_query.?);
                 } else {
                     try writeMsg(writer, MSG_NO_DATA, "");
@@ -1196,7 +1197,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             const show_name = std.mem.trim(u8, t[5..], " \t\r\n;");
             const is_sp = std.ascii.eqlIgnoreCase(show_name, "search_path");
             var cols = [_][]const u8{if (is_sp) "search_path" else "setting"};
-            try sendRowDescription(alloc, writer, &cols);
+            try sendRowDescription(alloc, writer, &cols, null, null);
             const sp = server.engine.currentSearchPath();
             var row = [_]value.Value{.{ .text = if (is_sp) sp else "zhdb" }};
             try sendDataRow(alloc, writer, &row);
@@ -1227,7 +1228,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
                 continue;
             };
             var cols = [_][]const u8{"?column?"};
-            try sendRowDescription(alloc, writer, &cols);
+            try sendRowDescription(alloc, writer, &cols, &[_]value.Value{v}, null);
             var row = [_]value.Value{v};
             try sendDataRow(alloc, writer, &row);
             try writeCommandComplete(writer, "SELECT 1");
@@ -1379,7 +1380,7 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
         return;
     }
     if (res.columns.len > 0) {
-        try sendRowDescription(alloc, writer, res.columns);
+        try sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, null);
         for (res.rows) |row| try sendDataRow(alloc, writer, row);
         var tag: [64]u8 = undefined;
         const t = std.fmt.bufPrint(&tag, "SELECT {d}", .{res.rows.len}) catch "SELECT";
@@ -1404,19 +1405,74 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
     };
     try writeCommandComplete(writer, t);
 }
-fn sendRowDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, columns: []const []const u8) !void {
+fn paramCount(q: []const u8) usize {
+    var max: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < q.len) : (i += 1) {
+        if (q[i] != '$') continue;
+        var j = i + 1;
+        var n: usize = 0;
+        while (j < q.len and std.ascii.isDigit(q[j])) : (j += 1) n = n * 10 + q[j] - '0';
+        if (j > i + 1) max = @max(max, n);
+    }
+    return max;
+}
+fn sendParamDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, q: []const u8, oids: []const i64) !void {
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    const n: usize = if (oids.len > 0) oids.len else paramCount(q);
+    var nb: [2]u8 = undefined;
+    std.mem.writeInt(u16, &nb, @intCast(n), .big);
+    try buf.appendSlice(alloc, &nb);
+    var k: usize = 0;
+    while (k < n) : (k += 1) {
+        var ob: [4]u8 = undefined;
+        const oid: i64 = if (k < oids.len) oids[k] else 0;
+        std.mem.writeInt(i32, &ob, @intCast(oid), .big);
+        try buf.appendSlice(alloc, &ob);
+    }
+    try writeMsg(writer, 't', buf.items);
+}
+fn sampleOid(name: []const u8, v: ?Value) i32 {
+    if (v) |x| switch (x) {
+        .boolean => return 16,
+        .int => return if (std.ascii.eqlIgnoreCase(name, "count") or std.ascii.eqlIgnoreCase(name, "sum") or std.ascii.startsWithIgnoreCase(name, "int8") or std.ascii.startsWithIgnoreCase(name, "bigint")) 20 else 23,
+        .float => return 701,
+        else => {},
+    };
+    if (std.ascii.eqlIgnoreCase(name, "now") or std.ascii.eqlIgnoreCase(name, "current_timestamp") or std.ascii.startsWithIgnoreCase(name, "timestamptz")) return 1184;
+    if (std.ascii.startsWithIgnoreCase(name, "numeric") or std.ascii.eqlIgnoreCase(name, "avg")) return 1700;
+    return 25;
+}
+fn inferQueryOid(q: []const u8) ?i32 {
+    if (std.mem.indexOf(u8, q, "::bigint") != null or std.mem.indexOf(u8, q, "::int8") != null) return 20;
+    if (std.mem.indexOf(u8, q, "::int4") != null or std.mem.indexOf(u8, q, "::integer") != null) return 23;
+    if (std.mem.indexOf(u8, q, "::int") != null) return 23;
+    if (std.mem.indexOf(u8, q, "::bool") != null) return 16;
+    if (std.mem.indexOf(u8, q, "::numeric") != null or std.mem.indexOf(u8, q, "::decimal") != null) return 1700;
+    if (std.mem.indexOf(u8, q, "::timestamptz") != null or std.mem.indexOf(u8, q, "now(") != null) return 1184;
+    if (std.mem.indexOf(u8, q, "count(") != null) return 20;
+    return null;
+}
+fn sendRowDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, columns: []const []const u8, sample: ?[]const Value, q: ?[]const u8) !void {
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(alloc);
     var n: [2]u8 = undefined;
     std.mem.writeInt(u16, &n, @intCast(columns.len), .big);
     try buf.appendSlice(alloc, &n);
-    for (columns) |c| {
+    for (columns, 0..) |c, i| {
         try buf.appendSlice(alloc, c);
         try buf.append(alloc, 0);
         try writeInt32(&buf, alloc, 0);
         var f: [6]u8 = undefined;
         std.mem.writeInt(i16, f[0..2], 0, .big);
-        std.mem.writeInt(u32, f[2..6], 25, .big);
+        var oid = sampleOid(c, if (sample) |r| if (i < r.len) r[i] else null else null);
+        if (oid == 25 and columns.len == 1) {
+            if (q) |text| {
+                if (inferQueryOid(text)) |io| oid = io;
+            }
+        }
+        std.mem.writeInt(u32, f[2..6], @intCast(oid), .big);
         try buf.appendSlice(alloc, &f);
         var meta: [6]u8 = undefined;
         std.mem.writeInt(i16, meta[0..2], -1, .big);
@@ -1517,7 +1573,7 @@ fn describeQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, writer: 
             return;
         };
         server.mutex.unlock(io);
-        try sendRowDescription(alloc, writer, res.columns);
+        try sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, q);
     } else {
         try writeMsg(writer, MSG_NO_DATA, "");
     }

@@ -2636,7 +2636,7 @@ pub fn exec(self: *Engine, alloc: std.mem.Allocator, stmt: sql.Stmt) EngineError
                     } else |_| {}
                 }
             }
-            _ = try self.execCreateIndex(ci.name, ci.table, ci.col, ci.unique, ci.fillfactor, ci.expr_func);
+            _ = try self.execCreateIndex(ci.name, ci.table, ci.col, ci.unique, ci.fillfactor, ci.expr_func, ci.if_not_exists);
             self.recordIndexMeta(ci);
             self.setIdxFlag(ci.name, .{ .unique = ci.unique, .expr = ci.expr_cols.len > 0, .pred = ci.where_text });
             if (ci.unique and ci.where_text.len == 0 and ci.index_cols.len > 0) {
@@ -4122,7 +4122,7 @@ pub fn idxFlag(self: *Engine, iname: []const u8) engine_mod.IdxFlag {
 }
 pub fn createConstraintIndex(self: *Engine, table: []const u8, idxname: []const u8, cols: []const []const u8, include: []const []const u8, primary: bool, deferrable: bool, deferred: bool) !void {
     if (cols.len == 0) return;
-    _ = try self.execCreateIndex(idxname, table, cols[0], true, null, "");
+    _ = try self.execCreateIndex(idxname, table, cols[0], true, null, "", false);
     const metas = self.gpa.alloc(engine_mod.IdxColMeta, cols.len + include.len) catch return error.OutOfMemory;
     for (cols, 0..) |cn, i| metas[i] = .{ .name = self.gpa.dupe(u8, cn) catch "" };
     for (include, 0..) |cn, i| metas[cols.len + i] = .{ .name = self.gpa.dupe(u8, cn) catch "", .include = true };
@@ -4204,7 +4204,7 @@ pub fn checkUniqueBuild(self: *Engine, table: []const u8, name: []const u8, cols
         seen.deinit();
     }
     for (t.rows.items, 0..) |row, ri| {
-        if (isRowDeleted(t, ri)) continue;
+        if (isRowDeleted(t, ri) or !self.visibleRow(t, ri)) continue;
         var has_null = false;
         for (cols) |cn| {
             const ci = findCol(t, cn) orelse continue;
