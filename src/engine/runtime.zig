@@ -4230,6 +4230,9 @@ pub fn checkUniqueInsertSkip(self: *Engine, table: []const u8, row: []const Valu
         for (t.rows.items, 0..) |erow, ri| {
             if (isRowDeleted(t, ri)) continue;
             if (skip_ri != null and skip_ri.? == ri) continue;
+            // Old row versions left behind by a committed UPDATE are not in
+            // t.deleted; visibility is the only correct MVCC test.
+            if (!self.visibleRow(t, ri)) continue;
             if (ri < t.xmax.items.len and t.xmax.items[ri] == self.curTxid()) continue;
             var enull = false;
             for (u.cols) |cn| {
