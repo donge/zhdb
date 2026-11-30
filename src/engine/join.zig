@@ -1322,6 +1322,23 @@ pub fn execCrossJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     sel2.alias_cols = &.{};
     return self.execSelect(alloc, &sel2, true);
 }
+fn joinEqCrosses(
+    lt: *Table,
+    lname: []const u8,
+    lalias: ?[]const u8,
+    rt: *Table,
+    rname: []const u8,
+    ralias: ?[]const u8,
+    e: *sql.Expr,
+) bool {
+    if (e.* != .binary or e.binary.op != .eq) return false;
+    const lhs_l = engine_mod.colOfSide(lt, lname, lalias, e.binary.lhs);
+    const lhs_r = engine_mod.colOfSide(rt, rname, ralias, e.binary.lhs);
+    const rhs_l = engine_mod.colOfSide(lt, lname, lalias, e.binary.rhs);
+    const rhs_r = engine_mod.colOfSide(rt, rname, ralias, e.binary.rhs);
+    return (lhs_l != null and rhs_r != null and !(rhs_l != null and lhs_r != null)) or
+        (rhs_l != null and lhs_r != null and !(lhs_l != null and rhs_r != null));
+}
 pub fn execJoinImpl(
     self: *Engine,
     alloc: std.mem.Allocator,
@@ -1344,12 +1361,37 @@ pub fn execJoinImpl(
     self.ensureRowsMaterialized(j.table);
     self.noteScan(lname);
     self.noteScan(j.table);
-    // For a LEFT JOIN with an empty right side, every left row is emitted with
-    // NULLs regardless of the ON condition. Skip unsupported extra predicates
-    // (e.g. correlated scalar subqueries) instead of failing the whole join.
-    if (j.left and !j.right and rt.rows.items.len == 0) j.extra_eqs = &.{};
     if (j.on.* != .binary) return error.UnsupportedJoin;
     if (j.on.binary.op != .eq) return self.execRangeJoin(alloc, sel, j);
+    // The parser keeps the first ON conjunct as j.on. If that conjunct is not
+    // a cross-side equality (e.g. `a.x = 1 AND a.y = b.y`), promote a real join
+    // key from extra_eqs and keep the old conjunct as an extra predicate.
+    if (!joinEqCrosses(lt, lname, sel.alias, rt, j.table, j.alias, j.on) and j.extra_eqs.len > 0) {
+        var chosen: ?usize = null;
+        for (j.extra_eqs, 0..) |e, ei| {
+            if (joinEqCrosses(lt, lname, sel.alias, rt, j.table, j.alias, e)) {
+                chosen = ei;
+                break;
+            }
+        }
+        if (chosen) |ci| {
+            const old_on = j.on;
+            j.on = j.extra_eqs[ci];
+            const ne = try alloc.alloc(*sql.Expr, j.extra_eqs.len);
+            var k: usize = 0;
+            for (j.extra_eqs, 0..) |e, ei| {
+                if (ei == ci) continue;
+                ne[k] = e;
+                k += 1;
+            }
+            ne[k] = old_on;
+            j.extra_eqs = ne[0 .. k + 1];
+        }
+    }
+    // For a LEFT JOIN with an empty right side every left row is emitted with
+    // NULLs regardless of the ON condition, so extra predicates can be dropped
+    // once the join key has been resolved above.
+    if (j.left and !j.right and rt.rows.items.len == 0) j.extra_eqs = &.{};
     if (finalize and !j.left and !j.right) {
         if (try self.joinAggregate(alloc, sel, j, lname, lt, rt)) |res| return res;
     }

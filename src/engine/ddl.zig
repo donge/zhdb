@@ -3338,6 +3338,11 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" }, .{ .name = "rolreplication", .type_name = "bool" }, .{ .name = "rolbypassrls", .type_name = "bool" },
         .{ .name = "rolconnlimit", .type_name = "int" }, .{ .name = "rolpassword", .type_name = "text" }, .{ .name = "rolvaliduntil", .type_name = "text" },
     };
+    const defs_tsp = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "spcname", .type_name = "text" },
+        .{ .name = "spcowner", .type_name = "int" },   .{ .name = "spcacl", .type_name = "text" },
+        .{ .name = "spcoptions", .type_name = "text" },
+    };
     const defs_ext = [_]sql.ColumnDef{
         .{ .name = "tableoid", .type_name = "int" },  .{ .name = "oid", .type_name = "int" },
         .{ .name = "extname", .type_name = "text" },  .{ .name = "extowner", .type_name = "int" },
@@ -3365,6 +3370,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_shmem_allocations_numa", .defs = &defs_numa },
         .{ .name = "pg_authid", .defs = &defs_auth },
         .{ .name = "pg_extension", .defs = &defs_ext },
+        .{ .name = "pg_tablespace", .defs = &defs_tsp },
         .{ .name = "pg_prepared_statements", .defs = &defs_prep },
         .{ .name = "pg_depend", .defs = &defs_dep },
         .{ .name = "pg_shdepend", .defs = &defs_shdep },
@@ -3441,6 +3447,8 @@ pub fn refreshCatalog(self: *Engine) void {
     add(self, "pg_collation", &.{ .{ .int = 100 }, .{ .text = "default" } });
     add(self, "pg_collation", &.{ .{ .int = 950 }, .{ .text = "C" } });
     add(self, "pg_collation", &.{ .{ .int = 951 }, .{ .text = "POSIX" } });
+    add(self, "pg_tablespace", &.{ .{ .int = 1663 }, .{ .text = "pg_default" }, .{ .int = 10 }, .null, .null });
+    add(self, "pg_tablespace", &.{ .{ .int = 1664 }, .{ .text = "pg_global" }, .{ .int = 10 }, .null, .null });
     const SysRel = struct { oid: i64, name: []const u8, pk: bool };
     const sys_rels = [_]SysRel{
         .{ .oid = 1259, .name = "pg_class", .pk = true },                .{ .oid = 1249, .name = "pg_attribute", .pk = true },
@@ -3449,6 +3457,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .oid = 2606, .name = "pg_constraint", .pk = true },           .{ .oid = 2608, .name = "pg_depend", .pk = false },
         .{ .oid = 1214, .name = "pg_shdepend", .pk = false },            .{ .oid = 2605, .name = "pg_cast", .pk = true },
         .{ .oid = 2617, .name = "pg_operator", .pk = true },             .{ .oid = 3079, .name = "pg_extension", .pk = true },
+        .{ .oid = 1213, .name = "pg_tablespace", .pk = true },
     };
     for (sys_rels) |sr| {
         add(self, "pg_class", &.{ .{ .int = sr.oid }, .{ .text = sr.name }, .{ .int = 11 }, .{ .text = "r" }, .{ .text = "zhdb" }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
