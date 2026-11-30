@@ -632,9 +632,17 @@ pub fn execCopyTo(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineEr
         const cn = try alloc.alloc([]const u8, t.cols.len);
         for (t.cols, 0..) |c, i| cn[i] = c.name;
         names = cn;
-        for (t.rows.items, 0..) |row, ri| {
+        for (t.rows.items, 0..) |_, ri| {
             if (isRowDeleted(t, ri)) continue;
-            try self.copyRow(&body, alloc, row, names, cp, csv);
+            // Direct table COPY must respect MVCC visibility: rows superseded
+            // by an UPDATE keep their old version in the row buffer.
+            if (!self.visibleRow(t, ri)) continue;
+            for (0..t.cols.len) |ci| {
+                if (ci > 0) try body.append(alloc, cp.delimiter orelse (if (csv) @as(u8, ',') else @as(u8, '\t')));
+                const forced = if (ci < names.len) self.forceQuoted(cp, names[ci]) else false;
+                try body.appendSlice(alloc, try self.copyCell(alloc, engine_mod.cellValueFromRow(t, ci, ri), cp, csv, forced));
+            }
+            try body.append(alloc, '\n');
             nrows += 1;
         }
     }
