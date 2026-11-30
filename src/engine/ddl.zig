@@ -3232,7 +3232,11 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "attndims", .type_name = "int" },
     };
     const defs_attrdef = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "adrelid", .type_name = "int" }, .{ .name = "adnum", .type_name = "int" }, .{ .name = "adbin", .type_name = "text" } };
-    const defs_collation = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "collname", .type_name = "text" } };
+    const defs_collation = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },          .{ .name = "collname", .type_name = "text" },
+        .{ .name = "collnamespace", .type_name = "int" }, .{ .name = "collowner", .type_name = "int" },
+        .{ .name = "collencoding", .type_name = "int" },
+    };
     const defs_dep = [_]sql.ColumnDef{
         .{ .name = "classid", .type_name = "int" },  .{ .name = "objid", .type_name = "int" },       .{ .name = "objsubid", .type_name = "int" }, .{ .name = "refclassid", .type_name = "int" },
         .{ .name = "refobjid", .type_name = "int" }, .{ .name = "refobjsubid", .type_name = "int" }, .{ .name = "deptype", .type_name = "text" },
@@ -3291,9 +3295,22 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "castcontext", .type_name = "text" },
         .{ .name = "castmethod", .type_name = "text" },
     };
-    const defs_pub = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "pubname", .type_name = "text" }, .{ .name = "puballtables", .type_name = "bool" } };
-    const defs_pubns = [_]sql.ColumnDef{ .{ .name = "pnpubid", .type_name = "int" }, .{ .name = "pnnspid", .type_name = "int" } };
-    const defs_pubrel = [_]sql.ColumnDef{ .{ .name = "prpubid", .type_name = "int" }, .{ .name = "prrelid", .type_name = "int" }, .{ .name = "prqual", .type_name = "text" }, .{ .name = "prattrs", .type_name = "text" } };
+    const defs_pub = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "pubname", .type_name = "text" },
+        .{ .name = "puballtables", .type_name = "bool" }, .{ .name = "pubowner", .type_name = "int" },
+        .{ .name = "pubinsert", .type_name = "bool" }, .{ .name = "pubupdate", .type_name = "bool" },
+        .{ .name = "pubdelete", .type_name = "bool" }, .{ .name = "pubtruncate", .type_name = "bool" },
+        .{ .name = "pubviaroot", .type_name = "bool" },
+    };
+    const defs_pubns = [_]sql.ColumnDef{
+        .{ .name = "pnpubid", .type_name = "int" }, .{ .name = "pnnspid", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" },
+    };
+    const defs_pubrel = [_]sql.ColumnDef{
+        .{ .name = "prpubid", .type_name = "int" }, .{ .name = "prrelid", .type_name = "int" },
+        .{ .name = "prqual", .type_name = "text" }, .{ .name = "prattrs", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" },
+    };
     const defs_description = [_]sql.ColumnDef{
         .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" },
         .{ .name = "objsubid", .type_name = "int" }, .{ .name = "description", .type_name = "text" },
@@ -3301,7 +3318,7 @@ pub fn refreshCatalog(self: *Engine) void {
     const defs_shdescription = [_]sql.ColumnDef{
         .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" }, .{ .name = "description", .type_name = "text" },
     };
-    const defs_policy = [_]sql.ColumnDef{ .{ .name = "polname", .type_name = "text" }, .{ .name = "polpermissive", .type_name = "bool" }, .{ .name = "polroles", .type_name = "text" }, .{ .name = "polqual", .type_name = "text" }, .{ .name = "polwithcheck", .type_name = "text" }, .{ .name = "polcmd", .type_name = "text" }, .{ .name = "polrelid", .type_name = "int" } };
+    const defs_policy = [_]sql.ColumnDef{ .{ .name = "polname", .type_name = "text" }, .{ .name = "polpermissive", .type_name = "bool" }, .{ .name = "polroles", .type_name = "text" }, .{ .name = "polqual", .type_name = "text" }, .{ .name = "polwithcheck", .type_name = "text" }, .{ .name = "polcmd", .type_name = "text" }, .{ .name = "polrelid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" } };
     const defs_con = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },
         .{ .name = "conname", .type_name = "text" },
@@ -3400,6 +3417,80 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "mapcfg", .type_name = "int" },      .{ .name = "maptokentype", .type_name = "int" },
         .{ .name = "mapseqno", .type_name = "int" },    .{ .name = "mapdict", .type_name = "int" },
     };
+    const defs_range = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },          .{ .name = "rngtypid", .type_name = "int" },
+        .{ .name = "rngsubtype", .type_name = "int" },   .{ .name = "rngmultitypid", .type_name = "int" },
+        .{ .name = "rngcollation", .type_name = "int" }, .{ .name = "rngsubopc", .type_name = "int" },
+        .{ .name = "rngcanonical", .type_name = "int" }, .{ .name = "rngsubdiff", .type_name = "int" },
+    };
+    const defs_conv = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },          .{ .name = "conname", .type_name = "text" },
+        .{ .name = "connamespace", .type_name = "int" }, .{ .name = "conowner", .type_name = "int" },
+        .{ .name = "conforencoding", .type_name = "int" }, .{ .name = "contoencoding", .type_name = "int" },
+        .{ .name = "conproc", .type_name = "int" },      .{ .name = "condefault", .type_name = "bool" },
+    };
+    const defs_secl = [_]sql.ColumnDef{
+        .{ .name = "objoid", .type_name = "int" },     .{ .name = "classoid", .type_name = "int" },
+        .{ .name = "objsubid", .type_name = "int" },   .{ .name = "provider", .type_name = "text" },
+        .{ .name = "label", .type_name = "text" },
+    };
+    const defs_shsecl = [_]sql.ColumnDef{
+        .{ .name = "objoid", .type_name = "int" },     .{ .name = "classoid", .type_name = "int" },
+        .{ .name = "provider", .type_name = "text" },  .{ .name = "label", .type_name = "text" },
+    };
+    const defs_fdw = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "fdwname", .type_name = "text" },
+        .{ .name = "fdwowner", .type_name = "int" },   .{ .name = "fdwhandler", .type_name = "int" },
+        .{ .name = "fdwvalidator", .type_name = "int" }, .{ .name = "fdwacl", .type_name = "text" },
+        .{ .name = "fdwoptions", .type_name = "text" },
+    };
+    const defs_fsrv = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "srvname", .type_name = "text" },
+        .{ .name = "srvowner", .type_name = "int" },   .{ .name = "srvfdw", .type_name = "int" },
+        .{ .name = "srvtype", .type_name = "text" },   .{ .name = "srvversion", .type_name = "text" },
+        .{ .name = "srvacl", .type_name = "text" },    .{ .name = "srvoptions", .type_name = "text" },
+    };
+    const defs_ftbl = [_]sql.ColumnDef{
+        .{ .name = "ftrelid", .type_name = "int" },    .{ .name = "ftserver", .type_name = "int" },
+        .{ .name = "ftoptions", .type_name = "text" },
+    };
+    const defs_umap = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "umuser", .type_name = "int" },
+        .{ .name = "umserver", .type_name = "int" },   .{ .name = "umoptions", .type_name = "text" },
+    };
+    const defs_rw = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "rulename", .type_name = "text" },
+        .{ .name = "ev_class", .type_name = "int" },   .{ .name = "ev_type", .type_name = "text" },
+        .{ .name = "ev_enabled", .type_name = "text" }, .{ .name = "is_instead", .type_name = "bool" },
+        .{ .name = "ev_qual", .type_name = "text" },   .{ .name = "ev_action", .type_name = "text" },
+    };
+    const defs_tg = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "tgrelid", .type_name = "int" },
+        .{ .name = "tgparentid", .type_name = "int" }, .{ .name = "tgname", .type_name = "text" },
+        .{ .name = "tgfoid", .type_name = "int" },     .{ .name = "tgtype", .type_name = "int" },
+        .{ .name = "tgenabled", .type_name = "text" }, .{ .name = "tgisinternal", .type_name = "bool" },
+        .{ .name = "tgconstrrelid", .type_name = "int" }, .{ .name = "tgconstrindid", .type_name = "int" },
+        .{ .name = "tgconstraint", .type_name = "int" }, .{ .name = "tgdeferrable", .type_name = "bool" },
+        .{ .name = "tginitdeferred", .type_name = "bool" }, .{ .name = "tgnargs", .type_name = "int" },
+        .{ .name = "tgattr", .type_name = "text" },    .{ .name = "tgargs", .type_name = "text" },
+        .{ .name = "tgqual", .type_name = "text" },    .{ .name = "tgoldtable", .type_name = "text" },
+        .{ .name = "tgnewtable", .type_name = "text" },
+    };
+    const defs_enum = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "enumtypid", .type_name = "int" },
+        .{ .name = "enumsortorder", .type_name = "float" }, .{ .name = "enumlabel", .type_name = "text" },
+    };
+    const defs_dacl = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "defaclrole", .type_name = "int" },
+        .{ .name = "defaclnamespace", .type_name = "int" }, .{ .name = "defaclobjtype", .type_name = "text" },
+        .{ .name = "defaclacl", .type_name = "text" },
+    };
+    const defs_evt = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" },        .{ .name = "evtname", .type_name = "text" },
+        .{ .name = "evtevent", .type_name = "text" },  .{ .name = "evtowner", .type_name = "int" },
+        .{ .name = "evtfoid", .type_name = "int" },    .{ .name = "evtenabled", .type_name = "text" },
+        .{ .name = "evttags", .type_name = "text" },
+    };
     const defs_lang = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" },          .{ .name = "lanname", .type_name = "text" },
         .{ .name = "lanispl", .type_name = "bool" },     .{ .name = "lanpltrusted", .type_name = "bool" },
@@ -3409,7 +3500,8 @@ pub fn refreshCatalog(self: *Engine) void {
     };
     const defs_trf = [_]sql.ColumnDef{
         .{ .name = "tableoid", .type_name = "int" },  .{ .name = "oid", .type_name = "int" },
-        .{ .name = "trftype", .type_name = "int" },   .{ .name = "trfmethod", .type_name = "text" },
+        .{ .name = "trftype", .type_name = "int" },   .{ .name = "trflang", .type_name = "int" },
+        .{ .name = "trfmethod", .type_name = "text" },
         .{ .name = "trffromsql", .type_name = "int" }, .{ .name = "trftosql", .type_name = "int" },
     };
     const defs_numa = [_]sql.ColumnDef{.{ .name = "name", .type_name = "text" }};
@@ -3469,6 +3561,22 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_ts_template", .defs = &defs_tmpl },
         .{ .name = "pg_ts_config", .defs = &defs_cfg },
         .{ .name = "pg_ts_config_map", .defs = &defs_cfgmap },
+        .{ .name = "pg_range", .defs = &defs_range },
+        .{ .name = "pg_conversion", .defs = &defs_conv },
+        .{ .name = "pg_seclabel", .defs = &defs_secl },
+        .{ .name = "pg_shseclabel", .defs = &defs_shsecl },
+        .{ .name = "pg_foreign_data_wrapper", .defs = &defs_fdw },
+        .{ .name = "pg_foreign_server", .defs = &defs_fsrv },
+        .{ .name = "pg_foreign_table", .defs = &defs_ftbl },
+        .{ .name = "pg_user_mapping", .defs = &defs_umap },
+        .{ .name = "pg_rewrite", .defs = &defs_rw },
+        .{ .name = "pg_trigger", .defs = &defs_tg },
+        .{ .name = "pg_publication", .defs = &defs_pub },
+        .{ .name = "pg_publication_rel", .defs = &defs_pubrel },
+        .{ .name = "pg_publication_namespace", .defs = &defs_pubns },
+        .{ .name = "pg_enum", .defs = &defs_enum },
+        .{ .name = "pg_default_acl", .defs = &defs_dacl },
+        .{ .name = "pg_event_trigger", .defs = &defs_evt },
         .{ .name = "pg_prepared_statements", .defs = &defs_prep },
         .{ .name = "pg_depend", .defs = &defs_dep },
         .{ .name = "pg_shdepend", .defs = &defs_shdep },
@@ -3476,9 +3584,6 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_policy", .defs = &defs_policy },
         .{ .name = "pg_description", .defs = &defs_description },
         .{ .name = "pg_shdescription", .defs = &defs_shdescription },
-        .{ .name = "pg_publication", .defs = &defs_pub },
-        .{ .name = "pg_publication_namespace", .defs = &defs_pubns },
-        .{ .name = "pg_publication_rel", .defs = &defs_pubrel },
         .{ .name = "pg_attrdef", .defs = &defs_attrdef },
         .{ .name = "pg_collation", .defs = &defs_collation },
         .{ .name = "pg_cast", .defs = &defs_cast },
@@ -3542,9 +3647,9 @@ pub fn refreshCatalog(self: *Engine) void {
         add(self, "pg_namespace", &.{ .{ .int = e.value_ptr.* }, .{ .text = nm }, .{ .int = 10 }, .null });
     }
     add(self, "pg_init_privs", &.{.{ .int = 1255 }});
-    add(self, "pg_collation", &.{ .{ .int = 100 }, .{ .text = "default" } });
-    add(self, "pg_collation", &.{ .{ .int = 950 }, .{ .text = "C" } });
-    add(self, "pg_collation", &.{ .{ .int = 951 }, .{ .text = "POSIX" } });
+    add(self, "pg_collation", &.{ .{ .int = 100 }, .{ .text = "default" }, .{ .int = 11 }, .{ .int = 10 }, .{ .int = -1 } });
+    add(self, "pg_collation", &.{ .{ .int = 950 }, .{ .text = "C" }, .{ .int = 11 }, .{ .int = 10 }, .{ .int = -1 } });
+    add(self, "pg_collation", &.{ .{ .int = 951 }, .{ .text = "POSIX" }, .{ .int = 11 }, .{ .int = 10 }, .{ .int = -1 } });
     add(self, "pg_tablespace", &.{ .{ .int = 1663 }, .{ .text = "pg_default" }, .{ .int = 10 }, .null, .null });
     add(self, "pg_tablespace", &.{ .{ .int = 1664 }, .{ .text = "pg_global" }, .{ .int = 10 }, .null, .null });
     const SysRel = struct { oid: i64, name: []const u8, pk: bool };
@@ -3563,7 +3668,15 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .oid = 2753, .name = "pg_opfamily", .pk = true },             .{ .oid = 2602, .name = "pg_amop", .pk = true },
         .{ .oid = 2603, .name = "pg_amproc", .pk = true },              .{ .oid = 3601, .name = "pg_ts_parser", .pk = true },
         .{ .oid = 3600, .name = "pg_ts_dict", .pk = true },              .{ .oid = 3764, .name = "pg_ts_template", .pk = true },
-        .{ .oid = 3602, .name = "pg_ts_config", .pk = true },            .{ .oid = 3603, .name = "pg_ts_config_map", .pk = true },
+        .{ .oid = 3602, .name = "pg_ts_config", .pk = true },            .{ .oid = 3603, .name = "pg_ts_config_map", .pk = true },        .{ .oid = 3541, .name = "pg_range", .pk = true },                .{ .oid = 2607, .name = "pg_conversion", .pk = true },           .{ .oid = 3596, .name = "pg_seclabel", .pk = true },             .{ .oid = 3592, .name = "pg_shseclabel", .pk = true },
+        .{ .oid = 2328, .name = "pg_foreign_data_wrapper", .pk = true },
+        .{ .oid = 1417, .name = "pg_foreign_server", .pk = true },       .{ .oid = 3118, .name = "pg_foreign_table", .pk = true },
+        .{ .oid = 1418, .name = "pg_user_mapping", .pk = true },         .{ .oid = 2618, .name = "pg_rewrite", .pk = true },
+        .{ .oid = 2620, .name = "pg_trigger", .pk = true },              .{ .oid = 3256, .name = "pg_policy", .pk = true },
+        .{ .oid = 6104, .name = "pg_publication", .pk = true },          .{ .oid = 6106, .name = "pg_publication_rel", .pk = true },
+        .{ .oid = 6237, .name = "pg_publication_namespace", .pk = true }, .{ .oid = 2611, .name = "pg_inherits", .pk = true },
+        .{ .oid = 3501, .name = "pg_enum", .pk = true },                 .{ .oid = 826, .name = "pg_default_acl", .pk = true },
+        .{ .oid = 3466, .name = "pg_event_trigger", .pk = true },
     };
     for (sys_rels) |sr| {
         add(self, "pg_class", &.{ .{ .int = sr.oid }, .{ .text = sr.name }, .{ .int = 11 }, .{ .text = "r" }, .{ .int = roleOid("zhdb") }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
