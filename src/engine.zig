@@ -129,6 +129,7 @@ pub const keyCol = @import("engine/core.zig").keyCol;
 pub const typeName = @import("engine/core.zig").typeName;
 pub const tableIsNull = @import("engine/core.zig").tableIsNull;
 pub const tableSetNull = @import("engine/core.zig").tableSetNull;
+pub const roleOid = @import("engine/ddl.zig").roleOid;
 pub const storedSentinel = @import("engine/core.zig").storedSentinel;
 pub const materializeRow = @import("engine/core.zig").materializeRow;
 pub const ctIdOf = @import("engine/core.zig").ctIdOf;

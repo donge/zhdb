@@ -662,17 +662,18 @@ pub fn populateAuthid(self: *Engine) void {
     while (it.next()) |e| {
         const rs = e.value_ptr.*;
         const row = self.gpa.alloc(Value, t.cols.len) catch continue;
-        row[0] = .{ .text = e.key_ptr.* };
-        row[1] = .{ .boolean = rs.superuser };
-        row[2] = .{ .boolean = rs.inherit };
-        row[3] = .{ .boolean = rs.createrole };
-        row[4] = .{ .boolean = rs.createdb };
-        row[5] = .{ .boolean = rs.canlogin };
-        row[6] = .{ .boolean = rs.replication };
-        row[7] = .{ .boolean = rs.bypassrls };
-        row[8] = .{ .int = rs.connlimit };
-        row[9] = if (rs.password) |pw| .{ .text = pw } else .null;
-        row[10] = if (rs.validuntil) |vu| .{ .text = vu } else .null;
+        row[0] = .{ .int = engine_mod.roleOid(e.key_ptr.*) };
+        row[1] = .{ .text = e.key_ptr.* };
+        row[2] = .{ .boolean = rs.superuser };
+        row[3] = .{ .boolean = rs.inherit };
+        row[4] = .{ .boolean = rs.createrole };
+        row[5] = .{ .boolean = rs.createdb };
+        row[6] = .{ .boolean = rs.canlogin };
+        row[7] = .{ .boolean = rs.replication };
+        row[8] = .{ .boolean = rs.bypassrls };
+        row[9] = .{ .int = rs.connlimit };
+        row[10] = if (rs.password) |pw| .{ .text = pw } else .null;
+        row[11] = if (rs.validuntil) |vu| .{ .text = vu } else .null;
         t.rows.append(self.gpa, row) catch continue;
     }
 }

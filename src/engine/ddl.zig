@@ -95,6 +95,18 @@ pub fn colProp(am: []const u8, cm: ?IdxColMeta, prop: []const u8) ?bool {
     _ = gin;
     return null;
 }
+pub fn roleOid(name: []const u8) i64 {
+    // PostgreSQL's bootstrap superuser OID; catalog rows (pg_namespace.nspowner
+    // etc.) reference it directly.
+    if (std.ascii.eqlIgnoreCase(name, "zhdb")) return 10;
+    var h: u64 = 1469598103934665603;
+    for (name) |c| {
+        h ^= c;
+        h *%= 1099511628211;
+    }
+    // Keep synthetic role OIDs in the normal user-range and stable per name.
+    return @intCast(16384 + (h % 1000000));
+}
 pub fn typeOid(self: *Engine, t: []const u8) i64 {
     var lb: [128]u8 = undefined;
     const tl = std.ascii.lowerString(lb[0..@min(t.len, lb.len)], t[0..@min(t.len, lb.len)]);
@@ -3166,7 +3178,7 @@ pub fn refreshCatalog(self: *Engine) void {
     self.cat_scratch.clearRetainingCapacity();
     const defs_ns = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "nspname", .type_name = "text" }, .{ .name = "nspowner", .type_name = "int" }, .{ .name = "nspacl", .type_name = "text" } };
     const defs_roles = [_]sql.ColumnDef{
-        .{ .name = "rolname", .type_name = "text" },     .{ .name = "rolsuper", .type_name = "bool" },    .{ .name = "rolinherit", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" },          .{ .name = "rolname", .type_name = "text" },     .{ .name = "rolsuper", .type_name = "bool" },    .{ .name = "rolinherit", .type_name = "bool" },
         .{ .name = "rolcreaterole", .type_name = "bool" }, .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" },
         .{ .name = "rolconnlimit", .type_name = "int" }, .{ .name = "rolvaliduntil", .type_name = "text" }, .{ .name = "rolreplication", .type_name = "bool" },
         .{ .name = "rolbypassrls", .type_name = "bool" },
@@ -3322,9 +3334,16 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "from_sql", .type_name = "bool" }, .{ .name = "generic_plans", .type_name = "int" }, .{ .name = "custom_plans", .type_name = "int" },
     };
     const defs_auth = [_]sql.ColumnDef{
-        .{ .name = "rolname", .type_name = "text" },     .{ .name = "rolsuper", .type_name = "bool" },    .{ .name = "rolinherit", .type_name = "bool" },     .{ .name = "rolcreaterole", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" },          .{ .name = "rolname", .type_name = "text" },     .{ .name = "rolsuper", .type_name = "bool" },    .{ .name = "rolinherit", .type_name = "bool" },     .{ .name = "rolcreaterole", .type_name = "bool" },
         .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" }, .{ .name = "rolreplication", .type_name = "bool" }, .{ .name = "rolbypassrls", .type_name = "bool" },
         .{ .name = "rolconnlimit", .type_name = "int" }, .{ .name = "rolpassword", .type_name = "text" }, .{ .name = "rolvaliduntil", .type_name = "text" },
+    };
+    const defs_ext = [_]sql.ColumnDef{
+        .{ .name = "tableoid", .type_name = "int" },  .{ .name = "oid", .type_name = "int" },
+        .{ .name = "extname", .type_name = "text" },  .{ .name = "extowner", .type_name = "int" },
+        .{ .name = "extnamespace", .type_name = "int" }, .{ .name = "extrelocatable", .type_name = "bool" },
+        .{ .name = "extversion", .type_name = "text" }, .{ .name = "extconfig", .type_name = "text" },
+        .{ .name = "extcondition", .type_name = "text" },
     };
     const defs_op = [_]sql.ColumnDef{
         .{ .name = "ctid", .type_name = "int" },         .{ .name = "oid", .type_name = "int" },         .{ .name = "oprcom", .type_name = "int" },   .{ .name = "oprnegate", .type_name = "int" }, .{ .name = "oprname", .type_name = "text" },
@@ -3345,6 +3364,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_init_privs", .defs = &defs_ip },
         .{ .name = "pg_shmem_allocations_numa", .defs = &defs_numa },
         .{ .name = "pg_authid", .defs = &defs_auth },
+        .{ .name = "pg_extension", .defs = &defs_ext },
         .{ .name = "pg_prepared_statements", .defs = &defs_prep },
         .{ .name = "pg_depend", .defs = &defs_dep },
         .{ .name = "pg_shdepend", .defs = &defs_shdep },
@@ -3405,12 +3425,12 @@ pub fn refreshCatalog(self: *Engine) void {
     }.row;
     add(self, "pg_namespace", &.{ .{ .int = 2200 }, .{ .text = "public" }, .{ .int = 10 }, .null });
     add(self, "pg_namespace", &.{ .{ .int = 11 }, .{ .text = "pg_catalog" }, .{ .int = 10 }, .null });
-    add(self, "pg_roles", &.{ .{ .text = "zhdb" }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .int = -1 }, .null, .{ .boolean = false }, .{ .boolean = false } });
+    add(self, "pg_roles", &.{ .{ .int = roleOid("zhdb") }, .{ .text = "zhdb" }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .int = -1 }, .null, .{ .boolean = false }, .{ .boolean = false } });
     var role_it = self.roles.iterator();
     while (role_it.next()) |re| {
         const rs = re.value_ptr.*;
         if (std.ascii.eqlIgnoreCase(re.key_ptr.*, "zhdb")) continue;
-        add(self, "pg_roles", &.{ .{ .text = re.key_ptr.* }, .{ .boolean = rs.superuser }, .{ .boolean = rs.inherit }, .{ .boolean = rs.createrole }, .{ .boolean = rs.createdb }, .{ .boolean = rs.canlogin }, .{ .int = rs.connlimit }, .null, .{ .boolean = rs.replication }, .{ .boolean = rs.bypassrls } });
+        add(self, "pg_roles", &.{ .{ .int = roleOid(re.key_ptr.*) }, .{ .text = re.key_ptr.* }, .{ .boolean = rs.superuser }, .{ .boolean = rs.inherit }, .{ .boolean = rs.createrole }, .{ .boolean = rs.createdb }, .{ .boolean = rs.canlogin }, .{ .int = rs.connlimit }, .null, .{ .boolean = rs.replication }, .{ .boolean = rs.bypassrls } });
     }
     var ns_it = self.schema_oids.iterator();
     while (ns_it.next()) |e| {
@@ -3428,7 +3448,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .oid = 2995, .name = "pg_largeobject_metadata", .pk = true }, .{ .oid = 6000, .name = "pg_replication_origin", .pk = true },
         .{ .oid = 2606, .name = "pg_constraint", .pk = true },           .{ .oid = 2608, .name = "pg_depend", .pk = false },
         .{ .oid = 1214, .name = "pg_shdepend", .pk = false },            .{ .oid = 2605, .name = "pg_cast", .pk = true },
-        .{ .oid = 2617, .name = "pg_operator", .pk = true },
+        .{ .oid = 2617, .name = "pg_operator", .pk = true },             .{ .oid = 3079, .name = "pg_extension", .pk = true },
     };
     for (sys_rels) |sr| {
         add(self, "pg_class", &.{ .{ .int = sr.oid }, .{ .text = sr.name }, .{ .int = 11 }, .{ .text = "r" }, .{ .text = "zhdb" }, .{ .int = 0 }, .{ .int = 0 }, .{ .boolean = false }, .{ .int = 0 }, .{ .text = "" }, .{ .text = "" }, .{ .text = "" }, .{ .text = "n" } });
