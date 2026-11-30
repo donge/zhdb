@@ -751,6 +751,21 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         walk = prev[walk];
     }
     std.mem.reverse(usize, seq.items);
+    // USING joins (and their multi-column extra equalities) are sensitive to
+    // reordering: a later ON may reference a table that the cost-based order
+    // has not joined yet. Execute such chains in the declared order.
+    var force_original = false;
+    for (pending.items) |jj| {
+        if (jj.using_cols.len > 0 or jj.extra_eqs.len > 1) {
+            force_original = true;
+            break;
+        }
+    }
+    if (force_original) {
+        seq.clearRetainingCapacity();
+        var oi: usize = 0;
+        while (oi < pending.items.len) : (oi += 1) try seq.append(self.gpa, oi);
+    }
     var cur: []const u8 = lname;
     var cur_tmp = false;
     var cur_range: ?[2]i64 = null;

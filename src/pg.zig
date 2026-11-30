@@ -326,6 +326,19 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
     try writer.flush();
     var last_query: ?[]u8 = null;
     defer if (last_query) |q| alloc.free(q);
+    // Named prepared statements. Clients (pgx/database/sql, JDBC, ...) prepare
+    // once and later send only Bind/Execute with the statement name; the server
+    // must resolve the SQL by name instead of using the most recently parsed one.
+    const Prepared = struct { name: []u8, query: []u8, oids: []i64 };
+    var prepared: std.ArrayList(Prepared) = .empty;
+    defer {
+        for (prepared.items) |p| {
+            alloc.free(p.name);
+            alloc.free(p.query);
+            alloc.free(p.oids);
+        }
+        prepared.deinit(alloc);
+    }
     var bind_params: std.ArrayList(?[]u8) = .empty;
     var parse_oids: std.ArrayList(i64) = .empty;
     defer parse_oids.deinit(alloc);
@@ -369,7 +382,7 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
             },
             'P' => {
                 var it = std.mem.splitScalar(u8, payload, 0);
-                _ = it.next();
+                const sname = it.next() orelse "";
                 const q = it.next() orelse "";
                 if (last_query) |old| alloc.free(old);
                 last_query = try alloc.dupe(u8, q);
@@ -390,12 +403,45 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
                         }
                     }
                 }
+                var pi: usize = 0;
+                while (pi < prepared.items.len) : (pi += 1) {
+                    if (std.mem.eql(u8, prepared.items[pi].name, sname)) {
+                        alloc.free(prepared.items[pi].name);
+                        alloc.free(prepared.items[pi].query);
+                        alloc.free(prepared.items[pi].oids);
+                        _ = prepared.orderedRemove(pi);
+                        break;
+                    }
+                }
+                try prepared.append(alloc, .{
+                    .name = try alloc.dupe(u8, sname),
+                    .query = try alloc.dupe(u8, q),
+                    .oids = try alloc.dupe(i64, parse_oids.items),
+                });
                 try writeMsg(writer, '1', "");
                 try writer.flush();
             },
             'B' => {
                 for (bind_params.items) |v| if (v) |x| alloc.free(x);
                 bind_params.clearRetainingCapacity();
+                {
+                    const pend = std.mem.indexOfScalarPos(u8, payload, 0, 0) orelse payload.len;
+                    const sstart = pend + 1;
+                    const send = std.mem.indexOfScalarPos(u8, payload, sstart, 0) orelse payload.len;
+                    const sname = payload[sstart..send];
+                    var found = false;
+                    for (prepared.items) |ps| {
+                        if (std.mem.eql(u8, ps.name, sname)) {
+                            if (last_query) |old| alloc.free(old);
+                            last_query = try alloc.dupe(u8, ps.query);
+                            parse_oids.clearRetainingCapacity();
+                            try parse_oids.appendSlice(alloc, ps.oids);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {}
+                }
                 var bi: usize = 0;
                 var z: usize = 0;
                 while (z < 2) : (z += 1) {
@@ -445,9 +491,23 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
             },
             'D' => {
                 const kind = payload[0];
-                if (kind == 'S' and last_query != null) {
-                    try sendParamDescription(alloc, writer, last_query.?, parse_oids.items);
-                    try describeQuery(server, io, alloc, writer, last_query.?);
+                var dq: ?[]const u8 = last_query;
+                if (kind == 'S') {
+                    const nstart: usize = 1;
+                    const nend = std.mem.indexOfScalarPos(u8, payload, nstart, 0) orelse payload.len;
+                    const sname = payload[nstart..nend];
+                    for (prepared.items) |ps| {
+                        if (std.mem.eql(u8, ps.name, sname)) {
+                            dq = ps.query;
+                            parse_oids.clearRetainingCapacity();
+                            try parse_oids.appendSlice(alloc, ps.oids);
+                            break;
+                        }
+                    }
+                }
+                if (kind == 'S' and dq != null) {
+                    try sendParamDescription(alloc, writer, dq.?, parse_oids.items);
+                    try describeQuery(server, io, alloc, writer, dq.?);
                 } else {
                     try writeMsg(writer, MSG_NO_DATA, "");
                     try writer.flush();
@@ -663,6 +723,17 @@ fn quoteParam(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: []const u8) 
 fn numericOid(oid: i64) bool {
     return oid == 20 or oid == 21 or oid == 23 or oid == 26 or oid == 700 or oid == 701 or oid == 16;
 }
+// LIMIT/OFFSET accept a bare numeric literal; pgx declares their parameter
+// type as unspecified (OID 0), which would otherwise be quoted as a string.
+fn paramFollowsLimitOrOffset(q: []const u8, at: usize) bool {
+    var k = at;
+    while (k > 0 and std.ascii.isWhitespace(q[k - 1])) k -= 1;
+    const end = k;
+    while (k > 0 and (std.ascii.isAlphanumeric(q[k - 1]) or q[k - 1] == '_')) k -= 1;
+    if (end == k) return false;
+    const word = q[k..end];
+    return std.ascii.eqlIgnoreCase(word, "limit") or std.ascii.eqlIgnoreCase(word, "offset");
+}
 fn looksNumeric(v: []const u8) bool {
     if (v.len == 0) return false;
     for (v) |ch| if (!std.ascii.isDigit(ch) and ch != '-' and ch != '.' and ch != 'e' and ch != 'E' and ch != '+') return false;
@@ -741,7 +812,8 @@ fn substituteParams(alloc: std.mem.Allocator, q: []const u8, params: []const ?[]
                 if (params[idx]) |v| {
                     if (fmt == 0) {
                         const oid: i64 = if (idx < oids.len) oids[idx] else 0;
-                        if (numericOid(oid) and looksNumeric(v)) {
+                        const limit_ctx = oid == 0 and paramFollowsLimitOrOffset(q, i);
+                        if ((numericOid(oid) or limit_ctx) and looksNumeric(v)) {
                             try out.appendSlice(alloc, v);
                         } else try quoteParam(alloc, &out, v);
                     } else {
@@ -1345,10 +1417,12 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         if (wt) |name| {
             if (!conn.txn.in_txn) server.locks.release(owner, name);
         }
-        try sendResult(alloc, writer, res, stmt, t, binary);
+        var stmt_oids: ?[]i32 = null;
+        if (stmt == .select) stmt_oids = stmtColumnOids(server.engine, a, stmt.select, res.columns);
+        try sendResult(alloc, writer, res, stmt, t, binary, stmt_oids);
     }
 }
-fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.Result, stmt: sql.Stmt, q: []const u8, binary: bool) !void {
+fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.Result, stmt: sql.Stmt, q: []const u8, binary: bool, stmt_oids: ?[]i32) !void {
     if (res.copy_out) |data| {
         var np: usize = 0;
         while (np < engine_mod.noticeCount()) : (np += 1) {
@@ -1386,7 +1460,10 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
         const sample = if (res.rows.len > 0) res.rows[0] else null;
         const oids = alloc.alloc(i32, res.columns.len) catch return error.OutOfMemory;
         defer alloc.free(oids);
-        for (res.columns, 0..) |c, i| oids[i] = resultOid(c, if (sample) |r| if (i < r.len) r[i] else null else null, q);
+        for (res.columns, 0..) |c, i| {
+            const fo = resultOid(c, if (sample) |r| if (i < r.len) r[i] else null else null, q);
+            oids[i] = if (stmt_oids) |so| (if (i < so.len and so[i] != 0) so[i] else fo) else fo;
+        }
         if (binary) for (oids) |oid| switch (oid) {
             16, 19, 20, 21, 23, 25, 700, 701, 1042, 1043 => {},
             else => {
@@ -1468,6 +1545,27 @@ fn inferQueryOid(q: []const u8) ?i32 {
     if (std.mem.indexOf(u8, q, "count(") != null) return 20;
     return null;
 }
+fn stmtColumnOids(self: *engine_mod.Engine, alloc: std.mem.Allocator, sel: *sql.Select, cols: []const []const u8) ?[]i32 {
+    const f = sel.from orelse return null;
+    if (f != .table) return null;
+    const tname = self.resolveTableName(f.table);
+    const t = self.find(tname) orelse return null;
+    const out = alloc.alloc(i32, cols.len) catch return null;
+    var any = false;
+    for (cols, 0..) |c, i| {
+        out[i] = 0;
+        for (t.cols) |tc| {
+            if (!std.ascii.eqlIgnoreCase(tc.name, c)) continue;
+            const o = self.typeOid(tc.type_name);
+            if (o > 0) {
+                out[i] = @intCast(o);
+                any = true;
+            }
+            break;
+        }
+    }
+    return if (any) out else null;
+}
 fn resultOid(c: []const u8, v: ?Value, q: ?[]const u8) i32 {
     var oid = sampleOid(c, v);
     if (oid == 25 and q != null and q.?.len > 0) {
@@ -1486,8 +1584,12 @@ fn sendRowDescription(alloc: std.mem.Allocator, writer: *std.Io.Writer, columns:
         try buf.append(alloc, 0);
         try writeInt32(&buf, alloc, 0);
         var f: [6]u8 = undefined;
-        std.mem.writeInt(i16, f[0..2], if (oids != null) 1 else 0, .big);
-        const oid = if (oids) |os| os[i] else resultOid(c, if (sample) |r| if (i < r.len) r[i] else null else null, q);
+        std.mem.writeInt(i16, f[0..2], 0, .big);
+        const fallback = resultOid(c, if (sample) |r| if (i < r.len) r[i] else null else null, q);
+        const oid = if (oids) |os| blk: {
+            if (i < os.len and os[i] != 0) break :blk os[i];
+            break :blk fallback;
+        } else fallback;
         std.mem.writeInt(u32, f[2..6], @intCast(oid), .big);
         try buf.appendSlice(alloc, &f);
         var meta: [6]u8 = undefined;
@@ -1604,8 +1706,10 @@ fn describeQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, writer: 
             try writeMsg(writer, MSG_NO_DATA, "");
             return;
         };
+        var col_oids: ?[]i32 = null;
+        if (stmt == .select) col_oids = stmtColumnOids(server.engine, a, stmt.select, res.columns);
         server.mutex.unlock(io);
-        try sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, q, null);
+        try sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, q, col_oids);
     } else {
         try writeMsg(writer, MSG_NO_DATA, "");
     }

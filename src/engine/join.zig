@@ -1097,6 +1097,44 @@ pub fn foldWhereEq(
     }
     return false;
 }
+fn exprHasSubquery(e: *sql.Expr) bool {
+    return switch (e.*) {
+        .scalar_sub, .in_subquery, .exists => true,
+        .binary => |b| exprHasSubquery(b.lhs) or exprHasSubquery(b.rhs),
+        .negate => |x| exprHasSubquery(x),
+        .bitnot => |x| exprHasSubquery(x),
+        .not => |x| exprHasSubquery(x),
+        .cast => |c| exprHasSubquery(c.operand),
+        .field => |f| exprHasSubquery(f.base),
+        .prefix_op => |x| exprHasSubquery(x.operand),
+        .at_zone => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.zone),
+        .at_local => |x| exprHasSubquery(x.operand),
+        .subscript => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.index),
+        .is_null => |x| exprHasSubquery(x.operand),
+        .like => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.pattern),
+        .in_list => |x| blk: {
+            if (exprHasSubquery(x.operand)) break :blk true;
+            for (x.items) |it| if (exprHasSubquery(it)) break :blk true;
+            break :blk false;
+        },
+        .between => |x| exprHasSubquery(x.operand) or exprHasSubquery(x.low) or exprHasSubquery(x.high),
+        .call => |c| blk: {
+            for (c.args) |a| if (exprHasSubquery(a)) break :blk true;
+            break :blk false;
+        },
+        .case_expr => |c| blk: {
+            for (c.whens) |w| if (exprHasSubquery(w.cond) or exprHasSubquery(w.then)) break :blk true;
+            if (c.else_expr) |x| if (exprHasSubquery(x)) break :blk true;
+            break :blk false;
+        },
+        .row => |xs| blk: {
+            for (xs) |x| if (exprHasSubquery(x)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!*sql.Select {
     var changed = false;
     var extra_where = std.ArrayList(*sql.Expr).empty;
@@ -1111,6 +1149,11 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
     defer for (more_extra) |*l| l.deinit(alloc);
     var first_extra = std.ArrayList(*sql.Expr).empty;
     defer first_extra.deinit(alloc);
+    // ON conjuncts containing a subquery cannot be evaluated over the joined
+    // row buffer. For inner joins they are equivalent to WHERE predicates, so
+    // defer them to the outer filter instead of failing with UnsupportedJoin.
+    var deferred = std.ArrayList(*sql.Expr).empty;
+    defer deferred.deinit(alloc);
     for (sel.more_joins, 0..) |jj, i| {
         var j = jj;
         if (j.on.* == .binary and j.on.binary.op == .and_op) {
@@ -1121,8 +1164,12 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
             try splitOnConjuncts(alloc, j.on, &eqs, &others);
             if (eqs.items.len >= 1) {
                 j.on = eqs.items[0];
-                for (eqs.items[1..]) |e| try more_extra[i].append(alloc, e);
-                for (others.items) |o| try more_extra[i].append(alloc, o);
+                for (eqs.items[1..]) |e| {
+                    if (exprHasSubquery(e)) try deferred.append(alloc, e) else try more_extra[i].append(alloc, e);
+                }
+                for (others.items) |o| {
+                    if (exprHasSubquery(o)) try deferred.append(alloc, o) else try more_extra[i].append(alloc, o);
+                }
                 changed = true;
             }
         }
@@ -1137,10 +1184,40 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
         try splitOnConjuncts(alloc, first.on, &eqs, &others);
         if (eqs.items.len >= 1) {
             first.on = eqs.items[0];
-            for (eqs.items[1..]) |e| try first_extra.append(alloc, e);
-            for (others.items) |o| try first_extra.append(alloc, o);
+            for (eqs.items[1..]) |e| {
+                if (exprHasSubquery(e)) try deferred.append(alloc, e) else try first_extra.append(alloc, e);
+            }
+            for (others.items) |o| {
+                if (exprHasSubquery(o)) try deferred.append(alloc, o) else try first_extra.append(alloc, o);
+            }
             changed = true;
         }
+    }
+    // The parser stores every ON conjunct after the first in extra_eqs. Move
+    // subquery-bearing ones out to WHERE as well (inner joins only; LEFT/RIGHT
+    // JOIN rely on ON to decide whether a NULL-extended row is emitted).
+    for (new_more) |*j| {
+        if (j.extra_eqs.len == 0 or j.left or j.right) continue;
+        var kept = std.ArrayList(*sql.Expr).empty;
+        for (j.extra_eqs) |e| {
+            if (exprHasSubquery(e)) {
+                try deferred.append(alloc, e);
+                changed = true;
+            } else try kept.append(alloc, e);
+        }
+        if (kept.items.len != j.extra_eqs.len) j.extra_eqs = try alloc.dupe(*sql.Expr, kept.items);
+        kept.deinit(alloc);
+    }
+    if (first.extra_eqs.len > 0 and !first.left and !first.right) {
+        var kept = std.ArrayList(*sql.Expr).empty;
+        for (first.extra_eqs) |e| {
+            if (exprHasSubquery(e)) {
+                try deferred.append(alloc, e);
+                changed = true;
+            } else try kept.append(alloc, e);
+        }
+        if (kept.items.len != first.extra_eqs.len) first.extra_eqs = try alloc.dupe(*sql.Expr, kept.items);
+        kept.deinit(alloc);
     }
     if (sel.where) |w| {
         var parts = std.ArrayList(*sql.Expr).empty;
@@ -1173,7 +1250,7 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
             for (kept.items) |k| try extra_where.append(alloc, k);
         }
     }
-    if (!changed) return sel;
+    if (!changed and deferred.items.len == 0) return sel;
     for (new_more, 0..) |*j, i| {
         if (more_extra[i].items.len > 0) j.extra_eqs = try alloc.dupe(*sql.Expr, more_extra[i].items);
     }
@@ -1184,6 +1261,7 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
     n.join = first;
     var where: ?*sql.Expr = null;
     for (extra_where.items) |w| where = try engine_mod.andAll(alloc, &.{ where orelse w, w });
+    for (deferred.items) |w| where = try engine_mod.andAll(alloc, &.{ where orelse w, w });
     n.where = where;
     return n;
 }

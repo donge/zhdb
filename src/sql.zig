@@ -2454,13 +2454,13 @@ pub const Parser = struct {
             var serial = false;
             if (std.ascii.eqlIgnoreCase(type_name, "serial") or std.ascii.eqlIgnoreCase(type_name, "serial4")) {
                 serial = true;
-                type_name = "int4";
+                type_name = "integer";
             } else if (std.ascii.eqlIgnoreCase(type_name, "bigserial") or std.ascii.eqlIgnoreCase(type_name, "serial8")) {
                 serial = true;
-                type_name = "int8";
+                type_name = "bigint";
             } else if (std.ascii.eqlIgnoreCase(type_name, "smallserial") or std.ascii.eqlIgnoreCase(type_name, "serial2")) {
                 serial = true;
-                type_name = "int2";
+                type_name = "smallint";
             }
             var cd = ColumnDef{ .name = col_name, .type_name = type_name, .serial = serial };
             while (!self.atSym(.comma) and !self.atSym(.rparen) and self.peek().kind != .eof) {
