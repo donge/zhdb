@@ -131,6 +131,117 @@ fn appendJsonValue(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) 
     }
 }
 
+fn jsonArraySplit(alloc: std.mem.Allocator, s: []const u8, out: *std.ArrayList([]const u8)) !void {
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+    if (i >= s.len or s[i] != '[') return error.NotArray;
+    i += 1;
+    while (true) {
+        while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+        if (i < s.len and s[i] == ']') return;
+        const start = i;
+        var depth: usize = 0;
+        var instr = false;
+        var esc = false;
+        while (i < s.len) : (i += 1) {
+            const ch = s[i];
+            if (instr) {
+                if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') instr = false;
+            } else if (ch == '"') {
+                instr = true;
+            } else if (ch == '[' or ch == '{') {
+                depth += 1;
+            } else if (ch == ']' or ch == '}') {
+                if (depth == 0) break;
+                depth -= 1;
+            } else if (ch == ',' and depth == 0) break;
+        }
+        try out.append(alloc, std.mem.trim(u8, s[start..i], " \t\r\n"));
+        if (i < s.len and s[i] == ',') {
+            i += 1;
+            continue;
+        }
+        return;
+    }
+}
+fn jsonObjectSplit(alloc: std.mem.Allocator, s: []const u8, keys: *std.ArrayList([]const u8), vals: *std.ArrayList([]const u8)) !void {
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+    if (i >= s.len or s[i] != '{') return error.NotObject;
+    i += 1;
+    while (true) {
+        while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+        if (i < s.len and s[i] == '}') return;
+        if (i >= s.len or s[i] != '"') return error.NotObject;
+        const ks = i;
+        i += 1;
+        var esc = false;
+        while (i < s.len) : (i += 1) {
+            if (esc) esc = false else if (s[i] == '\\') esc = true else if (s[i] == '"') break;
+        }
+        const key = if (i < s.len) s[ks + 1 .. i] else "";
+        if (i < s.len) i += 1;
+        while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+        if (i >= s.len or s[i] != ':') return error.NotObject;
+        i += 1;
+        while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+        const vs = i;
+        var depth: usize = 0;
+        var instr = false;
+        esc = false;
+        while (i < s.len) : (i += 1) {
+            const ch = s[i];
+            if (instr) {
+                if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') instr = false;
+            } else if (ch == '"') {
+                instr = true;
+            } else if (ch == '[' or ch == '{') {
+                depth += 1;
+            } else if (ch == ']' or ch == '}') {
+                if (depth == 0) break;
+                depth -= 1;
+            } else if (ch == ',' and depth == 0) break;
+        }
+        try keys.append(alloc, key);
+        try vals.append(alloc, std.mem.trim(u8, s[vs..i], " \t\r\n"));
+        if (i < s.len and s[i] == ',') {
+            i += 1;
+            continue;
+        }
+        return;
+    }
+}
+fn jsonUnquote(alloc: std.mem.Allocator, s: []const u8) []const u8 {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len < 2 or t[0] != '"') return t;
+    var i: usize = 1;
+    const r = json.parseString(alloc, t, &i, false);
+    return switch (r) {
+        .ok => |v| v,
+        else => t[1 .. t.len - 1],
+    };
+}
+fn jsonStep(alloc: std.mem.Allocator, s: []const u8, key: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0) return null;
+    if (t[0] == '{') {
+        var keys = std.ArrayList([]const u8).empty;
+        defer keys.deinit(alloc);
+        var vals = std.ArrayList([]const u8).empty;
+        defer vals.deinit(alloc);
+        jsonObjectSplit(alloc, t, &keys, &vals) catch return null;
+        for (keys.items, 0..) |k, i| if (std.mem.eql(u8, k, key)) return vals.items[i];
+        return null;
+    }
+    if (t[0] == '[') {
+        const idx = std.fmt.parseInt(usize, key, 10) catch return null;
+        var elems = std.ArrayList([]const u8).empty;
+        defer elems.deinit(alloc);
+        jsonArraySplit(alloc, t, &elems) catch return null;
+        return if (idx < elems.items.len) elems.items[idx] else null;
+    }
+    return null;
+}
 pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) EngineError!Value {
     const non_strict = std.ascii.eqlIgnoreCase(name, "coalesce") or
         std.ascii.eqlIgnoreCase(name, "nullif") or std.ascii.eqlIgnoreCase(name, "if") or std.ascii.eqlIgnoreCase(name, "concat") or std.ascii.eqlIgnoreCase(name, "concat_ws") or std.ascii.eqlIgnoreCase(name, "format") or
@@ -210,6 +321,14 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
         defer buf.deinit(alloc);
         try appendJsonValue(alloc, &buf, args[0]);
         return .{ .text = try buf.toOwnedSlice(alloc) };
+    }
+    if (std.ascii.eqlIgnoreCase(name, "json_extract_path_text") and args.len >= 2) {
+        var cur = try formatValue(alloc, args[0]);
+        for (args[1..]) |kv| {
+            const key = try formatValue(alloc, kv);
+            cur = jsonStep(alloc, cur, key) orelse return .null;
+        }
+        return .{ .text = try alloc.dupe(u8, jsonUnquote(alloc, cur)) };
     }
     if (std.ascii.eqlIgnoreCase(name, "replace")) {
         if (args.len < 3 or args[0].isNull() or args[1].isNull() or args[2].isNull()) return .null;
@@ -3680,6 +3799,44 @@ pub fn execSimple(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, app
                         if (f.ordinality) row[1] = .{ .int = @intCast(ei + 1) };
                         try rows.append(alloc, row);
                     }
+                } else if (std.ascii.eqlIgnoreCase(f.name, "json_array_elements") or std.ascii.eqlIgnoreCase(f.name, "jsonb_array_elements")) {
+                    if (f.args.len < 1) return error.SyntaxError;
+                    const av = try self.eval(alloc, f.args[0], null, &.{}, null);
+                    const txt = switch (av) {
+                        .text => |t| t,
+                        else => try formatValue(alloc, av),
+                    };
+                    var elems = std.ArrayList([]const u8).empty;
+                    defer elems.deinit(alloc);
+                    jsonArraySplit(alloc, txt, &elems) catch return error.RawDdlError;
+                    cols = try alloc.alloc(Column, 1);
+                    cols[0] = .{ .name = if (sel.alias_cols.len > 0) sel.alias_cols[0] else (sel.alias orelse "value"), .ty = .text };
+                    for (elems.items) |el| {
+                        const row = try alloc.alloc(Value, 1);
+                        row[0] = .{ .text = el };
+                        try rows.append(alloc, row);
+                    }
+                } else if (std.ascii.eqlIgnoreCase(f.name, "json_each") or std.ascii.eqlIgnoreCase(f.name, "jsonb_each")) {
+                    if (f.args.len < 1) return error.SyntaxError;
+                    const av = try self.eval(alloc, f.args[0], null, &.{}, null);
+                    const txt = switch (av) {
+                        .text => |t| t,
+                        else => try formatValue(alloc, av),
+                    };
+                    var keys = std.ArrayList([]const u8).empty;
+                    defer keys.deinit(alloc);
+                    var vals = std.ArrayList([]const u8).empty;
+                    defer vals.deinit(alloc);
+                    jsonObjectSplit(alloc, txt, &keys, &vals) catch return error.RawDdlError;
+                    cols = try alloc.alloc(Column, 2);
+                    cols[0] = .{ .name = if (sel.alias_cols.len > 0) sel.alias_cols[0] else "key", .ty = .text };
+                    cols[1] = .{ .name = if (sel.alias_cols.len > 1) sel.alias_cols[1] else "value", .ty = .text };
+                    for (keys.items, 0..) |k, ki| {
+                        const row = try alloc.alloc(Value, 2);
+                        row[0] = .{ .text = k };
+                        row[1] = .{ .text = vals.items[ki] };
+                        try rows.append(alloc, row);
+                    }
                 } else if (std.ascii.eqlIgnoreCase(f.name, "generate_series")) {
                     if (f.args.len < 2) return error.SyntaxError;
                     const lo = try self.eval(alloc, f.args[0], null, &.{}, null);
@@ -4477,6 +4634,22 @@ pub fn updateAcc(self: *Engine, alloc: std.mem.Allocator, acc: *Acc, spec: AggSp
             } else {
                 try acc.sbuf.appendSlice(alloc, try aggArrayElem(alloc, v));
             }
+            acc.has_item = true;
+            acc.n += 1;
+        },
+        .json_agg => {
+            if (acc.has_item) try acc.sbuf.append(alloc, ',');
+            try appendJsonValue(alloc, &acc.sbuf, v);
+            acc.has_item = true;
+            acc.n += 1;
+        },
+        .json_object_agg => {
+            if (v.isNull()) return;
+            const kv = if (spec.arg2) |a2| try self.eval(alloc, a2, row, cols, null) else Value.null;
+            if (acc.has_item) try acc.sbuf.append(alloc, ',');
+            try json.appendString(&acc.sbuf, alloc, try formatValue(alloc, v));
+            try acc.sbuf.append(alloc, ':');
+            try appendJsonValue(alloc, &acc.sbuf, kv);
             acc.has_item = true;
             acc.n += 1;
         },

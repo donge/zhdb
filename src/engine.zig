@@ -1669,7 +1669,7 @@ pub const AggCtx = struct {
     exprs: []const *sql.Expr,
     vals: []const Value,
 };
-pub const AggKind = enum { count_all, count, count_distinct, sum, avg, min, max, string_agg, array_agg };
+pub const AggKind = enum { count_all, count, count_distinct, sum, avg, min, max, string_agg, array_agg, json_agg, json_object_agg };
 pub const AggSpec = struct {
     expr: *sql.Expr,
     kind: AggKind,
@@ -3894,7 +3894,7 @@ pub fn updateAccValue(acc: *Acc, spec: AggSpec, v: Value) void {
                 if (better) acc.best = v;
             }
         },
-        .count_distinct, .string_agg, .array_agg => {},
+        .count_distinct, .string_agg, .array_agg, .json_agg, .json_object_agg => {},
     }
 }
 pub fn mergeAcc(alloc: std.mem.Allocator, dst: *Acc, src: Acc, spec: AggSpec) EngineError!void {
@@ -3929,12 +3929,13 @@ pub fn mergeAcc(alloc: std.mem.Allocator, dst: *Acc, src: Acc, spec: AggSpec) En
     }
 }
 pub fn canParallel(specs: []const AggSpec) bool {
-    for (specs) |sp| if (sp.kind == .string_agg or sp.kind == .array_agg) return false;
+    for (specs) |sp| if (sp.kind == .string_agg or sp.kind == .array_agg or sp.kind == .json_agg or sp.kind == .json_object_agg) return false;
     return true;
 }
 pub fn isAggName(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "count") or std.ascii.eqlIgnoreCase(name, "sum") or std.ascii.eqlIgnoreCase(name, "avg") or std.ascii.eqlIgnoreCase(name, "min") or
-        std.ascii.eqlIgnoreCase(name, "max") or std.ascii.eqlIgnoreCase(name, "string_agg") or std.ascii.eqlIgnoreCase(name, "array_agg");
+        std.ascii.eqlIgnoreCase(name, "max") or std.ascii.eqlIgnoreCase(name, "string_agg") or std.ascii.eqlIgnoreCase(name, "array_agg") or
+        std.ascii.eqlIgnoreCase(name, "json_agg") or std.ascii.eqlIgnoreCase(name, "jsonb_agg") or std.ascii.eqlIgnoreCase(name, "json_object_agg");
 }
 pub fn collectAggCalls(
     alloc: std.mem.Allocator,
@@ -3948,7 +3949,7 @@ pub fn collectAggCalls(
                 for (exprs.items) |x| if (x == e) return;
                 const kind: AggKind = if (std.ascii.eqlIgnoreCase(c.name, "count")) (if (c.star or c.args.len == 0) .count_all else if (c.distinct) .count_distinct else .count) else if (std.ascii.eqlIgnoreCase(c.name, "sum"))
                     .sum
-                else if (std.ascii.eqlIgnoreCase(c.name, "avg")) .avg else if (std.ascii.eqlIgnoreCase(c.name, "min")) .min else if (std.ascii.eqlIgnoreCase(c.name, "string_agg")) .string_agg else if (std.ascii.eqlIgnoreCase(c.name, "array_agg")) .array_agg else .max;
+                else if (std.ascii.eqlIgnoreCase(c.name, "avg")) .avg else if (std.ascii.eqlIgnoreCase(c.name, "min")) .min else if (std.ascii.eqlIgnoreCase(c.name, "string_agg")) .string_agg else if (std.ascii.eqlIgnoreCase(c.name, "array_agg")) .array_agg else if (std.ascii.eqlIgnoreCase(c.name, "json_agg") or std.ascii.eqlIgnoreCase(c.name, "jsonb_agg")) .json_agg else if (std.ascii.eqlIgnoreCase(c.name, "json_object_agg")) .json_object_agg else .max;
                 var arg: ?*sql.Expr = null;
                 var arg_idx: i32 = -1;
                 var arg2: ?*sql.Expr = null;
@@ -4015,6 +4016,22 @@ pub fn finalizeAcc(alloc: std.mem.Allocator, acc: *Acc, spec: AggSpec) EngineErr
             return .{ .text = acc.sbuf.items };
         },
         .array_agg => {
+            if (acc.n == 0) return .null;
+            var out = std.ArrayList(u8).empty;
+            try out.append(alloc, '{');
+            try out.appendSlice(alloc, acc.sbuf.items);
+            try out.append(alloc, '}');
+            return .{ .text = try out.toOwnedSlice(alloc) };
+        },
+        .json_agg => {
+            if (acc.n == 0) return .null;
+            var out = std.ArrayList(u8).empty;
+            try out.append(alloc, '[');
+            try out.appendSlice(alloc, acc.sbuf.items);
+            try out.append(alloc, ']');
+            return .{ .text = try out.toOwnedSlice(alloc) };
+        },
+        .json_object_agg => {
             if (acc.n == 0) return .null;
             var out = std.ArrayList(u8).empty;
             try out.append(alloc, '{');
