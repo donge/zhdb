@@ -788,7 +788,7 @@ def main():
             else:
                 w=""
             try:
-                _dc, dr = cli.query("SELECT relname, relowner FROM pg_class WHERE relkind = 'r' %s ORDER BY relname" % w)
+                _dc, dr = cli.query("SELECT relname, pg_catalog.pg_get_userbyid(relowner) FROM pg_class WHERE relkind = 'r' %s ORDER BY relname" % w)
             except RuntimeError:
                 _dc, dr = [], []
             if dr:

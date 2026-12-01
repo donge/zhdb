@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("datetime", support.module("datetime"));
     exe.root_module.addImport("text", support.module("text"));
     exe.root_module.addImport("decimal", support.module("decimal"));
+    exe.root_module.addImport("jit", support.module("jit"));
 
     b.installArtifact(exe);
 
@@ -60,6 +61,7 @@ pub fn build(b: *std.Build) void {
     unit.root_module.addImport("datetime", support.module("datetime"));
     unit.root_module.addImport("text", support.module("text"));
     unit.root_module.addImport("decimal", support.module("decimal"));
+    unit.root_module.addImport("jit", support.module("jit"));
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(unit).step);

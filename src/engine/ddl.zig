@@ -3178,360 +3178,255 @@ pub fn refreshCatalog(self: *Engine) void {
     self.cat_scratch.clearRetainingCapacity();
     const defs_ns = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "nspname", .type_name = "text" }, .{ .name = "nspowner", .type_name = "int" }, .{ .name = "nspacl", .type_name = "text" } };
     const defs_roles = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },          .{ .name = "rolname", .type_name = "text" },     .{ .name = "rolsuper", .type_name = "bool" },    .{ .name = "rolinherit", .type_name = "bool" },
-        .{ .name = "rolcreaterole", .type_name = "bool" }, .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" },
-        .{ .name = "rolconnlimit", .type_name = "int" }, .{ .name = "rolvaliduntil", .type_name = "text" }, .{ .name = "rolreplication", .type_name = "bool" },
-        .{ .name = "rolbypassrls", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "rolname", .type_name = "text" }, .{ .name = "rolsuper", .type_name = "bool" }, .{ .name = "rolinherit", .type_name = "bool" },
+        .{ .name = "rolcreaterole", .type_name = "bool" }, .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" }, .{ .name = "rolconnlimit", .type_name = "int" },
+        .{ .name = "rolvaliduntil", .type_name = "text" }, .{ .name = "rolreplication", .type_name = "bool" }, .{ .name = "rolbypassrls", .type_name = "bool" },
     };
     const defs_cl = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },           .{ .name = "relname", .type_name = "text" },    .{ .name = "relnamespace", .type_name = "int" },  .{ .name = "relkind", .type_name = "text" },
-        .{ .name = "relowner", .type_name = "int" },     .{ .name = "relfilenode", .type_name = "int" }, .{ .name = "reltoastrelid", .type_name = "int" }, .{ .name = "relhassubclass", .type_name = "bool" },
-        .{ .name = "reltuples", .type_name = "int" },     .{ .name = "reloftype", .type_name = "text" },  .{ .name = "relacl", .type_name = "text" },       .{ .name = "reloptions", .type_name = "text" },
-        .{ .name = "relreplident", .type_name = "text" }, .{ .name = "relam", .type_name = "int" },
-        .{ .name = "relpersistence", .type_name = "text" }, .{ .name = "relhasindex", .type_name = "bool" }, .{ .name = "relchecks", .type_name = "int" },
-        .{ .name = "relhasrules", .type_name = "bool" },   .{ .name = "relhastriggers", .type_name = "bool" }, .{ .name = "relrowsecurity", .type_name = "bool" },
-        .{ .name = "relforcerowsecurity", .type_name = "bool" }, .{ .name = "relispartition", .type_name = "bool" }, .{ .name = "reltablespace", .type_name = "int" },
-        .{ .name = "relpartbound", .type_name = "text" },
-        .{ .name = "reltype", .type_name = "int" },        .{ .name = "relpages", .type_name = "int" },
-        .{ .name = "relallvisible", .type_name = "int" },  .{ .name = "relallfrozen", .type_name = "int" },
-        .{ .name = "relfrozenxid", .type_name = "int" },   .{ .name = "relminmxid", .type_name = "int" },
-        .{ .name = "relispopulated", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "relname", .type_name = "text" }, .{ .name = "relnamespace", .type_name = "int" }, .{ .name = "relkind", .type_name = "text" },
+        .{ .name = "relowner", .type_name = "int" }, .{ .name = "relfilenode", .type_name = "int" }, .{ .name = "reltoastrelid", .type_name = "int" }, .{ .name = "relhassubclass", .type_name = "bool" },
+        .{ .name = "reltuples", .type_name = "int" }, .{ .name = "reloftype", .type_name = "text" }, .{ .name = "relacl", .type_name = "text" }, .{ .name = "reloptions", .type_name = "text" },
+        .{ .name = "relreplident", .type_name = "text" }, .{ .name = "relam", .type_name = "int" }, .{ .name = "relpersistence", .type_name = "text" }, .{ .name = "relhasindex", .type_name = "bool" },
+        .{ .name = "relchecks", .type_name = "int" }, .{ .name = "relhasrules", .type_name = "bool" }, .{ .name = "relhastriggers", .type_name = "bool" }, .{ .name = "relrowsecurity", .type_name = "bool" },
+        .{ .name = "relforcerowsecurity", .type_name = "bool" }, .{ .name = "relispartition", .type_name = "bool" }, .{ .name = "reltablespace", .type_name = "int" }, .{ .name = "relpartbound", .type_name = "text" },
+        .{ .name = "reltype", .type_name = "int" }, .{ .name = "relpages", .type_name = "int" }, .{ .name = "relallvisible", .type_name = "int" }, .{ .name = "relallfrozen", .type_name = "int" },
+        .{ .name = "relfrozenxid", .type_name = "int" }, .{ .name = "relminmxid", .type_name = "int" }, .{ .name = "relispopulated", .type_name = "bool" },
     };
     const defs_idx = [_]sql.ColumnDef{
-        .{ .name = "indexrelid", .type_name = "int" },      .{ .name = "indrelid", .type_name = "int" },
-        .{ .name = "indkey", .type_name = "text" },         .{ .name = "indnatts", .type_name = "int" },
-        .{ .name = "indnkeyatts", .type_name = "int" },     .{ .name = "indisunique", .type_name = "bool" },
-        .{ .name = "indimmediate", .type_name = "bool" },   .{ .name = "indisprimary", .type_name = "bool" },
-        .{ .name = "indisreplident", .type_name = "bool" }, .{ .name = "indisvalid", .type_name = "bool" },
-        .{ .name = "indclass", .type_name = "text" }, .{ .name = "indisclustered", .type_name = "bool" },
+        .{ .name = "indexrelid", .type_name = "int" }, .{ .name = "indrelid", .type_name = "int" }, .{ .name = "indkey", .type_name = "text" }, .{ .name = "indnatts", .type_name = "int" },
+        .{ .name = "indnkeyatts", .type_name = "int" }, .{ .name = "indisunique", .type_name = "bool" }, .{ .name = "indimmediate", .type_name = "bool" }, .{ .name = "indisprimary", .type_name = "bool" },
+        .{ .name = "indisreplident", .type_name = "bool" }, .{ .name = "indisvalid", .type_name = "bool" }, .{ .name = "indclass", .type_name = "text" }, .{ .name = "indisclustered", .type_name = "bool" },
         .{ .name = "indnullsnotdistinct", .type_name = "bool" }, .{ .name = "indpred", .type_name = "text" },
     };
     const defs_ty = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },       .{ .name = "typname", .type_name = "text" }, .{ .name = "typrelid", .type_name = "int" },
-        .{ .name = "typowner", .type_name = "int" },  .{ .name = "typdefaultbin", .type_name = "text" }, .{ .name = "typcollation", .type_name = "int" },
-        .{ .name = "typlen", .type_name = "int" },
-        .{ .name = "typnamespace", .type_name = "int" }, .{ .name = "typacl", .type_name = "text" },
-        .{ .name = "typelem", .type_name = "int" },      .{ .name = "typarray", .type_name = "int" },
-        .{ .name = "typtype", .type_name = "text" },     .{ .name = "typisdefined", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "typname", .type_name = "text" }, .{ .name = "typrelid", .type_name = "int" }, .{ .name = "typowner", .type_name = "int" },
+        .{ .name = "typdefaultbin", .type_name = "text" }, .{ .name = "typcollation", .type_name = "int" }, .{ .name = "typlen", .type_name = "int" }, .{ .name = "typnamespace", .type_name = "int" },
+        .{ .name = "typacl", .type_name = "text" }, .{ .name = "typelem", .type_name = "int" }, .{ .name = "typarray", .type_name = "int" }, .{ .name = "typtype", .type_name = "text" },
+        .{ .name = "typisdefined", .type_name = "bool" },
     };
     const defs_stx = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },         .{ .name = "stxrelid", .type_name = "int" },    .{ .name = "stxname", .type_name = "text" },
-        .{ .name = "stxnamespace", .type_name = "int" }, .{ .name = "stxowner", .type_name = "int" },    .{ .name = "stxkeys", .type_name = "text" },
-        .{ .name = "stxkind", .type_name = "text" },     .{ .name = "stxstattarget", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "stxrelid", .type_name = "int" }, .{ .name = "stxname", .type_name = "text" }, .{ .name = "stxnamespace", .type_name = "int" },
+        .{ .name = "stxowner", .type_name = "int" }, .{ .name = "stxkeys", .type_name = "text" }, .{ .name = "stxkind", .type_name = "text" }, .{ .name = "stxstattarget", .type_name = "int" },
     };
     const defs_stxd = [_]sql.ColumnDef{
         .{ .name = "stxoid", .type_name = "int" }, .{ .name = "stxdexpr", .type_name = "text" },
     };
     const defs_at = [_]sql.ColumnDef{
-        .{ .name = "attrelid", .type_name = "int" },        .{ .name = "attname", .type_name = "text" },      .{ .name = "atttypid", .type_name = "int" },
-        .{ .name = "attnum", .type_name = "int" },          .{ .name = "attstorage", .type_name = "text" },   .{ .name = "attnotnull", .type_name = "bool" },
-        .{ .name = "attdefault", .type_name = "text" },     .{ .name = "attcompression", .type_name = "text" }, .{ .name = "atttypmod", .type_name = "int" },
-        .{ .name = "atthasdef", .type_name = "bool" },      .{ .name = "attcollation", .type_name = "int" },  .{ .name = "attidentity", .type_name = "text" },
-        .{ .name = "attgenerated", .type_name = "text" },   .{ .name = "attisdropped", .type_name = "bool" }, .{ .name = "attislocal", .type_name = "bool" },
-        .{ .name = "attinhcount", .type_name = "int" }, .{ .name = "attstattarget", .type_name = "int" },
-        .{ .name = "attndims", .type_name = "int" },
+        .{ .name = "attrelid", .type_name = "int" }, .{ .name = "attname", .type_name = "text" }, .{ .name = "atttypid", .type_name = "int" }, .{ .name = "attnum", .type_name = "int" },
+        .{ .name = "attstorage", .type_name = "text" }, .{ .name = "attnotnull", .type_name = "bool" }, .{ .name = "attdefault", .type_name = "text" }, .{ .name = "attcompression", .type_name = "text" },
+        .{ .name = "atttypmod", .type_name = "int" }, .{ .name = "atthasdef", .type_name = "bool" }, .{ .name = "attcollation", .type_name = "int" }, .{ .name = "attidentity", .type_name = "text" },
+        .{ .name = "attgenerated", .type_name = "text" }, .{ .name = "attisdropped", .type_name = "bool" }, .{ .name = "attislocal", .type_name = "bool" }, .{ .name = "attinhcount", .type_name = "int" },
+        .{ .name = "attstattarget", .type_name = "int" }, .{ .name = "attndims", .type_name = "int" },
     };
     const defs_attrdef = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "adrelid", .type_name = "int" }, .{ .name = "adnum", .type_name = "int" }, .{ .name = "adbin", .type_name = "text" } };
     const defs_collation = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },          .{ .name = "collname", .type_name = "text" },
-        .{ .name = "collnamespace", .type_name = "int" }, .{ .name = "collowner", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "collname", .type_name = "text" }, .{ .name = "collnamespace", .type_name = "int" }, .{ .name = "collowner", .type_name = "int" },
         .{ .name = "collencoding", .type_name = "int" },
     };
     const defs_dep = [_]sql.ColumnDef{
-        .{ .name = "classid", .type_name = "int" },  .{ .name = "objid", .type_name = "int" },       .{ .name = "objsubid", .type_name = "int" }, .{ .name = "refclassid", .type_name = "int" },
+        .{ .name = "classid", .type_name = "int" }, .{ .name = "objid", .type_name = "int" }, .{ .name = "objsubid", .type_name = "int" }, .{ .name = "refclassid", .type_name = "int" },
         .{ .name = "refobjid", .type_name = "int" }, .{ .name = "refobjsubid", .type_name = "int" }, .{ .name = "deptype", .type_name = "text" },
     };
     const defs_shdep = [_]sql.ColumnDef{
-        .{ .name = "dbid", .type_name = "int" },
-        .{ .name = "classid", .type_name = "int" },
-        .{ .name = "objid", .type_name = "int" },
-        .{ .name = "objsubid", .type_name = "int" },
-        .{ .name = "refclassid", .type_name = "int" },
-        .{ .name = "refobjid", .type_name = "int" },
-        .{ .name = "deptype", .type_name = "text" },
+        .{ .name = "dbid", .type_name = "int" }, .{ .name = "classid", .type_name = "int" }, .{ .name = "objid", .type_name = "int" }, .{ .name = "objsubid", .type_name = "int" },
+        .{ .name = "refclassid", .type_name = "int" }, .{ .name = "refobjid", .type_name = "int" }, .{ .name = "deptype", .type_name = "text" },
     };
     const defs_name = [_]sql.ColumnDef{.{ .name = "name", .type_name = "text" }};
     const defs_px = [_]sql.ColumnDef{ .{ .name = "gid", .type_name = "text" }, .{ .name = "prepared", .type_name = "text" }, .{ .name = "owner", .type_name = "name" }, .{ .name = "database", .type_name = "name" }, .{ .name = "transaction", .type_name = "int" } };
     const defs_inh = [_]sql.ColumnDef{ .{ .name = "inhrelid", .type_name = "int" }, .{ .name = "inhparent", .type_name = "int" }, .{ .name = "inhseqno", .type_name = "int" }, .{ .name = "inhdetachpending", .type_name = "bool" } };
     const defs_memctx = [_]sql.ColumnDef{
-        .{ .name = "type", .type_name = "text" },         .{ .name = "name", .type_name = "text" },
-        .{ .name = "ident", .type_name = "text" },        .{ .name = "level", .type_name = "int" },
-        .{ .name = "path", .type_name = "text" },         .{ .name = "total_bytes", .type_name = "int" },
-        .{ .name = "total_nblocks", .type_name = "int" }, .{ .name = "free_bytes", .type_name = "int" },
+        .{ .name = "type", .type_name = "text" }, .{ .name = "name", .type_name = "text" }, .{ .name = "ident", .type_name = "text" }, .{ .name = "level", .type_name = "int" },
+        .{ .name = "path", .type_name = "text" }, .{ .name = "total_bytes", .type_name = "int" }, .{ .name = "total_nblocks", .type_name = "int" }, .{ .name = "free_bytes", .type_name = "int" },
         .{ .name = "free_chunks", .type_name = "int" },
     };
     const defs_conf = [_]sql.ColumnDef{ .{ .name = "name", .type_name = "text" }, .{ .name = "setting", .type_name = "text" } };
     const defs_hba = [_]sql.ColumnDef{.{ .name = "error", .type_name = "text" }};
     const defs_locks = [_]sql.ColumnDef{
-        .{ .name = "locktype", .type_name = "text" }, .{ .name = "database", .type_name = "int" }, .{ .name = "classid", .type_name = "int" },  .{ .name = "objid", .type_name = "int" },
-        .{ .name = "objsubid", .type_name = "int" },  .{ .name = "mode", .type_name = "text" },    .{ .name = "granted", .type_name = "bool" }, .{ .name = "relation", .type_name = "int" },
+        .{ .name = "locktype", .type_name = "text" }, .{ .name = "database", .type_name = "int" }, .{ .name = "classid", .type_name = "int" }, .{ .name = "objid", .type_name = "int" },
+        .{ .name = "objsubid", .type_name = "int" }, .{ .name = "mode", .type_name = "text" }, .{ .name = "granted", .type_name = "bool" }, .{ .name = "relation", .type_name = "int" },
     };
     const defs_wait = [_]sql.ColumnDef{ .{ .name = "type", .type_name = "text" }, .{ .name = "name", .type_name = "text" } };
     const defs_tzn = [_]sql.ColumnDef{ .{ .name = "name", .type_name = "text" }, .{ .name = "utc_offset", .type_name = "text" } };
     const defs_tza = [_]sql.ColumnDef{
-        .{ .name = "abbrev", .type_name = "text" },
-        .{ .name = "utc_offset", .type_name = "text" },
-        .{ .name = "is_dst", .type_name = "bool" },
+        .{ .name = "abbrev", .type_name = "text" }, .{ .name = "utc_offset", .type_name = "text" }, .{ .name = "is_dst", .type_name = "bool" },
     };
     const defs_indexes = [_]sql.ColumnDef{
         .{ .name = "schemaname", .type_name = "text" }, .{ .name = "tablename", .type_name = "text" }, .{ .name = "indexname", .type_name = "text" }, .{ .name = "indexdef", .type_name = "text" },
     };
     const defs_agg = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },           .{ .name = "aggfnoid", .type_name = "text" },    .{ .name = "aggtransfn", .type_name = "text" },    .{ .name = "aggcombinefn", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "aggfnoid", .type_name = "text" }, .{ .name = "aggtransfn", .type_name = "text" }, .{ .name = "aggcombinefn", .type_name = "text" },
         .{ .name = "aggtranstype", .type_name = "text" }, .{ .name = "aggserialfn", .type_name = "text" }, .{ .name = "aggdeserialfn", .type_name = "text" }, .{ .name = "aggfinalmodify", .type_name = "text" },
-        .{ .name = "aggschema", .type_name = "text" },    .{ .name = "aggargs", .type_name = "text" },     .{ .name = "aggret", .type_name = "text" },        .{ .name = "aggdesc", .type_name = "text" },
+        .{ .name = "aggschema", .type_name = "text" }, .{ .name = "aggargs", .type_name = "text" }, .{ .name = "aggret", .type_name = "text" }, .{ .name = "aggdesc", .type_name = "text" },
     };
     const defs_am = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },
-        .{ .name = "amname", .type_name = "text" },
-        .{ .name = "amtype", .type_name = "text" },
-        .{ .name = "amhandler", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "amname", .type_name = "text" }, .{ .name = "amtype", .type_name = "text" }, .{ .name = "amhandler", .type_name = "text" },
     };
     const defs_cast = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },
-        .{ .name = "castsource", .type_name = "int" },
-        .{ .name = "casttarget", .type_name = "int" },
-        .{ .name = "castfunc", .type_name = "int" },
-        .{ .name = "castcontext", .type_name = "text" },
-        .{ .name = "castmethod", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "castsource", .type_name = "int" }, .{ .name = "casttarget", .type_name = "int" }, .{ .name = "castfunc", .type_name = "int" },
+        .{ .name = "castcontext", .type_name = "text" }, .{ .name = "castmethod", .type_name = "text" },
     };
     const defs_pub = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "pubname", .type_name = "text" },
-        .{ .name = "puballtables", .type_name = "bool" }, .{ .name = "pubowner", .type_name = "int" },
-        .{ .name = "pubinsert", .type_name = "bool" }, .{ .name = "pubupdate", .type_name = "bool" },
-        .{ .name = "pubdelete", .type_name = "bool" }, .{ .name = "pubtruncate", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "pubname", .type_name = "text" }, .{ .name = "puballtables", .type_name = "bool" }, .{ .name = "pubowner", .type_name = "int" },
+        .{ .name = "pubinsert", .type_name = "bool" }, .{ .name = "pubupdate", .type_name = "bool" }, .{ .name = "pubdelete", .type_name = "bool" }, .{ .name = "pubtruncate", .type_name = "bool" },
         .{ .name = "pubviaroot", .type_name = "bool" },
     };
     const defs_pubns = [_]sql.ColumnDef{
-        .{ .name = "pnpubid", .type_name = "int" }, .{ .name = "pnnspid", .type_name = "int" },
-        .{ .name = "oid", .type_name = "int" },
+        .{ .name = "pnpubid", .type_name = "int" }, .{ .name = "pnnspid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" },
     };
     const defs_pubrel = [_]sql.ColumnDef{
-        .{ .name = "prpubid", .type_name = "int" }, .{ .name = "prrelid", .type_name = "int" },
-        .{ .name = "prqual", .type_name = "text" }, .{ .name = "prattrs", .type_name = "text" },
+        .{ .name = "prpubid", .type_name = "int" }, .{ .name = "prrelid", .type_name = "int" }, .{ .name = "prqual", .type_name = "text" }, .{ .name = "prattrs", .type_name = "text" },
         .{ .name = "oid", .type_name = "int" },
     };
     const defs_description = [_]sql.ColumnDef{
-        .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" },
-        .{ .name = "objsubid", .type_name = "int" }, .{ .name = "description", .type_name = "text" },
+        .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" }, .{ .name = "objsubid", .type_name = "int" }, .{ .name = "description", .type_name = "text" },
     };
     const defs_shdescription = [_]sql.ColumnDef{
         .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" }, .{ .name = "description", .type_name = "text" },
     };
     const defs_policy = [_]sql.ColumnDef{ .{ .name = "polname", .type_name = "text" }, .{ .name = "polpermissive", .type_name = "bool" }, .{ .name = "polroles", .type_name = "text" }, .{ .name = "polqual", .type_name = "text" }, .{ .name = "polwithcheck", .type_name = "text" }, .{ .name = "polcmd", .type_name = "text" }, .{ .name = "polrelid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" } };
     const defs_con = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },
-        .{ .name = "conname", .type_name = "text" },
-        .{ .name = "conindid", .type_name = "int" },
-        .{ .name = "contype", .type_name = "text" },
-        .{ .name = "condeferrable", .type_name = "bool" },
-        .{ .name = "condeferred", .type_name = "bool" },
-        .{ .name = "conrelid", .type_name = "int" },
-        .{ .name = "conkey", .type_name = "text" },
-        .{ .name = "conperiod", .type_name = "bool" },
-        .{ .name = "conparentid", .type_name = "int" },
-        .{ .name = "convalidated", .type_name = "bool" },
-        .{ .name = "conislocal", .type_name = "bool" },
-        .{ .name = "coninhcount", .type_name = "int" },
-        .{ .name = "connoinherit", .type_name = "bool" },
-        .{ .name = "confrelid", .type_name = "int" },
-        .{ .name = "confupdtype", .type_name = "text" },
-        .{ .name = "confdeltype", .type_name = "text" },
-        .{ .name = "confmatchtype", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "conname", .type_name = "text" }, .{ .name = "conindid", .type_name = "int" }, .{ .name = "contype", .type_name = "text" },
+        .{ .name = "condeferrable", .type_name = "bool" }, .{ .name = "condeferred", .type_name = "bool" }, .{ .name = "conrelid", .type_name = "int" }, .{ .name = "conkey", .type_name = "text" },
+        .{ .name = "conperiod", .type_name = "bool" }, .{ .name = "conparentid", .type_name = "int" }, .{ .name = "convalidated", .type_name = "bool" }, .{ .name = "conislocal", .type_name = "bool" },
+        .{ .name = "coninhcount", .type_name = "int" }, .{ .name = "connoinherit", .type_name = "bool" }, .{ .name = "confrelid", .type_name = "int" }, .{ .name = "confupdtype", .type_name = "text" },
+        .{ .name = "confdeltype", .type_name = "text" }, .{ .name = "confmatchtype", .type_name = "text" },
     };
     const defs_db = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },
-        .{ .name = "datname", .type_name = "name" },
-        .{ .name = "datdba", .type_name = "int" },
-        .{ .name = "encoding", .type_name = "int" },
-        .{ .name = "datlocprovider", .type_name = "text" },
-        .{ .name = "datcollate", .type_name = "text" },
-        .{ .name = "datctype", .type_name = "text" },
-        .{ .name = "datlocale", .type_name = "text" },
-        .{ .name = "daticurules", .type_name = "text" },
-        .{ .name = "datconnlimit", .type_name = "int" },
-        .{ .name = "datacl", .type_name = "text" },
-        .{ .name = "datistemplate", .type_name = "bool" },
-        .{ .name = "datallowconn", .type_name = "bool" },
-        .{ .name = "dathasloginevt", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "datname", .type_name = "name" }, .{ .name = "datdba", .type_name = "int" }, .{ .name = "encoding", .type_name = "int" },
+        .{ .name = "datlocprovider", .type_name = "text" }, .{ .name = "datcollate", .type_name = "text" }, .{ .name = "datctype", .type_name = "text" }, .{ .name = "datlocale", .type_name = "text" },
+        .{ .name = "daticurules", .type_name = "text" }, .{ .name = "datconnlimit", .type_name = "int" }, .{ .name = "datacl", .type_name = "text" }, .{ .name = "datistemplate", .type_name = "bool" },
+        .{ .name = "datallowconn", .type_name = "bool" }, .{ .name = "dathasloginevt", .type_name = "bool" },
     };
     const defs_ip = [_]sql.ColumnDef{
-        .{ .name = "objoid", .type_name = "int" },   .{ .name = "classoid", .type_name = "int" },
-        .{ .name = "objsubid", .type_name = "int" }, .{ .name = "privtype", .type_name = "text" },
+        .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" }, .{ .name = "objsubid", .type_name = "int" }, .{ .name = "privtype", .type_name = "text" },
         .{ .name = "initprivs", .type_name = "text" },
     };
     const defs_proc = [_]sql.ColumnDef{
-        .{ .name = "tableoid", .type_name = "int" },   .{ .name = "oid", .type_name = "int" },
-        .{ .name = "proname", .type_name = "text" },   .{ .name = "pronamespace", .type_name = "int" },
-        .{ .name = "proowner", .type_name = "int" },   .{ .name = "prolang", .type_name = "int" },
-        .{ .name = "pronargs", .type_name = "int" },   .{ .name = "proargtypes", .type_name = "text" },
-        .{ .name = "prorettype", .type_name = "int" }, .{ .name = "proacl", .type_name = "text" },
-        .{ .name = "prokind", .type_name = "text" },
+        .{ .name = "tableoid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" }, .{ .name = "proname", .type_name = "text" }, .{ .name = "pronamespace", .type_name = "int" },
+        .{ .name = "proowner", .type_name = "int" }, .{ .name = "prolang", .type_name = "int" }, .{ .name = "pronargs", .type_name = "int" }, .{ .name = "proargtypes", .type_name = "text" },
+        .{ .name = "prorettype", .type_name = "int" }, .{ .name = "proacl", .type_name = "text" }, .{ .name = "prokind", .type_name = "text" },
     };
     const defs_opc = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },         .{ .name = "opcmethod", .type_name = "int" },
-        .{ .name = "opcname", .type_name = "text" },    .{ .name = "opcnamespace", .type_name = "int" },
-        .{ .name = "opcowner", .type_name = "int" },    .{ .name = "opcfamily", .type_name = "int" },
-        .{ .name = "opcintype", .type_name = "int" },   .{ .name = "opcdefault", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "opcmethod", .type_name = "int" }, .{ .name = "opcname", .type_name = "text" }, .{ .name = "opcnamespace", .type_name = "int" },
+        .{ .name = "opcowner", .type_name = "int" }, .{ .name = "opcfamily", .type_name = "int" }, .{ .name = "opcintype", .type_name = "int" }, .{ .name = "opcdefault", .type_name = "bool" },
         .{ .name = "opckeytype", .type_name = "int" },
     };
     const defs_opf = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },         .{ .name = "opfmethod", .type_name = "int" },
-        .{ .name = "opfname", .type_name = "text" },    .{ .name = "opfnamespace", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "opfmethod", .type_name = "int" }, .{ .name = "opfname", .type_name = "text" }, .{ .name = "opfnamespace", .type_name = "int" },
         .{ .name = "opfowner", .type_name = "int" },
     };
     const defs_amo = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },         .{ .name = "amopfamily", .type_name = "int" },
-        .{ .name = "amoplefttype", .type_name = "int" }, .{ .name = "amoprighttype", .type_name = "int" },
-        .{ .name = "amopstrategy", .type_name = "int" }, .{ .name = "amoppurpose", .type_name = "text" },
-        .{ .name = "amopopr", .type_name = "int" },     .{ .name = "amopmethod", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "amopfamily", .type_name = "int" }, .{ .name = "amoplefttype", .type_name = "int" }, .{ .name = "amoprighttype", .type_name = "int" },
+        .{ .name = "amopstrategy", .type_name = "int" }, .{ .name = "amoppurpose", .type_name = "text" }, .{ .name = "amopopr", .type_name = "int" }, .{ .name = "amopmethod", .type_name = "int" },
         .{ .name = "amopsortfamily", .type_name = "int" },
     };
     const defs_amp = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },          .{ .name = "amprocfamily", .type_name = "int" },
-        .{ .name = "amproclefttype", .type_name = "int" }, .{ .name = "amprocrighttype", .type_name = "int" },
-        .{ .name = "amprocnum", .type_name = "int" },    .{ .name = "amproc", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "amprocfamily", .type_name = "int" }, .{ .name = "amproclefttype", .type_name = "int" }, .{ .name = "amprocrighttype", .type_name = "int" },
+        .{ .name = "amprocnum", .type_name = "int" }, .{ .name = "amproc", .type_name = "int" },
     };
     const defs_prs = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "prsname", .type_name = "text" },
-        .{ .name = "prsnamespace", .type_name = "int" }, .{ .name = "prsstart", .type_name = "int" },
-        .{ .name = "prstoken", .type_name = "int" },   .{ .name = "prsend", .type_name = "int" },
-        .{ .name = "prsheadline", .type_name = "int" }, .{ .name = "prslextype", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "prsname", .type_name = "text" }, .{ .name = "prsnamespace", .type_name = "int" }, .{ .name = "prsstart", .type_name = "int" },
+        .{ .name = "prstoken", .type_name = "int" }, .{ .name = "prsend", .type_name = "int" }, .{ .name = "prsheadline", .type_name = "int" }, .{ .name = "prslextype", .type_name = "int" },
     };
     const defs_dict = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },         .{ .name = "dictname", .type_name = "text" },
-        .{ .name = "dictnamespace", .type_name = "int" }, .{ .name = "dictowner", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "dictname", .type_name = "text" }, .{ .name = "dictnamespace", .type_name = "int" }, .{ .name = "dictowner", .type_name = "int" },
         .{ .name = "dicttemplate", .type_name = "int" }, .{ .name = "dictinitoption", .type_name = "text" },
     };
     const defs_tmpl = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },         .{ .name = "tmplname", .type_name = "text" },
-        .{ .name = "tmplnamespace", .type_name = "int" }, .{ .name = "tmplinit", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "tmplname", .type_name = "text" }, .{ .name = "tmplnamespace", .type_name = "int" }, .{ .name = "tmplinit", .type_name = "int" },
         .{ .name = "tmpllexize", .type_name = "int" },
     };
     const defs_cfg = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },         .{ .name = "cfgname", .type_name = "text" },
-        .{ .name = "cfgnamespace", .type_name = "int" }, .{ .name = "cfgowner", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "cfgname", .type_name = "text" }, .{ .name = "cfgnamespace", .type_name = "int" }, .{ .name = "cfgowner", .type_name = "int" },
         .{ .name = "cfgparser", .type_name = "int" },
     };
     const defs_cfgmap = [_]sql.ColumnDef{
-        .{ .name = "mapcfg", .type_name = "int" },      .{ .name = "maptokentype", .type_name = "int" },
-        .{ .name = "mapseqno", .type_name = "int" },    .{ .name = "mapdict", .type_name = "int" },
+        .{ .name = "mapcfg", .type_name = "int" }, .{ .name = "maptokentype", .type_name = "int" }, .{ .name = "mapseqno", .type_name = "int" }, .{ .name = "mapdict", .type_name = "int" },
     };
     const defs_range = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },          .{ .name = "rngtypid", .type_name = "int" },
-        .{ .name = "rngsubtype", .type_name = "int" },   .{ .name = "rngmultitypid", .type_name = "int" },
-        .{ .name = "rngcollation", .type_name = "int" }, .{ .name = "rngsubopc", .type_name = "int" },
-        .{ .name = "rngcanonical", .type_name = "int" }, .{ .name = "rngsubdiff", .type_name = "int" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "rngtypid", .type_name = "int" }, .{ .name = "rngsubtype", .type_name = "int" }, .{ .name = "rngmultitypid", .type_name = "int" },
+        .{ .name = "rngcollation", .type_name = "int" }, .{ .name = "rngsubopc", .type_name = "int" }, .{ .name = "rngcanonical", .type_name = "int" }, .{ .name = "rngsubdiff", .type_name = "int" },
     };
     const defs_conv = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },          .{ .name = "conname", .type_name = "text" },
-        .{ .name = "connamespace", .type_name = "int" }, .{ .name = "conowner", .type_name = "int" },
-        .{ .name = "conforencoding", .type_name = "int" }, .{ .name = "contoencoding", .type_name = "int" },
-        .{ .name = "conproc", .type_name = "int" },      .{ .name = "condefault", .type_name = "bool" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "conname", .type_name = "text" }, .{ .name = "connamespace", .type_name = "int" }, .{ .name = "conowner", .type_name = "int" },
+        .{ .name = "conforencoding", .type_name = "int" }, .{ .name = "contoencoding", .type_name = "int" }, .{ .name = "conproc", .type_name = "int" }, .{ .name = "condefault", .type_name = "bool" },
     };
     const defs_secl = [_]sql.ColumnDef{
-        .{ .name = "objoid", .type_name = "int" },     .{ .name = "classoid", .type_name = "int" },
-        .{ .name = "objsubid", .type_name = "int" },   .{ .name = "provider", .type_name = "text" },
+        .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" }, .{ .name = "objsubid", .type_name = "int" }, .{ .name = "provider", .type_name = "text" },
         .{ .name = "label", .type_name = "text" },
     };
     const defs_shsecl = [_]sql.ColumnDef{
-        .{ .name = "objoid", .type_name = "int" },     .{ .name = "classoid", .type_name = "int" },
-        .{ .name = "provider", .type_name = "text" },  .{ .name = "label", .type_name = "text" },
+        .{ .name = "objoid", .type_name = "int" }, .{ .name = "classoid", .type_name = "int" }, .{ .name = "provider", .type_name = "text" }, .{ .name = "label", .type_name = "text" },
     };
     const defs_fdw = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "fdwname", .type_name = "text" },
-        .{ .name = "fdwowner", .type_name = "int" },   .{ .name = "fdwhandler", .type_name = "int" },
-        .{ .name = "fdwvalidator", .type_name = "int" }, .{ .name = "fdwacl", .type_name = "text" },
-        .{ .name = "fdwoptions", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "fdwname", .type_name = "text" }, .{ .name = "fdwowner", .type_name = "int" }, .{ .name = "fdwhandler", .type_name = "int" },
+        .{ .name = "fdwvalidator", .type_name = "int" }, .{ .name = "fdwacl", .type_name = "text" }, .{ .name = "fdwoptions", .type_name = "text" },
     };
     const defs_fsrv = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "srvname", .type_name = "text" },
-        .{ .name = "srvowner", .type_name = "int" },   .{ .name = "srvfdw", .type_name = "int" },
-        .{ .name = "srvtype", .type_name = "text" },   .{ .name = "srvversion", .type_name = "text" },
-        .{ .name = "srvacl", .type_name = "text" },    .{ .name = "srvoptions", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "srvname", .type_name = "text" }, .{ .name = "srvowner", .type_name = "int" }, .{ .name = "srvfdw", .type_name = "int" },
+        .{ .name = "srvtype", .type_name = "text" }, .{ .name = "srvversion", .type_name = "text" }, .{ .name = "srvacl", .type_name = "text" }, .{ .name = "srvoptions", .type_name = "text" },
     };
     const defs_ftbl = [_]sql.ColumnDef{
-        .{ .name = "ftrelid", .type_name = "int" },    .{ .name = "ftserver", .type_name = "int" },
-        .{ .name = "ftoptions", .type_name = "text" },
+        .{ .name = "ftrelid", .type_name = "int" }, .{ .name = "ftserver", .type_name = "int" }, .{ .name = "ftoptions", .type_name = "text" },
     };
     const defs_umap = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "umuser", .type_name = "int" },
-        .{ .name = "umserver", .type_name = "int" },   .{ .name = "umoptions", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "umuser", .type_name = "int" }, .{ .name = "umserver", .type_name = "int" }, .{ .name = "umoptions", .type_name = "text" },
     };
     const defs_rw = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "rulename", .type_name = "text" },
-        .{ .name = "ev_class", .type_name = "int" },   .{ .name = "ev_type", .type_name = "text" },
-        .{ .name = "ev_enabled", .type_name = "text" }, .{ .name = "is_instead", .type_name = "bool" },
-        .{ .name = "ev_qual", .type_name = "text" },   .{ .name = "ev_action", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "rulename", .type_name = "text" }, .{ .name = "ev_class", .type_name = "int" }, .{ .name = "ev_type", .type_name = "text" },
+        .{ .name = "ev_enabled", .type_name = "text" }, .{ .name = "is_instead", .type_name = "bool" }, .{ .name = "ev_qual", .type_name = "text" }, .{ .name = "ev_action", .type_name = "text" },
     };
     const defs_tg = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "tgrelid", .type_name = "int" },
-        .{ .name = "tgparentid", .type_name = "int" }, .{ .name = "tgname", .type_name = "text" },
-        .{ .name = "tgfoid", .type_name = "int" },     .{ .name = "tgtype", .type_name = "int" },
-        .{ .name = "tgenabled", .type_name = "text" }, .{ .name = "tgisinternal", .type_name = "bool" },
-        .{ .name = "tgconstrrelid", .type_name = "int" }, .{ .name = "tgconstrindid", .type_name = "int" },
-        .{ .name = "tgconstraint", .type_name = "int" }, .{ .name = "tgdeferrable", .type_name = "bool" },
-        .{ .name = "tginitdeferred", .type_name = "bool" }, .{ .name = "tgnargs", .type_name = "int" },
-        .{ .name = "tgattr", .type_name = "text" },    .{ .name = "tgargs", .type_name = "text" },
-        .{ .name = "tgqual", .type_name = "text" },    .{ .name = "tgoldtable", .type_name = "text" },
-        .{ .name = "tgnewtable", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "tgrelid", .type_name = "int" }, .{ .name = "tgparentid", .type_name = "int" }, .{ .name = "tgname", .type_name = "text" },
+        .{ .name = "tgfoid", .type_name = "int" }, .{ .name = "tgtype", .type_name = "int" }, .{ .name = "tgenabled", .type_name = "text" }, .{ .name = "tgisinternal", .type_name = "bool" },
+        .{ .name = "tgconstrrelid", .type_name = "int" }, .{ .name = "tgconstrindid", .type_name = "int" }, .{ .name = "tgconstraint", .type_name = "int" }, .{ .name = "tgdeferrable", .type_name = "bool" },
+        .{ .name = "tginitdeferred", .type_name = "bool" }, .{ .name = "tgnargs", .type_name = "int" }, .{ .name = "tgattr", .type_name = "text" }, .{ .name = "tgargs", .type_name = "text" },
+        .{ .name = "tgqual", .type_name = "text" }, .{ .name = "tgoldtable", .type_name = "text" }, .{ .name = "tgnewtable", .type_name = "text" },
     };
     const defs_enum = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "enumtypid", .type_name = "int" },
-        .{ .name = "enumsortorder", .type_name = "float" }, .{ .name = "enumlabel", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "enumtypid", .type_name = "int" }, .{ .name = "enumsortorder", .type_name = "float" }, .{ .name = "enumlabel", .type_name = "text" },
     };
     const defs_dacl = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "defaclrole", .type_name = "int" },
-        .{ .name = "defaclnamespace", .type_name = "int" }, .{ .name = "defaclobjtype", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "defaclrole", .type_name = "int" }, .{ .name = "defaclnamespace", .type_name = "int" }, .{ .name = "defaclobjtype", .type_name = "text" },
         .{ .name = "defaclacl", .type_name = "text" },
     };
     const defs_evt = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "evtname", .type_name = "text" },
-        .{ .name = "evtevent", .type_name = "text" },  .{ .name = "evtowner", .type_name = "int" },
-        .{ .name = "evtfoid", .type_name = "int" },    .{ .name = "evtenabled", .type_name = "text" },
-        .{ .name = "evttags", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "evtname", .type_name = "text" }, .{ .name = "evtevent", .type_name = "text" }, .{ .name = "evtowner", .type_name = "int" },
+        .{ .name = "evtfoid", .type_name = "int" }, .{ .name = "evtenabled", .type_name = "text" }, .{ .name = "evttags", .type_name = "text" },
     };
     const defs_lang = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },          .{ .name = "lanname", .type_name = "text" },
-        .{ .name = "lanispl", .type_name = "bool" },     .{ .name = "lanpltrusted", .type_name = "bool" },
-        .{ .name = "lanplcallfoid", .type_name = "int" }, .{ .name = "laninline", .type_name = "int" },
-        .{ .name = "lanvalidator", .type_name = "int" }, .{ .name = "lanacl", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "lanname", .type_name = "text" }, .{ .name = "lanispl", .type_name = "bool" }, .{ .name = "lanpltrusted", .type_name = "bool" },
+        .{ .name = "lanplcallfoid", .type_name = "int" }, .{ .name = "laninline", .type_name = "int" }, .{ .name = "lanvalidator", .type_name = "int" }, .{ .name = "lanacl", .type_name = "text" },
         .{ .name = "lanowner", .type_name = "int" },
     };
     const defs_trf = [_]sql.ColumnDef{
-        .{ .name = "tableoid", .type_name = "int" },  .{ .name = "oid", .type_name = "int" },
-        .{ .name = "trftype", .type_name = "int" },   .{ .name = "trflang", .type_name = "int" },
-        .{ .name = "trfmethod", .type_name = "text" },
-        .{ .name = "trffromsql", .type_name = "int" }, .{ .name = "trftosql", .type_name = "int" },
+        .{ .name = "tableoid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" }, .{ .name = "trftype", .type_name = "int" }, .{ .name = "trflang", .type_name = "int" },
+        .{ .name = "trfmethod", .type_name = "text" }, .{ .name = "trffromsql", .type_name = "int" }, .{ .name = "trftosql", .type_name = "int" },
     };
     const defs_numa = [_]sql.ColumnDef{.{ .name = "name", .type_name = "text" }};
     const defs_prep = [_]sql.ColumnDef{
-        .{ .name = "name", .type_name = "text" },     .{ .name = "statement", .type_name = "text" },    .{ .name = "parameter_types", .type_name = "text" }, .{ .name = "result_types", .type_name = "text" },
+        .{ .name = "name", .type_name = "text" }, .{ .name = "statement", .type_name = "text" }, .{ .name = "parameter_types", .type_name = "text" }, .{ .name = "result_types", .type_name = "text" },
         .{ .name = "from_sql", .type_name = "bool" }, .{ .name = "generic_plans", .type_name = "int" }, .{ .name = "custom_plans", .type_name = "int" },
     };
     const defs_auth = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },          .{ .name = "rolname", .type_name = "text" },     .{ .name = "rolsuper", .type_name = "bool" },    .{ .name = "rolinherit", .type_name = "bool" },     .{ .name = "rolcreaterole", .type_name = "bool" },
-        .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" }, .{ .name = "rolreplication", .type_name = "bool" }, .{ .name = "rolbypassrls", .type_name = "bool" },
-        .{ .name = "rolconnlimit", .type_name = "int" }, .{ .name = "rolpassword", .type_name = "text" }, .{ .name = "rolvaliduntil", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "rolname", .type_name = "text" }, .{ .name = "rolsuper", .type_name = "bool" }, .{ .name = "rolinherit", .type_name = "bool" },
+        .{ .name = "rolcreaterole", .type_name = "bool" }, .{ .name = "rolcreatedb", .type_name = "bool" }, .{ .name = "rolcanlogin", .type_name = "bool" }, .{ .name = "rolreplication", .type_name = "bool" },
+        .{ .name = "rolbypassrls", .type_name = "bool" }, .{ .name = "rolconnlimit", .type_name = "int" }, .{ .name = "rolpassword", .type_name = "text" }, .{ .name = "rolvaliduntil", .type_name = "text" },
     };
     const defs_tsp = [_]sql.ColumnDef{
-        .{ .name = "oid", .type_name = "int" },        .{ .name = "spcname", .type_name = "text" },
-        .{ .name = "spcowner", .type_name = "int" },   .{ .name = "spcacl", .type_name = "text" },
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "spcname", .type_name = "text" }, .{ .name = "spcowner", .type_name = "int" }, .{ .name = "spcacl", .type_name = "text" },
         .{ .name = "spcoptions", .type_name = "text" },
     };
     const defs_ext = [_]sql.ColumnDef{
-        .{ .name = "tableoid", .type_name = "int" },  .{ .name = "oid", .type_name = "int" },
-        .{ .name = "extname", .type_name = "text" },  .{ .name = "extowner", .type_name = "int" },
-        .{ .name = "extnamespace", .type_name = "int" }, .{ .name = "extrelocatable", .type_name = "bool" },
-        .{ .name = "extversion", .type_name = "text" }, .{ .name = "extconfig", .type_name = "text" },
+        .{ .name = "tableoid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" }, .{ .name = "extname", .type_name = "text" }, .{ .name = "extowner", .type_name = "int" },
+        .{ .name = "extnamespace", .type_name = "int" }, .{ .name = "extrelocatable", .type_name = "bool" }, .{ .name = "extversion", .type_name = "text" }, .{ .name = "extconfig", .type_name = "text" },
         .{ .name = "extcondition", .type_name = "text" },
     };
     const defs_op = [_]sql.ColumnDef{
-        .{ .name = "ctid", .type_name = "int" },         .{ .name = "oid", .type_name = "int" },         .{ .name = "oprcom", .type_name = "int" },   .{ .name = "oprnegate", .type_name = "int" }, .{ .name = "oprname", .type_name = "text" },
-        .{ .name = "oprleft", .type_name = "int" },      .{ .name = "oprright", .type_name = "int" },    .{ .name = "oprcode", .type_name = "text" }, .{ .name = "oprrest", .type_name = "text" },  .{ .name = "oprjoin", .type_name = "text" },
-        .{ .name = "oprcanmerge", .type_name = "bool" }, .{ .name = "oprcanhash", .type_name = "bool" },
-        .{ .name = "oprnamespace", .type_name = "int" },  .{ .name = "oprowner", .type_name = "int" },
-        .{ .name = "oprkind", .type_name = "text" },
+        .{ .name = "ctid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" }, .{ .name = "oprcom", .type_name = "int" }, .{ .name = "oprnegate", .type_name = "int" },
+        .{ .name = "oprname", .type_name = "text" }, .{ .name = "oprleft", .type_name = "int" }, .{ .name = "oprright", .type_name = "int" }, .{ .name = "oprcode", .type_name = "text" },
+        .{ .name = "oprrest", .type_name = "text" }, .{ .name = "oprjoin", .type_name = "text" }, .{ .name = "oprcanmerge", .type_name = "bool" }, .{ .name = "oprcanhash", .type_name = "bool" },
+        .{ .name = "oprnamespace", .type_name = "int" }, .{ .name = "oprowner", .type_name = "int" }, .{ .name = "oprkind", .type_name = "text" },
     };
     const cats = [_]struct { name: []const u8, defs: []const sql.ColumnDef }{
         .{ .name = "pg_namespace", .defs = &defs_ns },

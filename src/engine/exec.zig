@@ -1003,6 +1003,7 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
 
 
 pub fn evalCall(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Value, cols: []Column, group: ?[]const []Value) EngineError!Value {
+    const fname = if (std.mem.lastIndexOfScalar(u8, c.name, '.')) |d| c.name[d + 1 ..] else c.name;
     if (std.ascii.eqlIgnoreCase(c.name, "fipshash") and c.args.len >= 1) {
         const av = try self.eval(alloc, c.args[0], row, cols, group);
         const raw = switch (av) { .text => |t| t, else => try formatValue(alloc, av) };
@@ -1012,6 +1013,21 @@ pub fn evalCall(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Va
         const out = try alloc.alloc(u8, 32);
         for (digest[0..16], 0..) |b, i| { out[i * 2] = hx[b >> 4]; out[i * 2 + 1] = hx[b & 15]; }
         return .{ .text = out };
+    }
+    if (std.ascii.eqlIgnoreCase(fname, "pg_get_userbyid") and c.args.len >= 1) {
+        const av = try self.eval(alloc, c.args[0], row, cols, group);
+        const oid: i64 = switch (av) {
+            .int => |x| x,
+            else => 0,
+        };
+        if (self.find("pg_roles")) |t| {
+            const co = findCol(t, "oid");
+            const cn = findCol(t, "rolname");
+            if (co != null and cn != null) for (t.rows.items) |r| {
+                if (co.? < r.len and cn.? < r.len and r[co.?] == .int and r[co.?].int == oid and r[cn.?] == .text) return .{ .text = try alloc.dupe(u8, r[cn.?].text) };
+            };
+        }
+        return .{ .text = "zhdb" };
     }
     if (std.ascii.eqlIgnoreCase(c.name, "pg_get_viewdef") and c.args.len >= 1) {
         const av = try self.eval(alloc, c.args[0], row, cols, group);
