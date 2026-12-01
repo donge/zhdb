@@ -3,6 +3,7 @@ const engine_mod = @import("../engine.zig");
 const Engine = engine_mod.Engine;
 const sql = @import("../sql.zig");
 const columnar = @import("../columnar.zig");
+const json = @import("json");
 const Table = engine_mod.Table;
 const Column = engine_mod.Column;
 const Value = engine_mod.Value;
@@ -4479,6 +4480,19 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     if (ci < rr.len) return rr[ci];
                 }
                 return .null;
+            }
+            if (x.base.* == .call and (std.ascii.eqlIgnoreCase(x.base.call.name, "json_each") or std.ascii.eqlIgnoreCase(x.base.call.name, "jsonb_each")) and x.base.call.args.len > 0) {
+                const av = try self.eval(alloc, x.base.call.args[0], row, cols, group);
+                const txt = switch (av) {
+                    .text => |t| t,
+                    else => try formatValue(alloc, av),
+                };
+                var keys = std.ArrayList([]const u8).empty; defer keys.deinit(alloc);
+                var vals = std.ArrayList([]const u8).empty; defer vals.deinit(alloc);
+                json.objectSplit(alloc, txt, &keys, &vals) catch return .null;
+                if (keys.items.len == 0) return .null;
+                if (std.ascii.eqlIgnoreCase(x.name, "key")) return .{ .text = try alloc.dupe(u8, keys.items[0]) };
+                if (std.ascii.eqlIgnoreCase(x.name, "value")) return .{ .text = try alloc.dupe(u8, vals.items[0]) };
             }
             _ = try self.eval(alloc, x.base, row, cols, group);
             return .null;
