@@ -1093,6 +1093,15 @@ pub fn insertRow(self: *Engine, name: []const u8, vals: []const Value) EngineErr
     try self.checkExclusion(t, row);
     try self.checkDefaultPartition(t, row);
     try self.checkUnique(name, t, row);
+    // Rows own their text bytes. Callers such as COPY and INSERT ... SELECT
+    // pass slices into the statement buffer, which is freed when the
+    // statement ends; store a copy in the table arena instead of borrowing.
+    {
+        const ta = t.arena.allocator();
+        for (row) |*cell| {
+            if (cell.* == .text) cell.* = .{ .text = ta.dupe(u8, cell.text) catch cell.text };
+        }
+    }
     const nri = try engine_mod.appendStoredRow(self.gpa, t, row);
     const rc = if (self.forced_comp_code != 0) self.forced_comp_code else self.compCodeForRow(t, t.rows.items[nri]);
     self.setRowComp(t, nri, rc);
