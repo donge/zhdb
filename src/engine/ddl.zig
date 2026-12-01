@@ -4210,7 +4210,7 @@ pub fn reuseSlot(self: *Engine, t: *Table, row: []const Value) bool {
     }
     t.rows.items[slot] = stored;
     t.deleted.items[slot] = 0;
-    self.markDirty(slot);
+    self.markDirty(t, slot);
     if (slot < t.xmin.items.len) t.xmin.items[slot] = self.curTxid();
     if (slot < t.xmax.items.len) t.xmax.items[slot] = 0;
     const seg = slot / engine_mod.seg_rows;

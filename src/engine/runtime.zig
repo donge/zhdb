@@ -632,12 +632,15 @@ pub fn deinit(self: *Engine) void {
         engine_mod.tls_temp_columnar = null;
     }
 }
-pub fn markDirty(self: *Engine, ri: usize) void {
+pub fn markDirty(self: *Engine, t: *Table, ri: usize) void {
     self.wb_dirty.append(self.gpa, @intCast(ri)) catch {};
     self.mut_rows += 1;
     if (!self.replaying and self.mut_rows >= 20000) {
         self.mut_rows = 0;
-        self.analyzeAll();
+        // Refresh stats for the table that changed. Analyzing every table
+        // here let other sessions mutate their rows while this one walked
+        // them, which handed execAnalyze freed rows/text slices.
+        _ = self.execAnalyze(t.name) catch {};
     }
 }
 pub fn analyzeAll(self: *Engine) void {

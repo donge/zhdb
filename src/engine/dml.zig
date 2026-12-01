@@ -832,7 +832,7 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
         self.forced_comp_code = 0;
         t.xmin.items[nri] = self.curTxid();
         self.stampInsert(t, nri);
-        self.markDirty(nri);
+        self.markDirty(t, nri);
         if (!self.inTxn() and !t.is_temp) {
             if (self.findColumnar(t.name)) |ct| {
                 const ca = ct.arena.allocator();
@@ -1023,7 +1023,7 @@ pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineErr
         }
         const cid = ctIdOf(t, ri);
         t.ctid.items[nri] = cid;
-        self.markDirty(cid);
+        self.markDirty(t, cid);
         const was_txn = self.inTxn();
         if (!was_txn) {
             t.dead_rows += 1;
@@ -1120,7 +1120,7 @@ pub fn execDelete(self: *Engine, alloc: std.mem.Allocator, d: anytype) EngineErr
         if (ri < t.cmin.items.len) t.cmin.items[ri] = self.comboOrCmd(t, ri);
         if (d.returning.len > 0) try ret_rows.append(alloc, mrow);
         removed += 1;
-        self.markDirty(ctIdOf(t, ri));
+        self.markDirty(t, ctIdOf(t, ri));
         if (!self.inTxn()) {
             t.dead_rows += 1;
             self.noteDeadSlot(t, ri);
