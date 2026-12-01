@@ -169,7 +169,7 @@ pub const segDist2 = geometry.segDist2;
 pub const pathContainsPoint = geometry.pathContainsPoint;
 pub const circleOf = geometry.circleOf;
 pub const wal_mod = @import("wal.zig");
-const lockmgr = @import("lockmgr.zig");
+const lockmgr = @import("lockmgr");
 const btree = @import("btree");
 pub const ColType = enum { int, float, text, boolean, date, timestamp };
 pub fn mapType(name: []const u8) ColType {
