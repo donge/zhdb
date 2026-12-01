@@ -1515,6 +1515,8 @@ fn sendDataRow(alloc: std.mem.Allocator, writer: *std.Io.Writer, row: []const Va
         if (binary) {
             const oid = if (i < oids.len) oids[i] else 25;
             var bb: [8]u8 = undefined;
+            var heap_txt: ?[]const u8 = null;
+            defer if (heap_txt) |h| alloc.free(h);
             const bytes: []const u8 = switch (oid) {
                 16 => blk: { bb[0] = @intFromBool(if (v == .boolean) v.boolean else if (v == .int) v.int != 0 else false); break :blk bb[0..1]; },
                 21 => blk: { std.mem.writeInt(i16, bb[0..2], @intCast(if (v == .int) v.int else 0), .big); break :blk bb[0..2]; },
@@ -1522,13 +1524,19 @@ fn sendDataRow(alloc: std.mem.Allocator, writer: *std.Io.Writer, row: []const Va
                 20 => blk: { std.mem.writeInt(i64, bb[0..8], if (v == .int) v.int else 0, .big); break :blk bb[0..8]; },
                 700 => blk: { std.mem.writeInt(u32, bb[0..4], @bitCast(@as(f32, @floatCast(if (v == .float) v.float else 0))), .big); break :blk bb[0..4]; },
                 701 => blk: { std.mem.writeInt(u64, bb[0..8], @bitCast(if (v == .float) v.float else 0), .big); break :blk bb[0..8]; },
-                else => blk: { break :blk engine_mod.formatValue(alloc, v) catch ""; },
+                else => blk: {
+                    const s = engine_mod.formatValue(alloc, v) catch "";
+                    if (v == .int or v == .uint or v == .float) heap_txt = s;
+                    break :blk s;
+                },
             };
             try writeInt32(&buf, alloc, @intCast(bytes.len));
             try buf.appendSlice(alloc, bytes);
             continue;
         }
+        const need_free = v == .int or v == .uint or v == .float;
         const s = if (v == .boolean) (if (v.boolean) "t" else "f") else engine_mod.formatValue(alloc, v) catch "";
+        defer if (need_free) alloc.free(s);
         try writeInt32(&buf, alloc, @intCast(s.len));
         try buf.appendSlice(alloc, s);
     }
