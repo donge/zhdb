@@ -2102,6 +2102,41 @@ pub fn execAlterNotNull(self: *Engine, a: anytype) EngineError!Result {
     self.invalidateCatalogs();
     return .{};
 }
+pub fn execAlterColumnDefault(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+    const tn = self.resolveTableName(a.table);
+    const t = self.find(tn) orelse return error.TableNotFound;
+    const ci = findCol(t, a.col) orelse return error.UnknownColumn;
+    if (a.expr) |e0| {
+        var e = e0;
+        if (e.* == .cast) e = e.cast.operand;
+        if (e.* == .call and std.ascii.eqlIgnoreCase(e.call.name, "nextval")) {
+            t.cols[ci].serial = true;
+            t.cols[ci].default_text = "";
+            var max: i64 = 0;
+            for (t.rows.items) |row| {
+                if (ci >= row.len) continue;
+                switch (row[ci]) {
+                    .int => |v| if (v > max) { max = v; },
+                    .float => |v| if (v >= -9.2e18 and v <= 9.2e18) {
+                        const iv: i64 = @intFromFloat(v);
+                        if (iv > max) max = iv;
+                    },
+                    else => {},
+                }
+            }
+            if (max + 1 > t.serial_next) t.serial_next = max + 1;
+        } else {
+            const v = try self.eval(alloc, e0, null, &.{}, null);
+            t.cols[ci].serial = false;
+            t.cols[ci].default_text = engine_mod.Engine.sqlLiteral(alloc, v) catch "";
+        }
+    } else {
+        t.cols[ci].serial = false;
+        t.cols[ci].default_text = "";
+    }
+    self.invalidateCatalogs();
+    return .{};
+}
 pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
     try self.typedTableGuard(a.table, "cannot rename column of typed table");
     const base_t = self.find(a.table) orelse {

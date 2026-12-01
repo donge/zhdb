@@ -572,6 +572,7 @@ pub const Stmt = union(enum) {
     add_unique_constraint: struct { table: []const u8, cols: []const []const u8, name: []const u8 = "", include: []const []const u8 = &.{}, primary: bool = false },
     add_constraint_using_index: struct { table: []const u8, index: []const u8, name: []const u8 = "", primary: bool, unique: bool },
     alter_column_type: struct { table: []const u8, col: []const u8, type_name: []const u8 },
+    alter_column_default: struct { table: []const u8, col: []const u8, expr: ?*Expr },
     drop_column: struct { table: []const u8, col: []const u8 },
     drop_constraint: struct { table: []const u8, name: []const u8, cascade: bool = false },
     alter_reloptions: struct { name: []const u8, is_index: bool, reset: bool, opts: []RelOption },
@@ -3559,12 +3560,20 @@ pub const Parser = struct {
                         self.skipToSemicolon();
                         return .{ .alter_column_storage = .{ .table = tn, .col = ac, .value = v } };
                     }
-                    _ = self.eatKw("default");
+                    if (self.eatKw("default")) {
+                        const de = try self.parseExpr();
+                        self.skipToSemicolon();
+                        return .{ .alter_column_default = .{ .table = tn, .col = ac, .expr = de } };
+                    }
                     _ = try self.parseExpr();
                     self.skipToSemicolon();
                     return .{ .alter_reloptions = .{ .name = tn, .is_index = false, .reset = false, .opts = &.{} } };
                 }
                 if (self.eatKw("drop")) {
+                    if (self.eatKw("default")) {
+                        self.skipToSemicolon();
+                        return .{ .alter_column_default = .{ .table = tn, .col = ac, .expr = null } };
+                    }
                     _ = self.eatKw("not");
                     _ = self.eatKw("null");
                     self.skipToSemicolon();

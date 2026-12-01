@@ -797,6 +797,7 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
                 }
             }
         }
+        noteSerialValues(t, row);
         self.noteTextCompression(t, row);
         if (std.c.getenv("ZHDB_DBG_STR") != null and count == 0) std.debug.print("[eval] row0 {any}\n", .{row});
         var iplb: [256]u8 = undefined;
@@ -1195,6 +1196,25 @@ pub fn isDefaultExpr(e: *sql.Expr) bool {
     return e.* == .call and std.ascii.eqlIgnoreCase(e.call.name, "__default");
 }
 
+pub fn noteSerialValues(t: *Table, row: []const Value) void {
+    for (t.cols, 0..) |c, ci| {
+        if (!c.serial or ci >= row.len) continue;
+        switch (row[ci]) {
+            .int => |v| if (v >= t.serial_next) {
+                t.serial_next = v + 1;
+            },
+            .uint => |v| if (v <= 9223372036854775807) {
+                const iv: i64 = @intCast(v);
+                if (iv >= t.serial_next) t.serial_next = iv + 1;
+            },
+            .float => |v| if (v >= -9.2e18 and v <= 9.2e18) {
+                const iv: i64 = @intFromFloat(v);
+                if (iv >= t.serial_next) t.serial_next = iv + 1;
+            },
+            else => {},
+        }
+    }
+}
 pub fn applyColumnDefault(self: *Engine, t: *Table, ci: usize, cell: *Value) void {
     _ = self;
     if (cell.* != .null) return;

@@ -1105,6 +1105,7 @@ pub fn insertRow(self: *Engine, name: []const u8, vals: []const Value) EngineErr
             if (cell.* == .text) cell.* = .{ .text = ta.dupe(u8, cell.text) catch cell.text };
         }
     }
+    engine_mod.Engine.noteSerialValues(t, row);
     const nri = try engine_mod.appendStoredRow(self.gpa, t, row);
     const rc = if (self.forced_comp_code != 0) self.forced_comp_code else self.compCodeForRow(t, t.rows.items[nri]);
     self.setRowComp(t, nri, rc);
@@ -2517,6 +2518,7 @@ pub fn exec(self: *Engine, alloc: std.mem.Allocator, stmt: sql.Stmt) EngineError
         .alter_index_stats => |a| self.execAlterIndexStats(a),
         .reindex_index => |a| self.execReindexIndex(a.name),
         .reindex_other => .{},
+        .alter_column_default => |a| self.execAlterColumnDefault(alloc, a),
         .alter_not_null => |a| self.execAlterNotNull(a), .alter_column_compression => |a| self.execAlterColumnCompression(a), .alter_column_storage => |a| self.execAlterColumnStorage(a),
         .alter_reloptions => |ar| self.execAlterReloptions(ar),
         .drop_table => |d| blk: {
