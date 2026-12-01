@@ -979,11 +979,6 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
     }
     if (std.ascii.eqlIgnoreCase(fname, "pg_get_userbyid")) return .{ .text = "zhdb" };
     if (std.ascii.eqlIgnoreCase(fname, "current_schema") or std.ascii.eqlIgnoreCase(fname, "current_database")) return .{ .text = if (std.ascii.eqlIgnoreCase(fname, "current_schema")) "public" else "postgres" };
-    if (std.ascii.eqlIgnoreCase(fname, "current_schemas") and args.len >= 1) {
-        const implicit = switch (args[0]) { .boolean => |b| b, .text => |t| std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "t"), else => true };
-        const items: []const []const u8 = if (implicit) &.{ "pg_catalog", "public" } else &.{ "public"};
-        return .{ .text = try engine_mod.arrayLiteral(alloc, items) };
-    }
     if (std.ascii.eqlIgnoreCase(fname, "pg_get_expr") and args.len >= 1) {
         return switch (args[0]) { .text => |t| .{ .text = t }, else => .null };
     }
