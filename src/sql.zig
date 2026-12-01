@@ -3953,6 +3953,10 @@ pub const Parser = struct {
             if (!self.atKw("to")) return error.SyntaxError;
         } else {
             table = try self.expectIdent();
+            if (self.eatSym(.dot)) {
+                const part = try self.expectIdent();
+                table = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ table, part });
+            }
             if (self.eatSym(.lparen)) {
                 while (!self.atSym(.rparen) and self.peek().kind != .eof) {
                     try columns.append(self.alloc, try self.expectIdent());

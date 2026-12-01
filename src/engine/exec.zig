@@ -1036,6 +1036,7 @@ pub fn evalCall(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Va
         for (digest[0..16], 0..) |b, i| { out[i * 2] = hx[b >> 4]; out[i * 2 + 1] = hx[b & 15]; }
         return .{ .text = out };
     }
+    if (std.ascii.eqlIgnoreCase(fname, "current_schemas")) return .{ .text = "{pg_catalog,public}" };
     if (std.ascii.eqlIgnoreCase(fname, "array_to_string") and c.args.len >= 2) {
         const elems = (try self.arrayStrings(alloc, c.args[0])) orelse return .null;
         const sep = try formatValue(alloc, try self.eval(alloc, c.args[1], row, cols, group));

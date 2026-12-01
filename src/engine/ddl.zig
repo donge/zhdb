@@ -2172,6 +2172,12 @@ pub fn execDeallocate(self: *Engine, name: ?[]const u8) EngineError!Result {
     return .{};
 }
 pub fn scanFromTerm(self: *Engine, alloc: std.mem.Allocator, from: sql.From, alias: ?[]const u8, alias_cols: []const []const u8) EngineError!Result {
+    if (from == .function and std.ascii.eqlIgnoreCase(from.function.name, "pg_get_sequence_data")) {
+        const cs = try alloc.alloc([]const u8, 2);
+        cs[0] = "last_value";
+        cs[1] = "is_called";
+        return .{ .columns = cs, .rows = &.{} };
+    }
     const items = try alloc.alloc(sql.SelectItem, 1);
     const st = try alloc.create(sql.Expr);
     st.* = .star;
@@ -3315,6 +3321,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pnpubid", .type_name = "int" }, .{ .name = "pnnspid", .type_name = "int" }, .{ .name = "oid", .type_name = "int" },
     };
     const defs_sub = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "subdbid", .type_name = "int" }, .{ .name = "subname", .type_name = "text" }, .{ .name = "subowner", .type_name = "int" }, .{ .name = "subenabled", .type_name = "bool" }, .{ .name = "subconninfo", .type_name = "text" }, .{ .name = "subslotname", .type_name = "text" }, .{ .name = "subsynccommit", .type_name = "text" }, .{ .name = "subpublications", .type_name = "text" }, .{ .name = "subbinary", .type_name = "bool" }, .{ .name = "substream", .type_name = "text" }, .{ .name = "subtwophasestate", .type_name = "text" }, .{ .name = "subdisableonerr", .type_name = "bool" }, .{ .name = "subpasswordrequired", .type_name = "bool" }, .{ .name = "subrunasowner", .type_name = "bool" }, .{ .name = "suborigin", .type_name = "text" }, .{ .name = "subfailover", .type_name = "bool" }, .{ .name = "subretaindeadtuples", .type_name = "bool" }, .{ .name = "subskippedlsn", .type_name = "text" } };
+    const defs_seq = [_]sql.ColumnDef{ .{ .name = "seqrelid", .type_name = "int" }, .{ .name = "seqtypid", .type_name = "int" }, .{ .name = "seqstart", .type_name = "int" }, .{ .name = "seqincrement", .type_name = "int" }, .{ .name = "seqmax", .type_name = "int" }, .{ .name = "seqmin", .type_name = "int" }, .{ .name = "seqcache", .type_name = "int" }, .{ .name = "seqcycle", .type_name = "bool" } };
     const defs_pubrel = [_]sql.ColumnDef{
         .{ .name = "prpubid", .type_name = "int" }, .{ .name = "prrelid", .type_name = "int" }, .{ .name = "prqual", .type_name = "text" }, .{ .name = "prattrs", .type_name = "text" },
         .{ .name = "oid", .type_name = "int" },
@@ -3512,6 +3519,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_trigger", .defs = &defs_tg },
         .{ .name = "pg_publication", .defs = &defs_pub },
         .{ .name = "pg_subscription", .defs = &defs_sub },
+        .{ .name = "pg_sequence", .defs = &defs_seq },
         .{ .name = "pg_publication_rel", .defs = &defs_pubrel },
         .{ .name = "pg_publication_namespace", .defs = &defs_pubns },
         .{ .name = "pg_enum", .defs = &defs_enum },

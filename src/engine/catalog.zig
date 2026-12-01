@@ -2474,6 +2474,16 @@ pub fn partRoot(self: *Engine, name: []const u8) []const u8 {
 }
 pub fn materializeFromFunction(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError![]const u8 {
     const alias = sel.alias;
+    if (sel.from) |fr| if (fr == .function and std.ascii.eqlIgnoreCase(fr.function.name, "pg_get_sequence_data")) {
+        const name = try std.fmt.allocPrint(alloc, "__srf_{d}", .{engine_mod.tls_join_seq});
+        engine_mod.tls_join_seq += 1;
+        const defs = [_]sql.ColumnDef{ .{ .name = "last_value", .type_name = "int" }, .{ .name = "is_called", .type_name = "bool" } };
+        const t = try Table.create(self.gpa, name, &defs);
+        t.cols[0].source = alias orelse "";
+        t.cols[1].source = alias orelse "";
+        try self.tables.put(t.name, t);
+        return name;
+    };
     var sub = sql.Select{ .items = try alloc.alloc(sql.SelectItem, 1), .from = sel.from };
     sub.alias_cols = sel.alias_cols;
     const st = try alloc.create(sql.Expr);
