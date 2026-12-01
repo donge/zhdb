@@ -457,6 +457,7 @@ pub fn materializeJoinSubquery(self: *Engine, alloc: std.mem.Allocator, j: *sql.
 }
 
 pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, first: sql.Join) EngineError!Result {
+    if (std.c.getenv("ZHDB_DBG_JOIN2") != null) std.debug.print("[chain] start first={s} more={d}\n", .{ first.table, sel.more_joins.len });
     const lname = switch (sel.from.?) {
         .table => |n| self.resolveTableName(n),
         else => return error.UnsupportedJoin,
@@ -1000,6 +1001,7 @@ fn joinEqConnects(self: *Engine, cur: []const u8, cur_alias: ?[]const u8, jtable
     const b_in_cur = engine_mod.colOfSide(lt, cur, cur_alias, e.binary.rhs) != null;
     const a_in_new = engine_mod.colOfSide(rt, jtable, jalias, e.binary.lhs) != null;
     const b_in_new = engine_mod.colOfSide(rt, jtable, jalias, e.binary.rhs) != null;
+    if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[connect] cur={s}/{?s} new={s}/{?s} a={}{} b={}{}\n", .{ cur, cur_alias, jtable, jalias, a_in_cur, a_in_new, b_in_cur, b_in_new });
     return (a_in_cur and b_in_new) or (b_in_cur and a_in_new);
 }
 pub fn tableColOf(self: *Engine, table: []const u8, e: *sql.Expr) ?usize {

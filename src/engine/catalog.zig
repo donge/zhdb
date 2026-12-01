@@ -2475,6 +2475,7 @@ pub fn partRoot(self: *Engine, name: []const u8) []const u8 {
 pub fn materializeFromFunction(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError![]const u8 {
     const alias = sel.alias;
     var sub = sql.Select{ .items = try alloc.alloc(sql.SelectItem, 1), .from = sel.from };
+    sub.alias_cols = sel.alias_cols;
     const st = try alloc.create(sql.Expr);
     st.* = .star;
     sub.items[0] = .{ .expr = st, .alias = null };

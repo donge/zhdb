@@ -5350,7 +5350,8 @@ pub const Parser = struct {
                     var args = std.ArrayList(*Expr).empty;
                     defer args.deinit(self.alloc);
                     var distinct = false;
-                    if (std.ascii.eqlIgnoreCase(name, "array_agg") and !self.atSym(.rparen) and !self.atSym(.star)) {
+                    const base_name = if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| name[d + 1 ..] else name;
+                    if (std.ascii.eqlIgnoreCase(base_name, "array_agg") and !self.atSym(.rparen) and !self.atSym(.star)) {
                         var agg_distinct = false;
                         if (self.eatKw("distinct")) agg_distinct = true;
                         const arg = try self.parseExpr();
