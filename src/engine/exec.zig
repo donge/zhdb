@@ -114,9 +114,27 @@ const regex_mod = @import("regex");
 const formatGeomNum = geometry.formatGeomNum;
 var tls_row_cols_buf: []Column = &.{};
 
+fn appendJsonValue(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) !void {
+    switch (v) {
+        .null => try out.appendSlice(alloc, "null"),
+        .int => |x| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d}", .{x})),
+        .uint => |x| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d}", .{x})),
+        .float => |f| {
+            if (std.math.isNan(f) or std.math.isInf(f)) {
+                try out.appendSlice(alloc, "null");
+            } else {
+                try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{d}", .{f}));
+            }
+        },
+        .boolean => |b| try out.appendSlice(alloc, if (b) "true" else "false"),
+        .text => |t| try json.appendString(out, alloc, t),
+    }
+}
+
 pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) EngineError!Value {
     const non_strict = std.ascii.eqlIgnoreCase(name, "coalesce") or
         std.ascii.eqlIgnoreCase(name, "nullif") or std.ascii.eqlIgnoreCase(name, "if") or std.ascii.eqlIgnoreCase(name, "concat") or std.ascii.eqlIgnoreCase(name, "concat_ws") or std.ascii.eqlIgnoreCase(name, "format") or
+        std.ascii.eqlIgnoreCase(name, "json_build_object") or std.ascii.eqlIgnoreCase(name, "jsonb_build_object") or
         std.ascii.eqlIgnoreCase(name, "pg_notify");
     if (!non_strict) {
         for (args) |a| if (a.isNull()) return .null;
@@ -163,6 +181,35 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
             end = @min(begin + @as(usize, @intCast(len_i)), s.len);
         }
         return .{ .text = try alloc.dupe(u8, s[begin..end]) };
+    }
+    if (std.ascii.eqlIgnoreCase(name, "json_build_object") or std.ascii.eqlIgnoreCase(name, "jsonb_build_object")) {
+        if (args.len % 2 != 0) {
+            setDiag("argument list must have even number of elements", .{});
+            return error.RawDdlError;
+        }
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try buf.append(alloc, '{');
+        var i: usize = 0;
+        while (i < args.len) : (i += 2) {
+            if (args[i].isNull()) {
+                setDiag("null key not allowed", .{});
+                return error.RawDdlError;
+            }
+            if (i > 0) try buf.append(alloc, ',');
+            try json.appendString(&buf, alloc, try formatValue(alloc, args[i]));
+            try buf.append(alloc, ':');
+            try appendJsonValue(alloc, &buf, args[i + 1]);
+        }
+        try buf.append(alloc, '}');
+        return .{ .text = try buf.toOwnedSlice(alloc) };
+    }
+    if (std.ascii.eqlIgnoreCase(name, "to_json") or std.ascii.eqlIgnoreCase(name, "to_jsonb")) {
+        if (args.len < 1) return .null;
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try appendJsonValue(alloc, &buf, args[0]);
+        return .{ .text = try buf.toOwnedSlice(alloc) };
     }
     if (std.ascii.eqlIgnoreCase(name, "replace")) {
         if (args.len < 3 or args[0].isNull() or args[1].isNull() or args[2].isNull()) return .null;
