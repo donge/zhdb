@@ -3308,6 +3308,17 @@ pub fn refreshCatalog(self: *Engine) void {
     const defs_am = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" }, .{ .name = "amname", .type_name = "text" }, .{ .name = "amtype", .type_name = "text" }, .{ .name = "amhandler", .type_name = "text" },
     };
+    const defs_lom = [_]sql.ColumnDef{
+        .{ .name = "oid", .type_name = "int" }, .{ .name = "lomowner", .type_name = "int" }, .{ .name = "lomacl", .type_name = "text" },
+    };
+    const defs_lo = [_]sql.ColumnDef{
+        .{ .name = "loid", .type_name = "int" }, .{ .name = "pageno", .type_name = "int" }, .{ .name = "data", .type_name = "text" },
+    };
+    const defs_seq = [_]sql.ColumnDef{
+        .{ .name = "seqrelid", .type_name = "int" }, .{ .name = "seqtypid", .type_name = "int" }, .{ .name = "seqstart", .type_name = "int" },
+        .{ .name = "seqincrement", .type_name = "int" }, .{ .name = "seqmax", .type_name = "int" }, .{ .name = "seqmin", .type_name = "int" },
+        .{ .name = "seqcache", .type_name = "int" }, .{ .name = "seqcycle", .type_name = "bool" },
+    };
     const defs_cast = [_]sql.ColumnDef{
         .{ .name = "oid", .type_name = "int" }, .{ .name = "castsource", .type_name = "int" }, .{ .name = "casttarget", .type_name = "int" }, .{ .name = "castfunc", .type_name = "int" },
         .{ .name = "castcontext", .type_name = "text" }, .{ .name = "castmethod", .type_name = "text" },
@@ -3537,6 +3548,9 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_collation", .defs = &defs_collation },
         .{ .name = "pg_cast", .defs = &defs_cast },
         .{ .name = "pg_am", .defs = &defs_am },
+        .{ .name = "pg_sequence", .defs = &defs_seq },
+        .{ .name = "pg_largeobject", .defs = &defs_lo },
+        .{ .name = "pg_largeobject_metadata", .defs = &defs_lom },
         .{ .name = "pg_aggregate", .defs = &defs_agg },
         .{ .name = "pg_indexes", .defs = &defs_indexes },
         .{ .name = "pg_available_extension_versions", .defs = &defs_name },
@@ -3611,7 +3625,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .oid = 2617, .name = "pg_operator", .pk = true },             .{ .oid = 3079, .name = "pg_extension", .pk = true },
         .{ .oid = 1213, .name = "pg_tablespace", .pk = true },           .{ .oid = 2615, .name = "pg_namespace", .pk = true },
         .{ .oid = 1247, .name = "pg_type", .pk = true },                 .{ .oid = 1255, .name = "pg_proc", .pk = true },
-        .{ .oid = 2601, .name = "pg_am", .pk = true },                   .{ .oid = 2610, .name = "pg_index", .pk = true },
+        .{ .oid = 2601, .name = "pg_am", .pk = true },                   .{ .oid = 2224, .name = "pg_sequence", .pk = true },                   .{ .oid = 2610, .name = "pg_index", .pk = true },
         .{ .oid = 2609, .name = "pg_description", .pk = true },          .{ .oid = 3456, .name = "pg_collation", .pk = true },
         .{ .oid = 1262, .name = "pg_database", .pk = true },             .{ .oid = 3576, .name = "pg_transform", .pk = true },            .{ .oid = 2612, .name = "pg_language", .pk = true },             .{ .oid = 2616, .name = "pg_opclass", .pk = true },
         .{ .oid = 2753, .name = "pg_opfamily", .pk = true },             .{ .oid = 2602, .name = "pg_amop", .pk = true },
