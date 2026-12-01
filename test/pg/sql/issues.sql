@@ -64,3 +64,5 @@ select json_object_agg(k,v) from (values ('a',1),('b','x')) t(k,v);
 select json_extract_path_text('{"a":{"b":2}}'::json,'a','b');
 select * from json_array_elements('[1,2]'::json);
 select * from json_each('{"a":1}'::json);
+select src.tbloid from unnest('{16402}'::pg_catalog.oid[]) AS src(tbloid);
+select array_to_string(ARRAY(SELECT o FROM unnest(ARRAY[1,2]) o), ',');

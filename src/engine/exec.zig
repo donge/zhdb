@@ -113,7 +113,6 @@ const geometry = @import("geometry");
 const regex_mod = @import("regex");
 const formatGeomNum = geometry.formatGeomNum;
 var tls_row_cols_buf: []Column = &.{};
-
 fn appendJsonValue(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) !void {
     switch (v) {
         .null => try out.appendSlice(alloc, "null"),
@@ -130,7 +129,6 @@ fn appendJsonValue(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) 
         .text => |t| try json.appendString(out, alloc, t),
     }
 }
-
 fn jsonArraySplit(alloc: std.mem.Allocator, s: []const u8, out: *std.ArrayList([]const u8)) !void {
     var i: usize = 0;
     while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
@@ -140,9 +138,7 @@ fn jsonArraySplit(alloc: std.mem.Allocator, s: []const u8, out: *std.ArrayList([
         while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
         if (i < s.len and s[i] == ']') return;
         const start = i;
-        var depth: usize = 0;
-        var instr = false;
-        var esc = false;
+        var depth: usize = 0; var instr = false; var esc = false;
         while (i < s.len) : (i += 1) {
             const ch = s[i];
             if (instr) {
@@ -186,9 +182,7 @@ fn jsonObjectSplit(alloc: std.mem.Allocator, s: []const u8, keys: *std.ArrayList
         i += 1;
         while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
         const vs = i;
-        var depth: usize = 0;
-        var instr = false;
-        esc = false;
+        var depth: usize = 0; var instr = false; esc = false;
         while (i < s.len) : (i += 1) {
             const ch = s[i];
             if (instr) {
@@ -225,18 +219,15 @@ fn jsonStep(alloc: std.mem.Allocator, s: []const u8, key: []const u8) ?[]const u
     const t = std.mem.trim(u8, s, " \t\r\n");
     if (t.len == 0) return null;
     if (t[0] == '{') {
-        var keys = std.ArrayList([]const u8).empty;
-        defer keys.deinit(alloc);
-        var vals = std.ArrayList([]const u8).empty;
-        defer vals.deinit(alloc);
+        var keys = std.ArrayList([]const u8).empty; defer keys.deinit(alloc);
+        var vals = std.ArrayList([]const u8).empty; defer vals.deinit(alloc);
         jsonObjectSplit(alloc, t, &keys, &vals) catch return null;
         for (keys.items, 0..) |k, i| if (std.mem.eql(u8, k, key)) return vals.items[i];
         return null;
     }
     if (t[0] == '[') {
         const idx = std.fmt.parseInt(usize, key, 10) catch return null;
-        var elems = std.ArrayList([]const u8).empty;
-        defer elems.deinit(alloc);
+        var elems = std.ArrayList([]const u8).empty; defer elems.deinit(alloc);
         jsonArraySplit(alloc, t, &elems) catch return null;
         return if (idx < elems.items.len) elems.items[idx] else null;
     }
@@ -1119,8 +1110,6 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
     }
     return .null;
 }
-
-
 pub fn evalCall(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Value, cols: []Column, group: ?[]const []Value) EngineError!Value {
     const fname = if (std.mem.lastIndexOfScalar(u8, c.name, '.')) |d| c.name[d + 1 ..] else c.name;
     if (std.ascii.eqlIgnoreCase(c.name, "fipshash") and c.args.len >= 1) {
@@ -1132,6 +1121,16 @@ pub fn evalCall(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Va
         const out = try alloc.alloc(u8, 32);
         for (digest[0..16], 0..) |b, i| { out[i * 2] = hx[b >> 4]; out[i * 2 + 1] = hx[b & 15]; }
         return .{ .text = out };
+    }
+    if (std.ascii.eqlIgnoreCase(fname, "array_to_string") and c.args.len >= 2) {
+        const elems = (try self.arrayStrings(alloc, c.args[0])) orelse return .null;
+        const sep = try formatValue(alloc, try self.eval(alloc, c.args[1], row, cols, group));
+        var out = std.ArrayList(u8).empty;
+        for (elems, 0..) |el, i| {
+            if (i > 0) try out.appendSlice(alloc, sep);
+            try out.appendSlice(alloc, el);
+        }
+        return .{ .text = try out.toOwnedSlice(alloc) };
     }
     if (std.ascii.eqlIgnoreCase(fname, "pg_get_userbyid") and c.args.len >= 1) {
         const av = try self.eval(alloc, c.args[0], row, cols, group);
@@ -2037,7 +2036,6 @@ pub fn evalCall(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Va
     if (args.items.len >= 1 and args.items.len <= 2 and isCastFuncName(lname)) return castValue(alloc, args.items[0], lname);
     return scalarFunc(alloc, c.name, args.items);
 }
-
 pub fn srfEval(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Value, cols: []Column, group: ?[]const []Value) EngineError!?[]Value {
     const lname = blk: {
         if (std.mem.lastIndexOfScalar(u8, c.name, '.')) |d| break :blk c.name[d + 1 ..];
@@ -2147,7 +2145,6 @@ pub fn srfEval(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Val
     }
     return null;
 }
-
 pub fn digitsBefore(fmt: []const u8) usize {
     var n: usize = 0;
     for (fmt) |c| {

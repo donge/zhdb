@@ -4086,6 +4086,37 @@ pub fn execDoBlock(self: *Engine, alloc: std.mem.Allocator, body: []const u8) En
 pub fn arrayStrings(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr) EngineError!?[]const []const u8 {
     var node = e;
     if (node.* == .cast) node = node.cast.operand;
+    if (node.* == .string) {
+        const txt = node.string;
+        if (txt.len < 2 or txt[0] != '{' or txt[txt.len - 1] != '}') return null;
+        var list = std.ArrayList([]const u8).empty;
+        var i: usize = 1;
+        while (i + 1 < txt.len) {
+            var v = std.ArrayList(u8).empty;
+            var quoted = false;
+            if (txt[i] == '"') {
+                quoted = true;
+                i += 1;
+            }
+            while (i < txt.len and (quoted or (txt[i] != ',' and txt[i] != '}'))) : (i += 1) {
+                if (quoted and txt[i] == '"') {
+                    quoted = false;
+                    continue;
+                }
+                if (txt[i] == '\\' and i + 1 < txt.len) i += 1;
+                try v.append(alloc, txt[i]);
+            }
+            try list.append(alloc, try v.toOwnedSlice(alloc));
+            if (i < txt.len and txt[i] == ',') i += 1 else break;
+        }
+        return try list.toOwnedSlice(alloc);
+    }
+    if (node.* == .call and std.ascii.eqlIgnoreCase(node.call.name, "array") and node.call.args.len == 1 and node.call.args[0].* == .scalar_sub) {
+        const res = try self.execSelect(alloc, node.call.args[0].scalar_sub.sub, false);
+        const out = try alloc.alloc([]const u8, res.rows.len);
+        for (res.rows, 0..) |r, i| out[i] = if (r.len > 0) try formatValue(alloc, r[0]) else "";
+        return out;
+    }
     if (node.* != .call or !std.ascii.eqlIgnoreCase(node.call.name, "array")) return null;
     const out = try alloc.alloc([]const u8, node.call.args.len);
     for (node.call.args, 0..) |a, i| {

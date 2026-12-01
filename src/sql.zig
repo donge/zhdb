@@ -5232,13 +5232,12 @@ pub const Parser = struct {
                 if (std.ascii.eqlIgnoreCase(t.text, "array") and self.i + 1 < self.toks.len and self.toks[self.i + 1].kind == .lparen) {
                     _ = self.next();
                     _ = self.next();
-                    var depth: usize = 1;
-                    while (depth > 0 and self.peek().kind != .eof) {
-                        const tk = self.next();
-                        if (tk.kind == .lparen) depth += 1 else if (tk.kind == .rparen) depth -= 1;
-                    }
+                    const sub = try self.parseSelect();
+                    try self.expectSym(.rparen);
+                    const se = try self.alloc.create(Expr);
+                    se.* = .{ .scalar_sub = .{ .sub = sub } };
                     const e = try self.alloc.create(Expr);
-                    e.* = .{ .string = "{}" };
+                    e.* = .{ .call = .{ .name = "array", .args = try self.alloc.dupe(*Expr, &[_]*Expr{se}), .distinct = false, .star = false } };
                     return e;
                 }
                 if (self.peek().kind == .param) {
