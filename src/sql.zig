@@ -299,7 +299,7 @@ pub fn cloneSelectDeep(a: std.mem.Allocator, s: *Select) std.mem.Allocator.Error
             const xs = try a.alloc(*Expr, j.extra_eqs.len);
             for (j.extra_eqs, 0..) |x, i| xs[i] = try cloneExprDeep(a, x);
             break :blk xs;
-        }, .left = j.left, .right = j.right, .alias = j.alias };
+        }, .left = j.left, .right = j.right, .alias = j.alias, .subquery = j.subquery, .alias_cols = j.alias_cols, .using_cols = j.using_cols };
     }
     const mj = try a.alloc(Join, s.more_joins.len);
     for (s.more_joins, 0..) |j, i| {
@@ -307,7 +307,7 @@ pub fn cloneSelectDeep(a: std.mem.Allocator, s: *Select) std.mem.Allocator.Error
             const xs = try a.alloc(*Expr, j.extra_eqs.len);
             for (j.extra_eqs, 0..) |x, k| xs[k] = try cloneExprDeep(a, x);
             break :blk xs;
-        }, .left = j.left, .right = j.right, .alias = j.alias };
+        }, .left = j.left, .right = j.right, .alias = j.alias, .subquery = j.subquery, .alias_cols = j.alias_cols, .using_cols = j.using_cols };
     }
     n.* = .{
         .distinct = s.distinct,
@@ -370,6 +370,8 @@ pub const Join = struct {
     alias: ?[]const u8 = null,
     extra_eqs: []const *Expr = &.{},
     using_cols: []const []const u8 = &.{},
+    subquery: ?*Select = null,
+    alias_cols: []const []const u8 = &.{},
 };
 pub const Select = struct {
     distinct: bool = false,
@@ -4499,16 +4501,36 @@ pub const Parser = struct {
                     _ = self.eatKw("inner");
                 }
                 if (self.eatKw("join")) {
-                    var jt = try self.expectIdent();
-                    if (self.eatSym(.dot)) {
-                        const jp = try self.expectIdent();
-                        jt = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ jt, jp });
+                    var jt: []const u8 = "";
+                    var jsub: ?*Select = null;
+                    if (self.atSym(.lparen)) {
+                        _ = self.next();
+                        jsub = try self.parseSelect();
+                        try self.expectSym(.rparen);
+                    } else {
+                        jt = try self.expectIdent();
+                        if (self.eatSym(.dot)) {
+                            const jp = try self.expectIdent();
+                            jt = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ jt, jp });
+                        }
                     }
                     var jalias: ?[]const u8 = null;
                     if (self.eatKw("as")) {
                         jalias = try self.expectIdent();
                     } else if (self.peek().kind == .ident and !isClauseKeyword(self.peek().text)) {
                         jalias = self.next().text;
+                    }
+                    var jacols: []const []const u8 = &.{};
+                    if (self.atSym(.lparen)) {
+                        _ = self.next();
+                        var ac = std.ArrayList([]const u8).empty;
+                        defer ac.deinit(self.alloc);
+                        while (!self.atSym(.rparen) and self.peek().kind != .eof) {
+                            try ac.append(self.alloc, try self.expectIdent());
+                            if (!self.eatSym(.comma)) break;
+                        }
+                        try self.expectSym(.rparen);
+                        jacols = try ac.toOwnedSlice(self.alloc);
                     }
                     var on: *Expr = undefined;
                     var using_cols: []const []const u8 = &.{};
@@ -4547,12 +4569,12 @@ pub const Parser = struct {
                             break :blk t;
                         };
                         const cj = try self.splitOnConjuncts(on);
-                        sel.join = .{ .table = jt, .on = cj[0], .extra_eqs = cj[1..], .left = left_join, .right = right_join, .alias = jalias, .using_cols = using_cols };
+                        sel.join = .{ .table = jt, .on = cj[0], .extra_eqs = cj[1..], .left = left_join, .right = right_join, .alias = jalias, .using_cols = using_cols, .subquery = jsub, .alias_cols = jacols };
                     } else {
                         try self.expectKw("on");
                         on = try self.parseExpr();
                         const cj = try self.splitOnConjuncts(on);
-                        sel.join = .{ .table = jt, .on = cj[0], .extra_eqs = cj[1..], .left = left_join, .right = right_join, .alias = jalias };
+                        sel.join = .{ .table = jt, .on = cj[0], .extra_eqs = cj[1..], .left = left_join, .right = right_join, .alias = jalias, .subquery = jsub, .alias_cols = jacols };
                     }
                     var extra = std.ArrayList(Join).empty;
                     defer extra.deinit(self.alloc);
@@ -4573,10 +4595,18 @@ pub const Parser = struct {
                             _ = self.eatKw("inner");
                         }
                         if (!self.eatKw("join")) break;
-                        var jt2 = try self.expectIdent();
-                        if (self.eatSym(.dot)) {
-                            const jp2 = try self.expectIdent();
-                            jt2 = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ jt2, jp2 });
+                        var jt2: []const u8 = "";
+                        var jsub2: ?*Select = null;
+                        if (self.atSym(.lparen)) {
+                            _ = self.next();
+                            jsub2 = try self.parseSelect();
+                            try self.expectSym(.rparen);
+                        } else {
+                            jt2 = try self.expectIdent();
+                            if (self.eatSym(.dot)) {
+                                const jp2 = try self.expectIdent();
+                                jt2 = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ jt2, jp2 });
+                            }
                         }
                         var jailas2: ?[]const u8 = null;
                         if (self.eatKw("as")) {
@@ -4584,10 +4614,22 @@ pub const Parser = struct {
                         } else if (self.peek().kind == .ident and !isClauseKeyword(self.peek().text)) {
                             jailas2 = self.next().text;
                         }
+                        var jacols2: []const []const u8 = &.{};
+                        if (self.atSym(.lparen)) {
+                            _ = self.next();
+                            var ac2 = std.ArrayList([]const u8).empty;
+                            defer ac2.deinit(self.alloc);
+                            while (!self.atSym(.rparen) and self.peek().kind != .eof) {
+                                try ac2.append(self.alloc, try self.expectIdent());
+                                if (!self.eatSym(.comma)) break;
+                            }
+                            try self.expectSym(.rparen);
+                            jacols2 = try ac2.toOwnedSlice(self.alloc);
+                        }
                         try self.expectKw("on");
                         const on2 = try self.parseExpr();
                         const cj2 = try self.splitOnConjuncts(on2);
-                        try extra.append(self.alloc, .{ .table = jt2, .on = cj2[0], .extra_eqs = cj2[1..], .left = l2, .right = r2, .alias = jailas2 });
+                        try extra.append(self.alloc, .{ .table = jt2, .on = cj2[0], .extra_eqs = cj2[1..], .left = l2, .right = r2, .alias = jailas2, .subquery = jsub2, .alias_cols = jacols2 });
                     }
                     if (extra.items.len > 0) sel.more_joins = try extra.toOwnedSlice(self.alloc);
                 }

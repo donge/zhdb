@@ -2166,14 +2166,18 @@ pub fn rewriteAliases(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
         if (from_table) |tn| rewriteSelectExprs(alloc, sel, al, tn);
     }
     if (sel.join) |j| {
-        const tn = self.resolveTableName(j.table);
-        const clash = from_table != null and std.ascii.eqlIgnoreCase(tn, from_table.?);
-        if (j.alias) |al| if (!clash) rewriteSelectExprs(alloc, sel, al, tn);
+        if (j.subquery == null) {
+            const tn = self.resolveTableName(j.table);
+            const clash = from_table != null and std.ascii.eqlIgnoreCase(tn, from_table.?);
+            if (j.alias) |al| if (!clash) rewriteSelectExprs(alloc, sel, al, tn);
+        }
     }
     for (sel.more_joins) |j| {
-        const tn = self.resolveTableName(j.table);
-        const clash = from_table != null and std.ascii.eqlIgnoreCase(tn, from_table.?);
-        if (j.alias) |al| if (!clash) rewriteSelectExprs(alloc, sel, al, tn);
+        if (j.subquery == null) {
+            const tn = self.resolveTableName(j.table);
+            const clash = from_table != null and std.ascii.eqlIgnoreCase(tn, from_table.?);
+            if (j.alias) |al| if (!clash) rewriteSelectExprs(alloc, sel, al, tn);
+        }
     }
 }
 pub fn rewriteSelectExprs(alloc: std.mem.Allocator, sel: *sql.Select, al: []const u8, tn: []const u8) void {

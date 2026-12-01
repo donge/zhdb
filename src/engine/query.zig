@@ -429,6 +429,32 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
     }
     return .{ .columns = try out_cols.toOwnedSlice(alloc), .rows = try out_rows.toOwnedSlice(alloc) };
 }
+pub fn materializeJoinSubqueries(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, names: *std.ArrayList([]const u8)) EngineError!void {
+    if (sel.join) |*j| try self.materializeJoinSubquery(alloc, j, names);
+    for (sel.more_joins) |*j| try self.materializeJoinSubquery(alloc, j, names);
+}
+pub fn materializeJoinSubquery(self: *Engine, alloc: std.mem.Allocator, j: *sql.Join, names: *std.ArrayList([]const u8)) EngineError!void {
+    const sub = j.subquery orelse return;
+    const res = try self.execSelect(alloc, sub, true);
+    const defs = try alloc.alloc(sql.ColumnDef, res.columns.len);
+    for (res.columns, 0..) |c, i| {
+        var tn: []const u8 = "text";
+        for (res.rows) |r| if (i < r.len and r[i] != .null) {
+            tn = Engine.valueTypeName(r[i]);
+            break;
+        };
+        defs[i] = .{ .name = if (i < j.alias_cols.len) j.alias_cols[i] else c, .type_name = tn };
+    }
+    const name = try std.fmt.allocPrint(alloc, "__derived_{d}", .{engine_mod.tls_join_seq});
+    engine_mod.tls_join_seq += 1;
+    const t = try Table.create(self.gpa, name, defs);
+    for (res.rows) |row| _ = try engine_mod.appendStoredRow(self.gpa, t, row);
+    try self.tempTables().put(t.name, t);
+    try names.append(alloc, t.name);
+    j.table = t.name;
+    j.subquery = null;
+}
+
 pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, first: sql.Join) EngineError!Result {
     const lname = switch (sel.from.?) {
         .table => |n| self.resolveTableName(n),

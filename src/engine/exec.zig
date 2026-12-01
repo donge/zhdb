@@ -3261,6 +3261,12 @@ const rejectBareColumns = engine_mod.rejectBareColumns;
 const anyAggregate = engine_mod.anyAggregate;
 const exprHasAgg = engine_mod.exprHasAgg;
 pub fn execSelect(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, apply_tail: bool) EngineError!Result {
+    var derived = std.ArrayList([]const u8).empty;
+    defer {
+        for (derived.items) |n| self.dropJoinTemp(n);
+        derived.deinit(alloc);
+    }
+    try self.materializeJoinSubqueries(alloc, sel, &derived);
     if (sel.for_update and (sel.group_by.len > 0 or sel.grouping_sets)) {
         setDiag("FOR UPDATE is not allowed with GROUP BY clause", .{});
         return error.RawDdlError;
