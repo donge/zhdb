@@ -80,6 +80,12 @@ def main():
     c.parse("SELECT 1", []); c.bind([], [], [1])
     st, rows = c.execute()
     assert st == "OK" and rows[0][0] == "1", (st, rows)
+    for sql in ("CREATE TABLE inprobe(id bigint PRIMARY KEY)", "INSERT INTO inprobe VALUES (9999),(1)"):
+        c.parse(sql, []); c.bind([], []); st, rows = c.execute()
+        assert st == "OK", (sql, st, rows)
+    c.parse("SELECT count(*) FROM inprobe WHERE id IN ($1)", []); c.bind([0], [b"9999"])
+    st, rows = c.execute()
+    assert st == "OK" and rows[0][0] == "1", (st, rows)
     print("extended probe: text/binary params ok; binary result request served as text")
 
 if __name__ == "__main__":

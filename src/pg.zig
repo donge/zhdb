@@ -490,7 +490,6 @@ fn handleSession(server: *Server, io: std.Io, alloc: std.mem.Allocator, conn: *C
         }
     }
 }
-
 fn hmacSha256(out: *[32]u8, msg: []const u8, key: []const u8) void {
     std.crypto.auth.hmac.sha2.HmacSha256.create(out, msg, key);
 }

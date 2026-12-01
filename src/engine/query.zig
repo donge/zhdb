@@ -4923,7 +4923,8 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     has_null = true;
                     continue;
                 }
-                if (Value.eql(v, cand)) {
+                const cv = if (v == .int and cand == .text) Value{ .int = std.fmt.parseInt(i64, std.mem.trim(u8, cand.text, " \t\r\n"), 10) catch 0 } else cand;
+                if (Value.eql(v, cv)) {
                     found = true;
                     break;
                 }
