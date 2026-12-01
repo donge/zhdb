@@ -633,7 +633,7 @@ pub fn deinit(self: *Engine) void {
 pub fn markDirty(self: *Engine, ri: usize) void {
     self.wb_dirty.append(self.gpa, @intCast(ri)) catch {};
     self.mut_rows += 1;
-    if (self.mut_rows >= 20000) {
+    if (!self.replaying and self.mut_rows >= 20000) {
         self.mut_rows = 0;
         self.analyzeAll();
     }
@@ -1806,6 +1806,8 @@ pub fn openWal(self: *Engine, path: []const u8) void {
 }
 pub fn replayWal(self: *Engine, io: std.Io, gpa: std.mem.Allocator) !usize {
     var w = &(self.wal orelse return 0);
+    self.replaying = true;
+    defer self.replaying = false;
     const bytes = try w.load(io, gpa);
     defer gpa.free(bytes);
     const stmts = try w.committed(gpa, bytes);

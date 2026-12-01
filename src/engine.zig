@@ -2985,6 +2985,7 @@ pub const Engine = struct {
     wb_full: bool = true,
     sel_feedback: std.ArrayList(SelFeedback) = .empty,
     mut_rows: usize = 0,
+    replaying: bool = false,
     index_remap: ?[]const u32 = null,
     scan_counts: std.ArrayList(ScanCount) = .empty,
     costs_calibrated: bool = false,
