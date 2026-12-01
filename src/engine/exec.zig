@@ -4137,7 +4137,6 @@ pub fn execSimple(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, app
     if (apply_tail) res = try self.applyTail(alloc, res, sel, try ctxs.toOwnedSlice(alloc), cols);
     return res;
 }
-
 pub fn applyTail(self: *Engine, alloc: std.mem.Allocator, res_in: Result, sel: *sql.Select, ctxs: []RowCtx, cols: []Column) EngineError!Result {
     var res = res_in;
     if (sel.order_by.len > 0) {
@@ -4311,7 +4310,6 @@ pub fn applyTail(self: *Engine, alloc: std.mem.Allocator, res_in: Result, sel: *
     }
     return res;
 }
-
 pub fn runAggregated(
     self: *Engine,
     alloc: std.mem.Allocator,
@@ -4365,7 +4363,6 @@ pub fn runAggregated(
         try ctxs.append(alloc, .{ .row = st.first, .agg = vals, .agg_exprs = exprs.items });
     }
 }
-
 pub fn filterParallel(
     self: *Engine,
     alloc: std.mem.Allocator,
@@ -4407,7 +4404,6 @@ pub fn filterParallel(
         try out.appendSlice(alloc, w.out.items);
     }
 }
-
 pub fn aggregateSerial(
     self: *Engine,
     alloc: std.mem.Allocator,
@@ -4442,7 +4438,6 @@ pub fn aggregateSerial(
         for (specs, 0..) |spec, si| try self.updateAcc(alloc, &st.accs[si], spec, row, cols);
     }
 }
-
 pub fn aggregateParallel(
     self: *Engine,
     alloc: std.mem.Allocator,
@@ -4505,7 +4500,6 @@ pub fn aggregateParallel(
         }
     }
 }
-
 pub fn projectCtx(
     self: *Engine,
     alloc: std.mem.Allocator,
@@ -4560,7 +4554,6 @@ pub fn projectCtx(
     }
     return vals.toOwnedSlice(alloc);
 }
-
 pub fn updateAcc(self: *Engine, alloc: std.mem.Allocator, acc: *Acc, spec: AggSpec, row: []Value, cols: []Column) EngineError!void {
     var v: Value = .null;
     if (spec.arg) |a| {
