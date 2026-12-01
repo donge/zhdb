@@ -1190,6 +1190,12 @@ pub const Parser = struct {
         if (p >= b and p <= b + self.src.len) return p - b;
         return null;
     }
+    fn excludeStartsConstraint(self: *Parser) bool {
+        if (!std.ascii.eqlIgnoreCase(self.peek().text, "exclude")) return false;
+        if (self.i + 1 >= self.toks.len) return false;
+        const nt = self.toks[self.i + 1];
+        return nt.kind == .lparen or std.ascii.eqlIgnoreCase(nt.text, "using");
+    }
     fn peek(self: *Parser) Token {
         return self.toks[self.i];
     }
@@ -2361,7 +2367,7 @@ pub const Parser = struct {
                 break;
             }
             if (self.peek().kind == .ident and !self.peek().quoted and (std.ascii.eqlIgnoreCase(self.peek().text, "primary") or std.ascii.eqlIgnoreCase(self.peek().text, "unique") or
-                std.ascii.eqlIgnoreCase(self.peek().text, "check") or std.ascii.eqlIgnoreCase(self.peek().text, "foreign") or std.ascii.eqlIgnoreCase(self.peek().text, "exclude") or std.ascii.eqlIgnoreCase(self.peek().text, "constraint")))
+                std.ascii.eqlIgnoreCase(self.peek().text, "check") or std.ascii.eqlIgnoreCase(self.peek().text, "foreign") or self.excludeStartsConstraint() or std.ascii.eqlIgnoreCase(self.peek().text, "constraint")))
             {
                 var cname: []const u8 = "";
                 if (self.eatKw("constraint")) cname = try self.expectIdent();
