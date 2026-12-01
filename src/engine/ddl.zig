@@ -2415,32 +2415,68 @@ pub fn execWith(self: *Engine, alloc: std.mem.Allocator, ctes: []const sql.Cte, 
         created.deinit(self.gpa);
     }
     for (ctes) |cte| {
-        const res = try self.execSelect(alloc, cte.select, true);
-        const defs = try alloc.alloc(sql.ColumnDef, res.columns.len);
-        for (res.columns, 0..) |cname, i| {
-            var tn: []const u8 = "text";
-            if (res.rows.len > 0 and i < res.rows[0].len) {
-                tn = switch (res.rows[0][i]) {
-                    .int => "int8",
-                    .float => "float8",
-                    .boolean => "bool",
-                    else => "text",
-                };
+        if (cte.recursive and cte.select.union_all != null) {
+            var base = cte.select.*;
+            base.union_all = null;
+            const first = try self.execSelect(alloc, &base, true);
+            const t = try cteTable(self, alloc, cte, first.columns, first.rows);
+            try self.tempTables().put(cte.name, t);
+            created.append(self.gpa, t) catch {};
+            var seen = std.StringHashMap(void).init(alloc);
+            for (first.rows) |row| try seen.put(try cteRowKey(alloc, row), {});
+            var iter: usize = 0;
+            while (iter < 1000) : (iter += 1) {
+                const next = try self.execSelect(alloc, cte.select.union_all.?, true);
+                var added: usize = 0;
+                for (next.rows) |row| {
+                    const k = try cteRowKey(alloc, row);
+                    const gop = try seen.getOrPut(k);
+                    if (!gop.found_existing) {
+                        added += 1;
+                        try self.insertRow(cte.name, row);
+                    }
+                }
+                if (added == 0) break;
             }
-            defs[i] = .{ .name = cname, .type_name = tn };
+            continue;
         }
-        const t = try Table.create(self.gpa, cte.name, defs);
+        const res = try self.execSelect(alloc, cte.select, true);
+        const t = try cteTable(self, alloc, cte, res.columns, res.rows);
         try self.tempTables().put(cte.name, t);
         created.append(self.gpa, t) catch {};
-        for (res.rows) |row| try self.insertRow(cte.name, row);
     }
-    const res = try self.execSelect(alloc, select, true);
+    var res = try self.execSelect(alloc, select, true);
+    const out_cols = try alloc.alloc([]const u8, res.columns.len);
+    for (res.columns, 0..) |c, i| out_cols[i] = try alloc.dupe(u8, c);
+    res.columns = out_cols;
     for (res.rows) |row| {
         for (row) |*cell| {
             if (cell.* == .text) cell.* = .{ .text = alloc.dupe(u8, cell.text) catch cell.text };
         }
     }
     return res;
+}
+fn cteRowKey(alloc: std.mem.Allocator, row: []const Value) ![]const u8 {
+    var out = std.ArrayList(u8).empty;
+    for (row, 0..) |v, i| {
+        if (i > 0) try out.append(alloc, 0x1f);
+        try out.appendSlice(alloc, try formatValue(alloc, v));
+    }
+    return out.toOwnedSlice(alloc);
+}
+fn cteTable(self: *Engine, alloc: std.mem.Allocator, cte: sql.Cte, cols: []const []const u8, rows: []const []Value) !*Table {
+    const defs = try alloc.alloc(sql.ColumnDef, cols.len);
+    for (cols, 0..) |cname, i| {
+        var tn: []const u8 = "text";
+        for (rows) |row| if (i < row.len and row[i] != .null) {
+            tn = Engine.valueTypeName(row[i]);
+            break;
+        };
+        defs[i] = .{ .name = if (i < cte.cols.len) cte.cols[i] else cname, .type_name = tn };
+    }
+    const t = try Table.create(self.gpa, cte.name, defs);
+    for (rows) |row| _ = try engine_mod.appendStoredRow(self.gpa, t, row);
+    return t;
 }
 pub fn deparseOperand(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, cols: []Column, uuid_ctx: bool) EngineError![]const u8 {
     if (uuid_ctx) {
@@ -3221,7 +3257,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "attstattarget", .type_name = "int" }, .{ .name = "attndims", .type_name = "int" },
         .{ .name = "attlen", .type_name = "int" }, .{ .name = "attalign", .type_name = "text" }, .{ .name = "attbyval", .type_name = "bool" },
         .{ .name = "attcacheoff", .type_name = "int" }, .{ .name = "attoptions", .type_name = "text" }, .{ .name = "attfdwoptions", .type_name = "text" },
-        .{ .name = "atthasmissing", .type_name = "bool" }, .{ .name = "attmissingval", .type_name = "text" },
+        .{ .name = "atthasmissing", .type_name = "bool" }, .{ .name = "attmissingval", .type_name = "text" }, .{ .name = "attacl", .type_name = "text" },
     };
     const defs_attrdef = [_]sql.ColumnDef{ .{ .name = "oid", .type_name = "int" }, .{ .name = "adrelid", .type_name = "int" }, .{ .name = "adnum", .type_name = "int" }, .{ .name = "adbin", .type_name = "text" } };
     const defs_collation = [_]sql.ColumnDef{
@@ -3466,6 +3502,7 @@ pub fn refreshCatalog(self: *Engine) void {
         .{ .name = "pg_range", .defs = &defs_range },
         .{ .name = "pg_conversion", .defs = &defs_conv },
         .{ .name = "pg_seclabel", .defs = &defs_secl },
+        .{ .name = "pg_seclabels", .defs = &defs_secl },
         .{ .name = "pg_shseclabel", .defs = &defs_shsecl },
         .{ .name = "pg_foreign_data_wrapper", .defs = &defs_fdw },
         .{ .name = "pg_foreign_server", .defs = &defs_fsrv },

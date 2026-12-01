@@ -434,7 +434,7 @@ pub const TableConstraint = struct {
     col: []const u8,
 };
 pub const Assignment = struct { col: []const u8, value: *Expr };
-pub const Cte = struct { name: []const u8, select: *Select };
+pub const Cte = struct { name: []const u8, select: *Select, cols: []const []const u8 = &.{}, recursive: bool = false };
 pub const RoleOpts = struct {
     superuser: ?bool = null,
     inherit: ?bool = null,
@@ -2750,18 +2750,22 @@ pub const Parser = struct {
     }
     fn parseWith(self: *Parser) Error!Stmt {
         _ = self.next();
+        const rec = self.eatKw("recursive");
         var ctes = std.ArrayList(Cte).empty;
         defer ctes.deinit(self.alloc);
         while (true) {
             const name = try self.expectIdent();
+            var cols: []const []const u8 = &.{};
             if (self.atSym(.lparen)) {
                 _ = self.next();
-                var depth: usize = 1;
-                while (depth > 0 and self.peek().kind != .eof) {
-                    if (self.atSym(.lparen)) depth += 1;
-                    if (self.atSym(.rparen)) depth -= 1;
-                    _ = self.next();
+                var cl = std.ArrayList([]const u8).empty;
+                defer cl.deinit(self.alloc);
+                while (!self.atSym(.rparen) and self.peek().kind != .eof) {
+                    try cl.append(self.alloc, try self.expectIdent());
+                    if (!self.eatSym(.comma)) break;
                 }
+                try self.expectSym(.rparen);
+                cols = try cl.toOwnedSlice(self.alloc);
             }
             try self.expectKw("as");
             _ = self.eatKw("materialized");
@@ -2769,7 +2773,7 @@ pub const Parser = struct {
             try self.expectSym(.lparen);
             const sub = try self.parseSelect();
             try self.expectSym(.rparen);
-            try ctes.append(self.alloc, .{ .name = name, .select = sub });
+            try ctes.append(self.alloc, .{ .name = name, .select = sub, .cols = cols, .recursive = rec });
             if (!self.eatSym(.comma)) break;
         }
         const main = try self.parseSelect();

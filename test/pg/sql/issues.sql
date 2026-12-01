@@ -67,3 +67,4 @@ select * from json_each('{"a":1}'::json);
 select src.tbloid from unnest('{16402}'::pg_catalog.oid[]) AS src(tbloid);
 select array_to_string(ARRAY(SELECT o FROM unnest(ARRAY[1,2]) o), ',');
 select (json_each('{"a":1}')).key, (json_each('{"a":1}')).value;
+with recursive issue_cte(n) as (select 1 union all select n+1 from issue_cte where n < 5) select * from issue_cte;
