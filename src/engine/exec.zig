@@ -164,6 +164,26 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
         }
         return .{ .text = try alloc.dupe(u8, s[begin..end]) };
     }
+    if (std.ascii.eqlIgnoreCase(name, "replace")) {
+        if (args.len < 3 or args[0].isNull() or args[1].isNull() or args[2].isNull()) return .null;
+        const src = try formatValue(alloc, args[0]);
+        const from = try formatValue(alloc, args[1]);
+        const to = try formatValue(alloc, args[2]);
+        if (from.len == 0) return .{ .text = try alloc.dupe(u8, src) };
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(alloc);
+        var i: usize = 0;
+        while (i < src.len) {
+            if (i + from.len <= src.len and std.mem.eql(u8, src[i .. i + from.len], from)) {
+                try out.appendSlice(alloc, to);
+                i += from.len;
+            } else {
+                try out.append(alloc, src[i]);
+                i += 1;
+            }
+        }
+        return .{ .text = try out.toOwnedSlice(alloc) };
+    }
     if (std.ascii.eqlIgnoreCase(name, "concat")) {
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(alloc);
