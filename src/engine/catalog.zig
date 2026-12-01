@@ -2128,7 +2128,8 @@ pub fn execAlterColumnDefault(self: *Engine, alloc: std.mem.Allocator, a: anytyp
         } else {
             const v = try self.eval(alloc, e0, null, &.{}, null);
             t.cols[ci].serial = false;
-            t.cols[ci].default_text = engine_mod.Engine.sqlLiteral(alloc, v) catch "";
+            const lit = engine_mod.Engine.sqlLiteral(alloc, v) catch "";
+            t.cols[ci].default_text = t.arena.allocator().dupe(u8, lit) catch lit;
         }
     } else {
         t.cols[ci].serial = false;
