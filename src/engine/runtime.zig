@@ -1815,7 +1815,19 @@ pub fn replayWal(self: *Engine, io: std.Io, gpa: std.mem.Allocator) !usize {
     const stmts = try w.committed(gpa, bytes);
     defer gpa.free(stmts);
     var n: usize = 0;
+    var seen_alter = std.StringHashMap(void).init(gpa);
+    defer {
+        var ait = seen_alter.keyIterator();
+        while (ait.next()) |k| gpa.free(k.*);
+        seen_alter.deinit();
+    }
     for (stmts) |text| {
+        const tt = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.startsWithIgnoreCase(tt, "ALTER ")) {
+            if (seen_alter.contains(tt)) continue;
+            const k = gpa.dupe(u8, tt) catch "";
+            seen_alter.put(k, {}) catch gpa.free(k);
+        }
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
