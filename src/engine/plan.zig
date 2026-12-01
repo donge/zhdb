@@ -790,6 +790,15 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                     gop.value_ptr.* += 1;
                     vals.append(gpa, x) catch {};
                 },
+                .boolean => |x| {
+                    const xi: i64 = if (x) 1 else 0;
+                    st.min = @min(st.min, xi);
+                    st.max = @max(st.max, xi);
+                    const gop = seen.getOrPut(xi) catch continue;
+                    if (!gop.found_existing) gop.value_ptr.* = 0;
+                    gop.value_ptr.* += 1;
+                    vals.append(gpa, xi) catch {};
+                },
                 .float => |x| {
                     if (std.math.isNan(x)) continue;
                     const k = f64Key(x);
@@ -826,7 +835,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
             .int, .boolean, .float => true,
             else => false,
         };
-        if (is_int and sampled >= 64) {
+        if (is_int and vals.items.len >= 64) {
             const total: f64 = @floatFromInt(sampled);
             var entries = std.ArrayList(McvEntry).empty;
             defer entries.deinit(gpa);
@@ -853,6 +862,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                 } else |_| {}
             }
             std.mem.sort(i64, vals.items, {}, std.sort.asc(i64));
+            const nv = vals.items.len;
             const B: usize = 32;
             var bounds = std.ArrayList(i64).empty;
             defer bounds.deinit(gpa);
@@ -860,7 +870,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
             defer bpos.deinit(gpa);
             var bi: usize = 0;
             while (bi <= B) : (bi += 1) {
-                const idx = @min((bi * sampled) / B, sampled - 1);
+                const idx = @min((bi * nv) / B, nv - 1);
                 bounds.append(gpa, vals.items[idx]) catch {};
                 bpos.append(gpa, idx) catch {};
             }
@@ -869,7 +879,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                     const last = bounds.items[bounds.items.len - 1];
                     if (last <= st.max) {
                         bounds.append(gpa, st.max + 1) catch {};
-                        bpos.append(gpa, sampled - 1) catch {};
+                        bpos.append(gpa, nv - 1) catch {};
                     }
                 }
                 if (gpa.alloc(i64, bounds.items.len)) |h| {
@@ -884,7 +894,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                         var bj: usize = 0;
                         while (bj < nb) : (bj += 1) {
                             const lo2 = bpos.items[bj];
-                            const hi2 = @min(bpos.items[bj + 1] + 1, sampled);
+                            const hi2 = @min(bpos.items[bj + 1] + 1, nv);
                             var distinct: u32 = 0;
                             if (hi2 > lo2) {
                                 distinct = 1;
@@ -896,7 +906,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                             hndv[bj] = distinct;
                             if (hlo != null and hhi != null) {
                                 hlo.?[bj] = vals.items[lo2];
-                                hhi.?[bj] = vals.items[@min(hi2 - 1, sampled - 1)];
+                                hhi.?[bj] = vals.items[@min(hi2 - 1, nv - 1)];
                             }
                         }
                         st.hist_ndv = hndv;
