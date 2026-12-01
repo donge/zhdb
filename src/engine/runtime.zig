@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
 const engine_mod = @import("../engine.zig");
 const Engine = engine_mod.Engine;
 const sql = @import("../sql.zig");
@@ -1821,6 +1823,7 @@ pub fn replayWal(self: *Engine, io: std.Io, gpa: std.mem.Allocator) !usize {
         const stmt = parser.parseStatement() catch continue;
         _ = self.exec(a, stmt) catch continue;
         n += 1;
+        if (comptime builtin.os.tag == .macos) { if (n % 32 == 0) _ = malloc_zone_pressure_relief(null, 0); }
     }
     w.buf.clearRetainingCapacity();
     var pos: usize = 0;
