@@ -24,6 +24,17 @@ CREATE TABLE jn (k INT, v TEXT);
 INSERT INTO jn VALUES (NULL, 'null-key'), (1, 'one');
 SELECT jl.id, jn.v FROM jl JOIN jn ON jl.id = jn.k ORDER BY jl.id;
 
+-- NULL values on non-key columns must survive the join (not become '' / 0).
+SELECT 'null-values' AS section;
+CREATE TABLE jnv (id INT, pad TEXT, n INT);
+CREATE TABLE jnw (id INT);
+INSERT INTO jnv VALUES (1, NULL, NULL), (2, 'x', 7);
+INSERT INTO jnw VALUES (1), (2);
+SELECT jnv.id, jnv.pad, jnv.n FROM jnv JOIN jnw ON jnv.id = jnw.id ORDER BY jnv.id;
+SELECT jnw.id, jnv.pad, jnv.n FROM jnw LEFT JOIN jnv ON jnv.id = jnw.id WHERE jnw.id = 1;
+DROP TABLE jnw;
+DROP TABLE jnv;
+
 DROP TABLE jn;
 DROP TABLE jr;
 DROP TABLE jl;

@@ -217,7 +217,7 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
             @memcpy(c.joined[0..c.ft.cols.len], frow);
             var o3: usize = c.ft.cols.len;
             for (c.dims, 0..) |d2, di| {
-                @memcpy(c.joined[o3 .. o3 + d2.table.cols.len], d2.table.rows.items[c.pick[di]]);
+                for (0..d2.table.cols.len) |ci| c.joined[o3 + ci] = engine_mod.cellValueFromRow(d2.table, ci, c.pick[di]);
                 o3 += d2.table.cols.len;
             }
             if (c.where) |w| {
@@ -285,8 +285,10 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
         .where = sel.where,
     };
     var ctx = ctx0;
-    for (ft.rows.items, 0..) |frow, fri| {
+    for (ft.rows.items, 0..) |_, fri| {
         if (isRowDeleted(ft, fri) or !self.visibleRow(ft, fri)) continue;
+        const frow = try materializeRow(alloc, ft, fri);
+        defer alloc.free(frow);
         try ctx.rec(0, frow);
     }
     if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] fused-stream-aggregate dims={d} groups={d}\n", .{ dims.items.len, groups.items.len });
@@ -3775,9 +3777,8 @@ pub fn joinAggregate(
         const k = try formatValue(alloc, lrow[lcol]);
         const list = map.get(k) orelse continue;
         for (list.items) |ri| {
-            const rrow = rt.rows.items[ri];
-            @memcpy(joined[0..lt.cols.len], lrow);
-            @memcpy(joined[lt.cols.len..], rrow);
+            for (0..lt.cols.len) |ci| joined[ci] = engine_mod.cellValueFromRow(lt, ci, lri);
+            for (0..rt.cols.len) |ci| joined[lt.cols.len + ci] = engine_mod.cellValueFromRow(rt, ci, ri);
             keybuf.clearRetainingCapacity();
             for (key_cols, 0..) |kc, i| {
                 if (i > 0) try keybuf.append(alloc, 0x1f);
@@ -3965,11 +3966,7 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                 for (rids.items) |ri| {
                     if (ri >= rt.rows.items.len or rt.rows.items[ri].len != rt.cols.len) continue;
                     matched = true;
-                    const rrow = rt.rows.items[ri];
-                    const row = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);
-                    @memcpy(row[0..lt.cols.len], lrow);
-                    @memcpy(row[lt.cols.len..], rrow);
-                    try out_rows.append(self.gpa, row);
+                    try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, ri));
                 }
             }
         } else {
@@ -3989,13 +3986,10 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                 };
                 if (!keep) continue;
                 matched = true;
-                const row = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);
-                @memcpy(row[0..lt.cols.len], lrow);
-                @memcpy(row[lt.cols.len..], rrow);
-                try out_rows.append(self.gpa, row);
+                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, rri));
             }
         }
-        if (!matched and j.left) try emitOuterNulls(self.gpa, &out_rows, lt, rt, lrow, null);
+        if (!matched and j.left) try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, null));
     }
     const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{engine_mod.tls_join_seq});
     engine_mod.tls_join_seq += 1;
@@ -4013,6 +4007,7 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         tmp.cols[lt.cols.len + i].table_name = if (rt.cols[i].table_name.len > 0) rt.cols[i].table_name else j.table;
     }
     tmp.rows = out_rows;
+    engine_mod.syncNullsFromRows(self.gpa, tmp);
     try self.tempTables().put(name, tmp);
     defer {
         _ = self.tempTables().remove(name);

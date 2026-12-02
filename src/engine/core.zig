@@ -186,6 +186,32 @@ pub fn ctIdOf(t: *const Table, ri: usize) u32 {
     return @intCast(ri);
 }
 
+/// Builds one output row for a join. The per-column null bitmap is the source of
+/// truth for NULLs, so raw row cells (typed sentinels such as "" or 0) must be
+/// converted to `.null` here; copying rows verbatim silently turns NULL into an
+/// empty string / zero after a join. Either side may be null for outer rows.
+pub fn joinRow(gpa: std.mem.Allocator, lt: *Table, lri: ?usize, rt: *Table, rri: ?usize) ![]Value {
+    const row = try gpa.alloc(Value, lt.cols.len + rt.cols.len);
+    var ci: usize = 0;
+    while (ci < lt.cols.len) : (ci += 1) {
+        row[ci] = if (lri) |ri| cellValueFromRow(lt, ci, ri) else .null;
+    }
+    while (ci < row.len) : (ci += 1) {
+        row[ci] = if (rri) |ri| cellValueFromRow(rt, ci - lt.cols.len, ri) else .null;
+    }
+    return row;
+}
+
+/// Mirrors `.null` cells back into a table's null bitmap after rows were built
+/// from another source (join temp tables), matching dml's insert bookkeeping.
+pub fn syncNullsFromRows(gpa: std.mem.Allocator, t: *Table) void {
+    for (t.rows.items, 0..) |row, ri| {
+        for (row, 0..) |v, ci| {
+            if (v == .null) tableSetNull(gpa, t, ci, ri, true) catch {};
+        }
+    }
+}
+
 pub fn ensureVersionArrays(gpa: std.mem.Allocator, t: *Table) !void {
     const n = t.rows.items.len;
     if (t.ctid.items.len < n) {

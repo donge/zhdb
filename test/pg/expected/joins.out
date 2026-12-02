@@ -20,3 +20,7 @@ cross
 3	3
 null-key
 1	one
+null-values
+1	\N	\N
+2	x	7
+1	\N	\N

@@ -1286,14 +1286,11 @@ pub fn execCrossJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     self.ensureRowsMaterialized(lname);
     self.ensureRowsMaterialized(j.table);
     var out_rows = std.ArrayList([]Value).empty;
-    for (lt.rows.items, 0..) |lrow, lri| {
+    for (lt.rows.items, 0..) |_, lri| {
         if (isRowDeleted(lt, lri) or !self.visibleRow(lt, lri)) continue;
-        for (rt.rows.items, 0..) |rrow, rri| {
+        for (rt.rows.items, 0..) |_, rri| {
             if (isRowDeleted(rt, rri) or !self.visibleRow(rt, rri)) continue;
-            const row = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);
-            @memcpy(row[0..lt.cols.len], lrow);
-            @memcpy(row[lt.cols.len..], rrow);
-            try out_rows.append(self.gpa, row);
+            try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, rri));
         }
     }
     const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{engine_mod.tls_join_seq});
@@ -1311,6 +1308,7 @@ pub fn execCrossJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         tmp.cols[lt.cols.len + i].table_name = if (rt.cols[i].table_name.len > 0) rt.cols[i].table_name else j.table;
     }
     tmp.rows = out_rows;
+    engine_mod.syncNullsFromRows(self.gpa, tmp);
     try self.tempTables().put(name, tmp);
     self.buildColumnar(name) catch {};
     defer self.dropJoinTemp(name);
@@ -1625,10 +1623,7 @@ pub fn execJoinImpl(
                 if (engine_mod.tableIsNull(rt, rcol, rri)) continue;
                 if (!Value.eql(lrow[lcol], rrow[rcol])) continue;
                 if (!try self.extraRowOk(alloc, extra_plan, lrow, rrow, combined)) continue;
-                const row = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);
-                @memcpy(row[0..lt.cols.len], lrow);
-                @memcpy(row[lt.cols.len..], rrow);
-                try out_rows.append(self.gpa, row);
+                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, rri));
             }
         }
     } else if (std.c.getenv("ZHDB_EXPLAIN") != null) {
@@ -1639,8 +1634,9 @@ pub fn execJoinImpl(
     if (!nl_done) {
         if (j.left or j.right) {
             for (null_probe.items) |pi| {
-                const prow = probe_t.rows.items[pi];
-                try Engine.emitOuterNulls(self.gpa, &out_rows, lt, rt, if (build_left) null else prow, if (build_left) prow else null);
+                const lri_j: ?usize = if (build_left) null else @as(usize, pi);
+                const rri_j: ?usize = if (build_left) @as(usize, pi) else null;
+                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
             }
         }
         var build_idx: ?*columnar.KeyIndex = null;
@@ -1670,7 +1666,11 @@ pub fn execJoinImpl(
                 if (!self.visibleRow(probe_t, pri)) continue;
                 const kv = if (engine_mod.tableIsNull(probe_t, probe_col, pri)) Value.null else prow[probe_col];
                 if (kv == .null) {
-                    if (j.left or j.right) try Engine.emitOuterNulls(self.gpa, &out_rows, lt, rt, if (build_left) null else prow, if (build_left) prow else null);
+                    if (j.left or j.right) {
+                        const lri_j: ?usize = if (build_left) null else pri;
+                        const rri_j: ?usize = if (build_left) pri else null;
+                        try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                    }
                     continue;
                 }
                 var matched = false;
@@ -1686,16 +1686,20 @@ pub fn execJoinImpl(
                         const rrow = if (build_left) prow else build_t.rows.items[bi];
                         if (!try self.extraRowOk(alloc, extra_plan, lrow, rrow, combined)) continue;
                         matched = true;
-                        const row = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);
-                        @memcpy(row[0..lt.cols.len], lrow);
-                        @memcpy(row[lt.cols.len..], rrow);
+                        const lri_j: usize = if (build_left) @as(usize, bi) else pri;
+                        const rri_j: usize = if (build_left) pri else @as(usize, bi);
+                        const row = try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j);
                         if (preserve) {
                             try ord_pairs.append(self.gpa, .{ .i = @intCast(pri), .row = row });
                         } else try out_rows.append(self.gpa, row);
                         if (is_full) build_matched[bi] = true;
                     }
                 }
-                if (!matched and (j.left or j.right)) try Engine.emitOuterNulls(self.gpa, &out_rows, lt, rt, if (build_left) null else prow, if (build_left) prow else null);
+                if (!matched and (j.left or j.right)) {
+                    const lri_j: ?usize = if (build_left) null else pri;
+                    const rri_j: ?usize = if (build_left) pri else null;
+                    try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                }
             }
         } else {
             const Buckets = std.StringHashMap(std.ArrayList(u32));
@@ -1721,16 +1725,20 @@ pub fn execJoinImpl(
                             const rrow = if (build_left) prow else build_t.rows.items[bi];
                             if (!try self.extraRowOk(alloc, extra_plan, lrow, rrow, combined)) continue;
                             matched = true;
-                            const row = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);
-                            @memcpy(row[0..lt.cols.len], lrow);
-                            @memcpy(row[lt.cols.len..], rrow);
+                            const lri_j: usize = if (build_left) @as(usize, bi) else pi;
+                            const rri_j: usize = if (build_left) pi else @as(usize, bi);
+                            const row = try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j);
                             if (preserve) {
                                 try ord_pairs.append(self.gpa, .{ .i = pi, .row = row });
                             } else try out_rows.append(self.gpa, row);
                             if (is_full) build_matched[bi] = true;
                         }
                     }
-                    if (!matched and (j.left or j.right)) try Engine.emitOuterNulls(self.gpa, &out_rows, lt, rt, if (build_left) null else prow, if (build_left) prow else null);
+                    if (!matched and (j.left or j.right)) {
+                        const lri_j: ?usize = if (build_left) null else @as(usize, pi);
+                        const rri_j: ?usize = if (build_left) @as(usize, pi) else null;
+                        try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                    }
                 }
                 var it = map.valueIterator();
                 while (it.next()) |v| v.deinit(self.gpa);
@@ -1745,7 +1753,9 @@ pub fn execJoinImpl(
                 if (build_filter) |f| {
                     if (!engine_mod.truthy(try self.eval(alloc, f, brow, build_t.cols, null))) continue;
                 }
-                try Engine.emitOuterNulls(self.gpa, &out_rows, lt, rt, if (build_left) brow else null, if (build_left) null else brow);
+                const lri_j: ?usize = if (build_left) @as(usize, bi) else null;
+                const rri_j: ?usize = if (build_left) null else @as(usize, bi);
+                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
             }
         }
     }
@@ -1800,6 +1810,7 @@ pub fn execJoinImpl(
         tmp.cols[lt.cols.len + i].table_name = if (rt.cols[oi].table_name.len > 0) rt.cols[oi].table_name else j.table;
     }
     tmp.rows = out_rows;
+    engine_mod.syncNullsFromRows(self.gpa, tmp);
     self.computeTempStats(tmp);
     try self.tempTables().put(name, tmp);
     self.buildColumnar(name) catch {};
