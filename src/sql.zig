@@ -4510,6 +4510,7 @@ pub const Parser = struct {
                 if (self.atSym(.comma)) sel.extra_from = try self.parseExtraItems();
                 var left_join = false;
                 var right_join = false;
+                var cross_join = false;
                 if (self.eatKw("left")) {
                     left_join = true;
                     _ = self.eatKw("outer");
@@ -4520,6 +4521,8 @@ pub const Parser = struct {
                     left_join = true;
                     right_join = true;
                     _ = self.eatKw("outer");
+                } else if (self.eatKw("cross")) {
+                    cross_join = true;
                 } else {
                     _ = self.eatKw("inner");
                 }
@@ -4557,7 +4560,13 @@ pub const Parser = struct {
                     }
                     var on: *Expr = undefined;
                     var using_cols: []const []const u8 = &.{};
-                    if (self.eatKw("using")) {
+                    if (cross_join) {
+                        // CROSS JOIN has no ON/USING clause; the executor
+                        // materializes the cartesian product for it.
+                        on = try self.alloc.create(Expr);
+                        on.* = .{ .call = .{ .name = "true", .args = &.{}, .distinct = false, .star = false } };
+                        sel.join = .{ .table = jt, .on = on, .left = false, .right = false, .cross = true, .alias = jalias, .subquery = jsub, .alias_cols = jacols };
+                    } else if (self.eatKw("using")) {
                         try self.expectSym(.lparen);
                         var uc = std.ArrayList([]const u8).empty;
                         defer uc.deinit(self.alloc);
@@ -4604,6 +4613,7 @@ pub const Parser = struct {
                     while (true) {
                         var l2 = false;
                         var r2 = false;
+                        var c2 = false;
                         if (self.eatKw("left")) {
                             l2 = true;
                             _ = self.eatKw("outer");
@@ -4614,6 +4624,8 @@ pub const Parser = struct {
                             l2 = true;
                             r2 = true;
                             _ = self.eatKw("outer");
+                        } else if (self.eatKw("cross")) {
+                            c2 = true;
                         } else {
                             _ = self.eatKw("inner");
                         }
@@ -4649,14 +4661,19 @@ pub const Parser = struct {
                             try self.expectSym(.rparen);
                             jacols2 = try ac2.toOwnedSlice(self.alloc);
                         }
-                        try self.expectKw("on");
-                        const on2 = try self.parseExpr();
-                        const cj2 = try self.splitOnConjuncts(on2);
-                        try extra.append(self.alloc, .{ .table = jt2, .on = cj2[0], .extra_eqs = cj2[1..], .left = l2, .right = r2, .alias = jailas2, .subquery = jsub2, .alias_cols = jacols2 });
+                        if (c2) {
+                            const on2 = try self.alloc.create(Expr);
+                            on2.* = .{ .call = .{ .name = "true", .args = &.{}, .distinct = false, .star = false } };
+                            try extra.append(self.alloc, .{ .table = jt2, .on = on2, .left = false, .right = false, .cross = true, .alias = jailas2, .subquery = jsub2, .alias_cols = jacols2 });
+                        } else {
+                            try self.expectKw("on");
+                            const on2 = try self.parseExpr();
+                            const cj2 = try self.splitOnConjuncts(on2);
+                            try extra.append(self.alloc, .{ .table = jt2, .on = cj2[0], .extra_eqs = cj2[1..], .left = l2, .right = r2, .alias = jailas2, .subquery = jsub2, .alias_cols = jacols2 });
+                        }
                     }
                     if (extra.items.len > 0) sel.more_joins = try extra.toOwnedSlice(self.alloc);
                 }
-                while (self.peek().kind == .ident and !isClauseKeyword(self.peek().text)) _ = self.next();
             }
         }
         if (self.eatKw("where")) sel.where = try self.parseExpr();

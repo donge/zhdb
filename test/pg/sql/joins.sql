@@ -18,6 +18,7 @@ SELECT jl.id, jl.v, jr.w FROM jl FULL JOIN jr ON jl.id = jr.id ORDER BY jl.id, j
 
 SELECT 'cross' AS section;
 SELECT jl.id, jr.id FROM jl CROSS JOIN jr WHERE jl.id = 1 AND jr.id <= 2 ORDER BY jr.id;
+SELECT count(*) FROM jl CROSS JOIN jr;
 
 SELECT 'null-key' AS section;
 CREATE TABLE jn (k INT, v TEXT);

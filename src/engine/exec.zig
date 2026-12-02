@@ -3344,7 +3344,13 @@ pub fn execSelect(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, app
         try self.expandUsingStar(alloc, sel);
     }
     if (sel.join) |j| {
-        if (sel.more_joins.len > 0) return self.execJoinChain(alloc, sel, j);
+        if (sel.more_joins.len > 0) {
+            // The chain executor assumes equi-join predicates; a cartesian
+            // step mixed with other joins is not supported yet.
+            if (j.cross) return error.UnsupportedJoin;
+            for (sel.more_joins) |mj| if (mj.cross) return error.UnsupportedJoin;
+            return self.execJoinChain(alloc, sel, j);
+        }
         return self.execJoin(alloc, sel, j);
     }
     if (sel.union_all) |right| {
