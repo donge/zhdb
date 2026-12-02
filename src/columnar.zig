@@ -127,7 +127,7 @@ const nl = a.alloc(u32, newcap) catch return false; @memcpy(nl[0..rl.len], rl); 
 .int => |x| x, .boolean => |b| if (b) 1 else 0, .float => |f| @intFromFloat(f), else => 0, }, .ints8 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), -128, 127)), .ints16 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), -32768, 32767)),
 .ints32 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), std.math.minInt(i32), std.math.maxInt(i32))), .floats => |arr| arr[ri] = switch (v) { .float => |f| f, .int => |x| @floatFromInt(x),
 else => 0, }, .strs => |*sd| { const text: []const u8 = switch (v) { .text => |t| t, else => "", }; if (self.dict_load.len > ci) { if (self.dict_load[ci]) |*dl| { dl.ids[ri] = dl.intern(text) catch return false; continue;
-} } if (!sd.patchAtOwner(a, self.heap, ri, text, self.row_cap)) return false; if (self.enc[ci]) |*e| { if (e.ids.len < self.row_cap) { const ni = a.alloc(u32, self.row_cap) catch return false;
+} } if (!sd.patchAtOwner(self.arena.allocator(), self.heap, ri, text, self.row_cap)) return false; if (self.enc[ci]) |*e| { if (e.ids.len < self.row_cap) { const ni = a.alloc(u32, self.row_cap) catch return false;
 @memcpy(ni[0..e.ids.len], e.ids); e.ids = ni; } if (self.encMapFor(a, ci)) |m| { const gop = m.getOrPut(text) catch return false; if (!gop.found_existing) { gop.value_ptr.* = @intCast(e.first.len);
 const nf = a.alloc(u32, e.first.len + 1) catch return false; @memcpy(nf[0..e.first.len], e.first); nf[e.first.len] = @intCast(ri); e.first = nf; if (e.rank.len > 0) { const dim = e.first.len;
 const new_id = dim - 1; var pos: u32 = 0; for (0..new_id) |id| { const prev = self.data[ci].strs.at(e.first[id]); if (std.mem.order(u8, prev, text) == .lt) pos += 1; } const nr = a.alloc(u32, dim) catch return false;
@@ -149,7 +149,7 @@ if (self.stats[ci].?.len > nb) { const st = self.stats[ci].?; self.stats[ci] = s
 if (ri >= self.nrows or ci >= self.data.len) return false; if (self.data[ci].isInt() and self.data[ci].i64Slice() == null) { if (!self.widenIntColumn(a, ci)) return false; } switch (self.data[ci]) {
 .ints => |arr| arr[ri] = switch (v) { .int => |x| x, .boolean => |b| if (b) 1 else 0, .float => |f| @intFromFloat(f), else => 0, }, .ints8, .ints16, .ints32 => { if (!self.widenIntColumn(a, ci)) return false;
 self.data[ci].ints[ri] = intOf(v); }, .floats => |arr| arr[ri] = switch (v) { .float => |f| f, .int => |x| @floatFromInt(x), else => 0, }, .strs => |*sd| { const txt: []const u8 = switch (v) {
-.text => |t| t, else => "", }; if (!sd.patchAtOwner(a, self.heap, ri, txt, self.nrows)) return false; self.enc[ci] = null; }, } if (ci < self.valid.len) { if (self.valid[ci] == null and v == .null) {
+.text => |t| t, else => "", }; if (!sd.patchAtOwner(self.arena.allocator(), self.heap, ri, txt, self.nrows)) return false; self.enc[ci] = null; }, } if (ci < self.valid.len) { if (self.valid[ci] == null and v == .null) {
 const words = (self.nrows + 7) / 8; const bits = a.alloc(u8, words) catch return false; @memset(bits, 0xff); bits[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8)); self.valid[ci] = bits;
 } if (self.valid[ci]) |bits| { if (v == .null) { bits[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8)); } else { bits[ri / 8] |= @as(u8, 1) << @intCast(ri % 8); } } } self.refreshBlockStats(ci, ri); return true;
 } pub fn applyDeltas(self: *Table, a: std.mem.Allocator, bytes: []const u8) !usize { var pos: usize = 0; var applied: usize = 0; while (pos + 12 <= bytes.len) { if (!std.mem.eql(u8, bytes[pos .. pos + 4], delta_magic)) break; pos += 4;
@@ -170,7 +170,7 @@ if (ri >= self.nrows) return false; const a = self.arena.allocator(); for (self.
 .ints => |arr| arr[ri] = switch (v) { .int => |x| x, .boolean => |b| if (b) 1 else 0, .float => |f| @intFromFloat(f), else => 0, }, .ints8 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), -128, 127)),
 .ints16 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), -32768, 32767)), .ints32 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), std.math.minInt(i32), std.math.maxInt(i32))),
 .floats => |arr| arr[ri] = switch (v) { .float => |f| f, .int => |x| @floatFromInt(x), else => 0, }, .strs => |*sd| { const text: []const u8 = switch (v) { .text => |t| t, else => "",
-}; if (!sd.patchAtOwner(a, self.heap, ri, text, self.nrows)) return false; self.enc[ci] = null; }, } if (ci < self.valid.len) { const words = (self.nrows + 7) / 8; if (self.valid[ci] == null and v == .null) {
+}; if (!sd.patchAtOwner(self.arena.allocator(), self.heap, ri, text, self.nrows)) return false; self.enc[ci] = null; }, } if (ci < self.valid.len) { const words = (self.nrows + 7) / 8; if (self.valid[ci] == null and v == .null) {
 const bits = a.alloc(u8, words) catch return false; @memset(bits, 0xff); self.valid[ci] = bits; } if (self.valid[ci]) |bits| { if (bits.len < words) { const nb = a.alloc(u8, words) catch return false;
 @memset(nb, 0xff); @memcpy(nb[0..bits.len], bits); self.valid[ci] = nb; } const dst = self.valid[ci].?; if (v == .null) { dst[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8)); } else {
 dst[ri / 8] |= @as(u8, 1) << @intCast(ri % 8); } } } } return true; } pub fn refreshBlockStats(self: *Table, ci: usize, ri: usize) void { if (!self.data[ci].isInt()) return; if (ci >= self.stats.len) return;
@@ -1299,4 +1299,4 @@ try std.testing.expectEqualStrings("de", L.data[0].strs.at(1)); } test "string p
 const r0 = try alloc.alloc(Value, 1); defer alloc.free(r0); r0[0] = .{ .text = "alpha" }; const r1 = try alloc.alloc(Value, 1); defer alloc.free(r1); r1[0] = .{ .text = "beta" }; rows[0] = r0;
 rows[1] = r1; const cols = [_]Column{.{ .name = "s", .kind = .str }}; const t = try Table.build(alloc, &cols, &rows); defer t.destroy(alloc); try std.testing.expectEqualStrings("alpha", t.data[0].strs.at(0));
 const v = [_]Value{.{ .text = "patched-alpha" }}; try std.testing.expect(t.patchRow(0, &v)); try std.testing.expectEqualStrings("patched-alpha", t.data[0].strs.at(0)); try std.testing.expectEqualStrings("beta", t.data[0].strs.at(1));
-try std.testing.expect(t.data[0].strs.patched_owner != null); }
+try std.testing.expect(t.data[0].strs.patched_owner == null); try std.testing.expect(t.data[0].strs.patched.len > 0); }
