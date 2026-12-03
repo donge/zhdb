@@ -33,6 +33,12 @@ git clone --depth 1 --branch v3.5.0 \
 make -C /tmp/rayforce-src release -j8
 RAYFORCE_BIN=/tmp/rayforce-src/rayforce \
     zhdb/tests/rayforce_43_10m.sh 8 3
+
+# single-core and default-width variants used in the table
+RAYFORCE_BIN=/tmp/rayforce-src/rayforce \
+    zhdb/tests/rayforce_43_10m.sh 1 3
+RAYFORCE_BIN=/tmp/rayforce-src/rayforce \
+    zhdb/tests/rayforce_43_10m.sh 10 3
 ```
 
 The Rayforce script converts the shared TSV to a 25-column CSV
