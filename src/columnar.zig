@@ -369,7 +369,7 @@ for (old[0..n], 0..) |v, i| out[i] = @intCast(v); self.data[ci] = .{ .ints32 = o
 if (self.data[ci].i64Slice() != null) return true; const n = self.nrows; const out = a.alloc(i64, n) catch return false; for (0..n) |i| out[i] = self.data[ci].intAt(i); self.data[ci] = .{ .ints = out };
 return true; } pub fn intsView(self: *const Table, alloc: std.mem.Allocator, ci: usize) ![]const i64 { if (self.data[ci].i64Slice()) |a| return a; const n = self.nrows; const out = try alloc.alloc(i64, n);
 for (0..n) |i| out[i] = self.data[ci].intAt(i); return out; } pub inline fn keyAt(self: *Table, ci: usize, ri: usize) i64 { if (self.enc[ci]) |e| return e.ids[ri]; return self.data[ci].intAt(ri);
-} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = self.dropPatches(); self.arena.deinit(); gpa.destroy(self); } pub fn find(self: *const Table, name: []const u8) ?usize {
+} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = gpa; _ = self.dropPatches(); self.arena.deinit(); self.heap.destroy(self); } pub fn find(self: *const Table, name: []const u8) ?usize {
 for (self.cols, 0..) |c, i| { if (std.ascii.eqlIgnoreCase(c.name, name)) return i; if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| { if (std.ascii.eqlIgnoreCase(c.name, name[dot + 1 ..])) return i;
 } } return null; } }; fn asInt(v: Value) i64 { return switch (v) { .int => |x| x, .uint => |x| if (x > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(x), .float => |f| @intFromFloat(f),
 .boolean => |b| @intFromBool(b), .text => |s| std.fmt.parseInt(i64, s, 10) catch 0, .null => 0, }; } fn asFloat(v: Value) f64 { return switch (v) { .float => |f| f, .int => |x| @floatFromInt(x),

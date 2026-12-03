@@ -11,6 +11,9 @@ const storage = @import("storage.zig");
 const tls_mod = @import("tls");
 const lockmgr = @import("lockmgr");
 const mutex_alloc = @import("mutex_alloc");
+const text_mod = @import("text");
+const datetime = @import("datetime");
+const mmap_alloc = @import("mmap_alloc");
 const Value = @import("value").Value;
 const usage =
     \\zhdb - a PostgreSQL-wire-compatible SQL engine written in Zig 0.17
@@ -40,6 +43,8 @@ pub fn main(init: std.process.Init) !void {
         try stdout.writeStreamingAll(io, usage);
         return;
     };
+    var load_mm: ?*mmap_alloc.MmapAlloc = null;
+    defer if (load_mm) |m| m.deinit();
     var engine = engine_mod.Engine.init(engine_gpa);
     engine.io = io;
     defer engine.deinit();
@@ -60,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.startsWith(u8, a, "--db=")) db_path = a["--db=".len..];
             if (std.mem.startsWith(u8, a, "--wal=")) wal_path = a["--wal=".len..];
             if (std.mem.startsWith(u8, a, "--password=")) password = a["--password=".len..];
-            if (std.mem.startsWith(u8, a, "--mem-budget=")) mem_budget = parseSize(a["--mem-budget=".len..]) catch std.math.maxInt(u64);
+            if (std.mem.startsWith(u8, a, "--mem-budget=")) mem_budget = text_mod.parseSize(a["--mem-budget=".len..]) catch std.math.maxInt(u64);
             if (std.mem.eql(u8, a, "--tls")) use_tls = true;
             if (std.mem.eql(u8, a, "--scram-sha-256")) use_scram = true;
             if (std.mem.eql(u8, a, "--writeback")) writeback = true;
@@ -141,12 +146,21 @@ pub fn main(init: std.process.Init) !void {
             try stdout.writeStreamingAll(io, usage);
             return;
         };
+        var load_gpa = gpa;
+        if (std.c.getenv("ZHDB_MMAP_LOAD")) |size_text| {
+            const dir = std.fs.path.dirname(dst) orelse ".";
+            const stamp = std.Io.Clock.now(.awake, io).nanoseconds;
+            const tmp_path = try std.fmt.allocPrint(gpa, "{s}/.zhdb-load-{d}.mmap", .{ dir, stamp });
+            const mmap_size = text_mod.parseSize(std.mem.span(size_text)) catch (64 << 30);
+            load_mm = try mmap_alloc.MmapAlloc.init(io, tmp_path, mmap_size);
+            load_gpa = load_mm.?.allocator();
+        }
         if (std.c.getenv("ZHDB_COL_LOAD") != null) {
-            try loadFileColumnar(&engine, io, gpa, src);
+            try loadFileColumnar(&engine, io, load_gpa, src);
         } else {
             try loadFile(&engine, io, gpa, src);
         }
-        try saveSnapshot(&engine, io, gpa, "hits", dst);
+        try saveSnapshot(&engine, io, load_gpa, "hits", dst);
     } else if (std.mem.eql(u8, cmd, "bench")) {
         var repeat: usize = 1;
         var load_path: ?[]const u8 = null;
@@ -161,7 +175,7 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.startsWith(u8, a, "--db=")) {
                 db_path = a["--db=".len..];
             } else if (std.mem.startsWith(u8, a, "--mem-budget=")) {
-                mem_budget = parseSize(a["--mem-budget=".len..]) catch std.math.maxInt(u64);
+                mem_budget = text_mod.parseSize(a["--mem-budget=".len..]) catch std.math.maxInt(u64);
             } else {
                 path = a;
             }
@@ -1002,28 +1016,6 @@ fn parseSchemaDefs(a: std.mem.Allocator, line: []const u8) ![]engine_mod.ColumnD
     }
     return list.toOwnedSlice(a);
 }
-fn parseSize(text: []const u8) !u64 {
-    if (text.len == 0) return error.InvalidSize;
-    var mult: u64 = 1;
-    var end = text.len;
-    switch (text[text.len - 1]) {
-        'k', 'K' => {
-            mult = 1024;
-            end -= 1;
-        },
-        'm', 'M' => {
-            mult = 1024 * 1024;
-            end -= 1;
-        },
-        'g', 'G' => {
-            mult = 1024 * 1024 * 1024;
-            end -= 1;
-        },
-        else => {},
-    }
-    const n = try std.fmt.parseInt(u64, text[0..end], 10);
-    return n * mult;
-}
 fn rssNow() usize {
     const ru = std.posix.getrusage(std.posix.rusage.SELF);
     return @intCast(@max(ru.maxrss, 0));
@@ -1295,6 +1287,7 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
         cols[i] = .{ .name = d.name, .kind = switch (engine_mod.mapType(d.type_name)) {
             .int, .boolean => .int,
             .float => .float,
+            .timestamp => .int,
             else => .str,
         } };
     }
@@ -1334,7 +1327,9 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
                 continue;
             }
             const ty = kinds[ci];
-            if (ty == .text or ty == .date or ty == .timestamp) {
+            if (ty == .timestamp) {
+                vals[ci] = if (cell.len == 0) .null else .{ .int = datetime.parseTimestampLoose(cell) orelse 0 };
+            } else if (ty == .text or ty == .date) {
                 vals[ci] = .{ .text = cell };
             } else {
                 vals[ci] = .{ .int = parseIntFast(cell) };

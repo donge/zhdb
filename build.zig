@@ -32,6 +32,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("jit", support.module("jit"));
     exe.root_module.addImport("lockmgr", support.module("lockmgr"));
     exe.root_module.addImport("value", support.module("value"));
+    exe.root_module.addImport("mmap_alloc", support.module("mmap_alloc"));
 
     b.installArtifact(exe);
 
@@ -66,6 +67,7 @@ pub fn build(b: *std.Build) void {
     unit.root_module.addImport("jit", support.module("jit"));
     unit.root_module.addImport("lockmgr", support.module("lockmgr"));
     unit.root_module.addImport("value", support.module("value"));
+    unit.root_module.addImport("mmap_alloc", support.module("mmap_alloc"));
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(unit).step);
