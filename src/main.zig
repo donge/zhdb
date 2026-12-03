@@ -161,6 +161,23 @@ pub fn main(init: std.process.Init) !void {
             try loadFile(&engine, io, gpa, src);
         }
         try saveSnapshot(&engine, io, load_gpa, "hits", dst);
+    } else if (std.mem.eql(u8, cmd, "partload")) {
+        const src = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        const outdir = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        var rows_per: usize = 1_000_000;
+        var jobs: usize = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+        while (args.next()) |a| {
+            if (std.mem.startsWith(u8, a, "--rows=")) rows_per = std.fmt.parseInt(usize, a["--rows=".len..], 10) catch rows_per;
+            if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
+        }
+        if (rows_per == 0) rows_per = 1_000_000;
+        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1));
     } else if (std.mem.eql(u8, cmd, "bench")) {
         var repeat: usize = 1;
         var load_path: ?[]const u8 = null;
@@ -1336,6 +1353,196 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     std.debug.print("columnar encodings {d:.3} s\n", .{@as(f64, @floatFromInt(t1 - t0)) / 1e9});
     try engine.installColumnarForLoad("hits", ct);
     if (std.c.getenv("ZHDB_DUMMY_ROWS") != null) engine.fillDummyRowsForBench("hits", n);
+}
+const PartCtx = struct {
+    io: std.Io,
+    bytes: []const u8,
+    defs: []const engine_mod.ColumnDef,
+    starts: []const usize,
+    outdir: []const u8,
+    gpa: std.mem.Allocator,
+    next: usize = 0,
+    mu: std.Io.Mutex = std.Io.Mutex.init,
+    err: ?anyerror = null,
+
+    fn nextIndex(self: *PartCtx) ?usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.err != null) return null;
+        if (self.next + 1 >= self.starts.len) return null;
+        const i = self.next;
+        self.next += 1;
+        return i;
+    }
+
+    fn fail(self: *PartCtx, e: anyerror) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.err == null) self.err = e;
+    }
+};
+
+fn partWorker(ctx: *PartCtx) void {
+    while (ctx.nextIndex()) |i| {
+        const path = std.fmt.allocPrint(ctx.gpa, "{s}/part_{d:0>3}.zdb", .{ ctx.outdir, i }) catch |e| {
+            ctx.fail(e);
+            return;
+        };
+        defer ctx.gpa.free(path);
+        buildPartRange(ctx.io, ctx.gpa, ctx.bytes, ctx.starts[i], ctx.starts[i + 1], ctx.defs, path) catch |e| {
+            ctx.fail(e);
+            return;
+        };
+    }
+}
+
+fn rangeStats(bytes: []const u8, start: usize, end: usize, defs: []const engine_mod.ColumnDef, gpa: std.mem.Allocator) !TextStats {
+    const caps = try gpa.alloc(usize, defs.len);
+    @memset(caps, 0);
+    const isint = try gpa.alloc(bool, defs.len);
+    const imin = try gpa.alloc(i64, defs.len);
+    const imax = try gpa.alloc(i64, defs.len);
+    for (defs, 0..) |d, i| {
+        isint[i] = switch (engine_mod.mapType(d.type_name)) {
+            .int, .boolean => true,
+            else => false,
+        };
+        imin[i] = std.math.maxInt(i64);
+        imax[i] = std.math.minInt(i64);
+    }
+    var rows: usize = 0;
+    var pos = start;
+    while (pos < end) {
+        const nl = std.mem.indexOfScalarPos(u8, bytes, pos, '\n') orelse end;
+        const line = std.mem.trimEnd(u8, bytes[pos..nl], "\r");
+        pos = if (nl < end) nl + 1 else end;
+        if (line.len == 0) continue;
+        var ci: usize = 0;
+        var it = std.mem.splitScalar(u8, line, '\t');
+        while (it.next()) |cell| : (ci += 1) {
+            if (ci >= defs.len) break;
+            caps[ci] += cell.len;
+            if (isint[ci] and cell.len > 0 and !std.mem.eql(u8, cell, "\\N") and !std.ascii.eqlIgnoreCase(cell, "NULL")) {
+                const v = parseIntFast(cell);
+                if (v < imin[ci]) imin[ci] = v;
+                if (v > imax[ci]) imax[ci] = v;
+            }
+        }
+        rows += 1;
+    }
+    return .{ .caps = caps, .rows = rows, .isint = isint, .imin = imin, .imax = imax };
+}
+
+fn buildPartRange(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, start: usize, end: usize, defs: []const engine_mod.ColumnDef, path: []const u8) !void {
+    const st = try rangeStats(bytes, start, end, defs, gpa);
+    defer gpa.free(st.caps);
+    defer gpa.free(st.isint);
+    defer gpa.free(st.imin);
+    defer gpa.free(st.imax);
+
+    const cols = try gpa.alloc(columnar_mod.Column, defs.len);
+    defer gpa.free(cols);
+    for (defs, 0..) |d, i| {
+        cols[i] = .{ .name = d.name, .kind = switch (engine_mod.mapType(d.type_name)) {
+            .int, .boolean => .int,
+            .float => .float,
+            .timestamp => .int,
+            else => .str,
+        } };
+    }
+    const ct = try columnar_mod.Table.buildEmpty(gpa, cols, st.rows + 1, st.caps, st.isint, st.imin, st.imax);
+    defer ct.destroy(gpa);
+    const vals = try gpa.alloc(Value, defs.len);
+    defer gpa.free(vals);
+
+    var pos = start;
+    var n: usize = 0;
+    while (pos < end) {
+        const nl = std.mem.indexOfScalarPos(u8, bytes, pos, '\n') orelse end;
+        const line = std.mem.trimEnd(u8, bytes[pos..nl], "\r");
+        pos = if (nl < end) nl + 1 else end;
+        if (line.len == 0) continue;
+        for (vals) |*v| v.* = .null;
+        var ci: usize = 0;
+        var it = std.mem.splitScalar(u8, line, '\t');
+        while (it.next()) |cell| : (ci += 1) {
+            if (ci >= defs.len) break;
+            if (std.mem.eql(u8, cell, "\\N") or std.ascii.eqlIgnoreCase(cell, "NULL")) continue;
+            const ty = engine_mod.mapType(defs[ci].type_name);
+            if (ty == .timestamp) {
+                vals[ci] = .{ .int = datetime.parseTimestampLoose(cell) orelse 0 };
+            } else if (ty == .text or ty == .date) {
+                vals[ci] = .{ .text = cell };
+            } else {
+                vals[ci] = .{ .int = parseIntFast(cell) };
+            }
+        }
+        if (!ct.appendRow(ct.arena.allocator(), vals)) return error.OutOfMemory;
+        n += 1;
+    }
+    try ct.finalizeLoad();
+    try ct.narrowIntColumns();
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(gpa);
+    try ct.save(gpa, &buf);
+    try writeFileChunked(io, path, buf.items);
+    std.debug.print("part {s}: {d} rows, {d} bytes\n", .{ path, n, buf.items.len });
+}
+
+fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const u8, rows_per: usize, jobs: usize) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, src, .{});
+    const fsize: usize = @intCast((try file.stat(io)).size);
+    const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    file.close(io);
+    const nl = std.mem.indexOfScalar(u8, bytes, '\n') orelse return error.BadHeader;
+    const header = bytes[0..nl];
+    if (!std.mem.startsWith(u8, header, "#schema:")) return error.BadHeader;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defs = try parseSchemaDefs(a, header["#schema:".len..]);
+
+    var starts = std.ArrayList(usize).empty;
+    defer starts.deinit(gpa);
+    try starts.append(gpa, nl + 1);
+    var pos = nl + 1;
+    var rows: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, bytes, pos, '\n')) |x| {
+        pos = x + 1;
+        rows += 1;
+        if (rows % rows_per == 0) try starts.append(gpa, pos);
+    }
+    if (starts.items[starts.items.len - 1] != bytes.len) try starts.append(gpa, bytes.len);
+    if (starts.items.len < 2) return error.NoRows;
+
+    std.Io.Dir.cwd().createDirPath(io, outdir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+
+    var ctx = PartCtx{
+        .io = io,
+        .bytes = bytes,
+        .defs = defs,
+        .starts = starts.items,
+        .outdir = outdir,
+        .gpa = gpa,
+    };
+    const nthreads = @min(jobs, starts.items.len - 1);
+    const threads = try gpa.alloc(?std.Thread, nthreads);
+    defer gpa.free(threads);
+    var spawned: usize = 0;
+    for (0..nthreads) |i| {
+        threads[i] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, partWorker, .{&ctx}) catch null;
+        if (threads[i] != null) spawned += 1;
+    }
+    if (spawned == 0) {
+        partWorker(&ctx);
+    } else {
+        for (threads) |maybe| if (maybe) |th| th.join();
+    }
+    if (ctx.err) |e| return e;
+    std.debug.print("partload: {d} parts, rows_per_part={d}, jobs={d}\n", .{ starts.items.len - 1, rows_per, nthreads });
 }
 fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});

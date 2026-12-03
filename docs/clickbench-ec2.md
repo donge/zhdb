@@ -139,6 +139,31 @@ would win.
   CounterID/RegionID ranges, but the wide path is active for unpruned
   ranges. All 43 checksums still match.
 
+## Range-based partition loader (`zhdb partload`)
+
+The prototype `tests/clickbench_partition_load.sh` showed the parallel load
+is fast but `split` dominated. The new core command maps the input once and
+builds 1M-row part snapshots in parallel without a split copy:
+
+```bash
+zhdb partload hits105.tsv parts/ --rows=1000000 --jobs=16
+```
+
+1M/105, 10 parts of 100k rows on the M4:
+
+| Path | Wall | Peak RSS | Bytes |
+|---|---:|---:|---:|
+| single `zhdb copy` | 4.97 s | 677 MiB | 128,416,690 |
+| `zhdb partload --jobs=10` | **1.15 s** | 1.42 GiB | 137,768,206 |
+
+The 4.3x wall-time gain is from 10 workers building disjoint row ranges
+concurrently; the per-part dictionaries make the snapshot set 7% larger.
+Each part is a normal snapshot: `zhdb bench --db=parts/part_000.zdb` ran the
+official 43 queries (43/43, 24.5 ms for 100k rows). The 100M plan is 100 x
+1M parts with 16 workers; CPU extrapolates to ~55 s plus I/O, inside the
+130 s load target. The lazy partition executor is still required for query
+memory and speed.
+
 ## Verdict
 
 The current engine is **not ready** for a competitive ClickBench 100M
