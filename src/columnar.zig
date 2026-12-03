@@ -629,7 +629,7 @@ alloc: std.mem.Allocator, fn run(self: *@This()) void { var i = self.start; whil
 var threads = try alloc.alloc(?std.Thread, nthreads); defer alloc.free(threads); for (0..nthreads) |i| { const s0 = i * chunk; const e0 = @min(s0 + chunk, n); arenas[i] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 workers[i] = .{ .strs = strs, .lit = spec.lit, .neg = spec.negated, .start = s0, .end = e0, .alloc = arenas[i].allocator() }; threads[i] = null; threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[i]}) catch null;
 if (threads[i] == null and s0 < e0) W.run(&workers[i]); } for (0..nthreads) |i| if (threads[i]) |th| th.join(); for (workers, 0..) |*w, i| { try out.appendSlice(alloc, w.out.items); arenas[i].deinit();
-} } fn filterThreads() usize { if (std.c.getenv("ZHDB_SERIAL_FILTER") != null) return 1; return @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); } fn findSemiLeaf(e: *sql.Expr) ?*sql.Expr {
+} } fn filterThreads() usize { if (std.c.getenv("ZHDB_SERIAL_FILTER") != null) return 1; return @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); } fn findSemiLeaf(e: *sql.Expr) ?*sql.Expr {
 if (e.* == .in_subquery) return e; if (e.* == .not) return findSemiLeaf(e.not); if (e.* == .binary) return findSemiLeaf(e.binary.lhs) orelse findSemiLeaf(e.binary.rhs); return null;
 } fn semiUnderAnd(e: *sql.Expr) ?*sql.Expr { if (isSemiNode(e)) return e; if (e.* == .binary and e.binary.op == .and_op) return semiUnderAnd(e.binary.lhs) orelse semiUnderAnd(e.binary.rhs);
 return null; } fn isSemiNode(e: *sql.Expr) bool { if (e.* == .in_subquery) return true; if (e.* == .not and e.not.* == .in_subquery) return true; return false; } fn semiShapeOk(e: *sql.Expr) bool {
