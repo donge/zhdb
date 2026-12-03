@@ -14,9 +14,11 @@ is a verification report, not a submitted result.
 
 ## Official 1M / 105-column end-to-end run
 
-The full 100M download was still running; the first 1,000,000 rows of
-`hits.tsv.gz` were used to validate the 105-column path and the official 43
-queries end-to-end on the EC2 machine.
+The first 1,000,000 rows of `hits.tsv.gz` were used to validate the
+105-column path and the official 43 queries end-to-end on the EC2 machine.
+The full 78 GB TSV download was started, but the 100M load was not attempted:
+the measured 1M load peak already extrapolates to ~64 GiB on a 30 GiB
+machine (see below), so it would be OOM-killed.
 
 ```
 rows: 1,000,000
@@ -36,6 +38,11 @@ Slowest queries on 1M:
 | Q40 | 98.6 ms | CASE/group by |
 | Q29 | 70.9 ms | REGEXP_REPLACE |
 | Q33 | 29.2 ms | REGEXP_REPLACE/group by |
+
+The draft submission harness in `clickbench/zhdb/` was also smoke-tested
+on this snapshot: `./start`, `./check`, `./data-size` and `./query` work.
+The first `COUNT(*)` after a cold start takes 2.416 s (server open + lazy
+column warm-up); the next two take 4.2-4.6 ms.
 
 ## Crash found and fixed on EC2
 
