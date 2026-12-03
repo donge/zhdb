@@ -1,0 +1,9 @@
+#!/bin/bash
+set -e
+rm -f hits.zdb hits105.tsv
+# The ClickBench TSV has no header; zhdb's columnar loader needs the
+# #schema: line as its first row.
+cat schema.tsv hits.tsv > hits105.tsv
+ZHDB_COL_LOAD=1 ./zhdb copy hits105.tsv hits.zdb
+rm -f hits105.tsv hits.tsv
+sync

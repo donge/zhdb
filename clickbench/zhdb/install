@@ -1,0 +1,9 @@
+#!/bin/bash
+# zhdb must be placed next to this script as ./zhdb (Linux/arm64 or x86_64).
+# The PostgreSQL client is only used by ./query and ./check.
+set -e
+if ! command -v psql >/dev/null 2>&1; then
+    sudo apt-get update
+    sudo apt-get install -y postgresql-client
+fi
+[[ -x ./zhdb ]] || { echo "place a Linux zhdb binary at $(pwd)/zhdb" >&2; exit 1; }

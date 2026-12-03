@@ -1,0 +1,9 @@
+#!/bin/bash
+# Reads one SQL query from stdin, runs it over the PostgreSQL protocol, and
+# prints the wall-clock seconds as the last numeric line on stderr.
+set -euo pipefail
+q="$(cat)"
+start="$(date +%s.%N)"
+PGPASSWORD= psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "$q" >/dev/null
+end="$(date +%s.%N)"
+awk -v s="$start" -v e="$end" 'BEGIN { printf "%.6f\n", e - s }' >&2
