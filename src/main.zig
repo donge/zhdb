@@ -1020,24 +1020,6 @@ fn rssNow() usize {
     const ru = std.posix.getrusage(std.posix.rusage.SELF);
     return @intCast(@max(ru.maxrss, 0));
 }
-fn readFileChunked(io: std.Io, gpa: std.mem.Allocator, path: []const u8, max: usize) ![]u8 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const size: usize = @intCast((try file.stat(io)).size);
-    if (size > max) return error.FileTooBig;
-    const bytes = try gpa.alloc(u8, size);
-    errdefer gpa.free(bytes);
-    var rbuf: [1 << 20]u8 = undefined;
-    var r = file.reader(io, &rbuf);
-    const rd = &r.interface;
-    var off: usize = 0;
-    while (off < size) {
-        const end = @min(off + (64 << 20), size);
-        rd.readSliceAll(bytes[off..end]) catch return error.UnexpectedEof;
-        off = end;
-    }
-    return bytes;
-}
 fn writeFileChunked(io: std.Io, path: []const u8, bytes: []const u8) !void {
     const out = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer out.close(io);

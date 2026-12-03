@@ -561,8 +561,29 @@ const nthreads = filterThreads(); const W = struct { vals: []const T, op: sql.Bi
 alloc: std.mem.Allocator, fn blockMayMatch(self: *@This(), b: usize) bool { const st = self.stats orelse return true; if (b >= st.len) return true; const sop: storage.Op = switch (self.op) {
 .eq => .eq, .neq => .neq, .lt => .lt, .gt => .gt, .le => .le, .ge => .ge, else => return true, }; return storage.rangeMayMatch(st[b].min, st[b].max, sop, self.k); } fn run(self: *@This()) void {
 const br = self.block_rows; var b = self.start / br; while (b * br < self.end) : (b += 1) { const bs = @max(b * br, self.start); const be = @min((b + 1) * br, self.end); if (!self.blockMayMatch(b)) continue;
-var i = bs; while (i < be) : (i += 1) { const v: i64 = self.vals[i]; const keep = switch (self.op) { .eq => v == self.k, .neq => v != self.k, .lt => v < self.k, .gt => v > self.k,
-.le => v <= self.k, .ge => v >= self.k, else => false, }; if (keep) self.out.append(self.alloc, @intCast(i)) catch return; } } } }; const chunk = (n + nthreads - 1) / nthreads; const stats = t.stats[ci];
+const lanes = 16 / @sizeOf(T);
+const V = @Vector(lanes, T);
+const Bits = switch (lanes) { 4 => u4, 8 => u8, 16 => u16, else => @compileError("unexpected narrow filter width") };
+if (self.k < std.math.minInt(T) or self.k > std.math.maxInt(T)) {
+    var i = bs; while (i < be) : (i += 1) { const v: i64 = self.vals[i]; const keep = switch (self.op) { .eq => v == self.k, .neq => v != self.k, .lt => v < self.k, .gt => v > self.k,
+    .le => v <= self.k, .ge => v >= self.k, else => false, }; if (keep) self.out.append(self.alloc, @intCast(i)) catch return; }
+} else {
+    const kv: V = @splat(@intCast(self.k));
+    var i = bs;
+    while (i + lanes <= be) : (i += lanes) {
+        const v: V = self.vals[i..][0..lanes].*;
+        const m: @Vector(lanes, bool) = switch (self.op) { .eq => v == kv, .neq => v != kv, .lt => v < kv, .gt => v > kv,
+            .le => v <= kv, .ge => v >= kv, else => unreachable };
+        var bits: Bits = @bitCast(m);
+        while (bits != 0) {
+            const off: usize = @ctz(bits);
+            self.out.append(self.alloc, @intCast(i + off)) catch return;
+            bits &= bits - 1;
+        }
+    }
+    while (i < be) : (i += 1) { const v: i64 = self.vals[i]; const keep = switch (self.op) { .eq => v == self.k, .neq => v != self.k, .lt => v < self.k, .gt => v > self.k,
+    .le => v <= self.k, .ge => v >= self.k, else => false, }; if (keep) self.out.append(self.alloc, @intCast(i)) catch return; }
+} } } }; const chunk = (n + nthreads - 1) / nthreads; const stats = t.stats[ci];
 var arenas = try alloc.alloc(std.heap.ArenaAllocator, nthreads); defer alloc.free(arenas); var workers = try alloc.alloc(W, nthreads); defer alloc.free(workers); var threads = try alloc.alloc(?std.Thread, nthreads); defer alloc.free(threads);
 for (0..nthreads) |i| { const s0 = i * chunk; const e0 = @min(s0 + chunk, n); arenas[i] = std.heap.ArenaAllocator.init(std.heap.page_allocator); workers[i] = .{ .vals = vals, .op = op, .k = k, .start = s0, .end = e0, .alloc = arenas[i].allocator(), .stats = stats, .block_rows = t.block_rows };
 threads[i] = null; threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[i]}) catch null; if (threads[i] == null and s0 < e0) W.run(&workers[i]); } for (0..nthreads) |i| if (threads[i]) |th| th.join();
