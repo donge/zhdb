@@ -32,16 +32,15 @@ PGPASSWORD=postgres psql -h 127.0.0.1 -p 5433 -U postgres -d postgres \
 
 | Engine | 43-query total | Peak memory | On-disk size |
 |---|---:|---:|---:|
-| **zhdb** | **1614.2–1662.5 ms** | **2.41–2.59 GB** | **776,836,151 B** |
-| Umbra | 2880.9 ms | 3.70 GB (VmHWM) | 1,935,034,257 B (recorded) |
-| DuckDB 2.0.1 file DB | 2083.9 ms | 2.82 GB | 1,291,857,920 B |
+| **zhdb** | **1757.0 ms** | **2.23 GB** | **776,836,151 B** |
+| Umbra | 3087.5 ms | 3.71 GB (VmHWM) | 1,935,034,257 B (recorded) |
+| DuckDB 2.0.1 file DB | 2290.3 ms | 2.58 GB | 1,290,547,200 B |
 
-- Runtime: zhdb is 1.73–1.78x faster than Umbra and 1.25–1.29x faster than
-  DuckDB.
+- Runtime: zhdb is 1.76x faster than Umbra and 1.30x faster than DuckDB.
 - Disk: zhdb is 60% smaller than Umbra and 40% smaller than DuckDB.
-- Peak memory: zhdb is 0.3–0.4 GB below the DuckDB file database and
-  1.2–1.3 GB below Umbra. All three metrics are better than both engines in
-  this window.
+- Peak memory: zhdb is ~0.35 GB below the DuckDB file database and
+  ~1.48 GB below Umbra. All three metrics are better than both engines in
+  this same-window run.
 - Snapshot size is byte-identical to the previous release: `776,836,151 B`.
 
 The 10M run keeps peak RSS low by (a) using 32-bit open-addressing dictionary
