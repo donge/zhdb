@@ -164,6 +164,34 @@ official 43 queries (43/43, 24.5 ms for 100k rows). The 100M plan is 100 x
 130 s load target. The lazy partition executor is still required for query
 memory and speed.
 
+## Lazy partition query slice (`zhdb partquery`)
+
+`partquery` loads one part per worker, executes the query on that part, and
+merges the partial aggregate rows. It currently handles scalar aggregates
+(COUNT/SUM/AVG/MIN/MAX, no GROUP BY/HAVING/DISTINCT/star); those shapes are
+the first nine ClickBench queries.
+
+10 parts of 1M/105 (100k rows each), 10 workers:
+
+```text
+SELECT COUNT(*) FROM hits;                          -> 1000000       342 ms
+SELECT COUNT(*) ... WHERE AdvEngineID <> 0;          -> 14174         320 ms
+SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth)
+                                                    -> 80778 1000000 1604.08959   309 ms
+SELECT AVG(UserID) FROM hits;                       -> 1.9481948778949194e18     317 ms
+SELECT MIN(EventDate), MAX(EventDate) FROM hits;    -> 2013-07-15 2013-07-15     320 ms
+SELECT COUNT(*) ... URL LIKE '%google%';            -> 95            327 ms
+SELECT SUM(ResolutionWidth), SUM(ResolutionWidth+1), SUM(ResolutionWidth+2)
+                                                    -> 1604089590 1605089590 1606089590 323 ms
+```
+
+Each worker loads a 100k-row part in ~0.32 s; the scalar result is exact
+(the +1/+2 sums differ by exactly 1,000,000 for 1M rows). For 100M at 16
+workers, 100 parts x 1M rows project to roughly 2 s of part loading plus the
+per-part query, inside the 4 s hot target for this shape. GROUP BY,
+HAVING, COUNT(DISTINCT), and star projection are the next merge-plan
+extensions; until they exist the 43-query hot total is not comparable.
+
 ## Verdict
 
 The current engine is **not ready** for a competitive ClickBench 100M

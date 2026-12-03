@@ -178,6 +178,20 @@ pub fn main(init: std.process.Init) !void {
         }
         if (rows_per == 0) rows_per = 1_000_000;
         try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1));
+    } else if (std.mem.eql(u8, cmd, "partquery")) {
+        const parts_dir = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        const query_text = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        var jobs: usize = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+        while (args.next()) |a| {
+            if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
+        }
+        try partQuery(io, gpa, parts_dir, query_text, @max(jobs, 1));
     } else if (std.mem.eql(u8, cmd, "bench")) {
         var repeat: usize = 1;
         var load_path: ?[]const u8 = null;
@@ -1543,6 +1557,246 @@ fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const
     }
     if (ctx.err) |e| return e;
     std.debug.print("partload: {d} parts, rows_per_part={d}, jobs={d}\n", .{ starts.items.len - 1, rows_per, nthreads });
+}
+const PartResult = struct { vals: []Value };
+
+const PartQueryCtx = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    paths: []const []const u8,
+    query: []const u8,
+    results: []?PartResult,
+    nrows: []usize,
+    next: usize = 0,
+    mu: std.Io.Mutex = std.Io.Mutex.init,
+    err: ?anyerror = null,
+
+    fn nextIndex(self: *PartQueryCtx) ?usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.err != null) return null;
+        if (self.next >= self.paths.len) return null;
+        const i = self.next;
+        self.next += 1;
+        return i;
+    }
+
+    fn fail(self: *PartQueryCtx, e: anyerror) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.err == null) self.err = e;
+    }
+};
+
+fn partQueryWorker(ctx: *PartQueryCtx) void {
+    while (ctx.nextIndex()) |i| {
+        var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var parser = sql.Parser.init(a, ctx.query) catch |e| {
+            ctx.fail(e);
+            return;
+        };
+        var stmt = parser.parseStatement() catch |e| {
+            ctx.fail(e);
+            return;
+        };
+        if (stmt != .select) {
+            ctx.fail(error.NotSelect);
+            return;
+        }
+        stmt.select.order_by = &.{};
+        stmt.select.limit = null;
+        stmt.select.offset = null;
+        stmt.select.having = null;
+
+        var eng = engine_mod.Engine.init(ctx.gpa);
+        eng.io = ctx.io;
+        defer eng.deinit();
+        loadSnapshot(&eng, ctx.io, ctx.gpa, ctx.paths[i]) catch |e| {
+            ctx.fail(e);
+            return;
+        };
+        ctx.nrows[i] = if (eng.columnarTable("hits")) |t| t.nrows else 0;
+        const res = eng.exec(a, stmt) catch |e| {
+            ctx.fail(e);
+            return;
+        };
+        if (res.rows.len == 0) {
+            ctx.results[i] = .{ .vals = ctx.gpa.alloc(Value, 0) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
+            } };
+            continue;
+        }
+        const row = res.rows[0];
+        const vals = ctx.gpa.alloc(Value, row.len) catch {
+            ctx.fail(error.OutOfMemory);
+            return;
+        };
+        for (row, 0..) |v, j| {
+            vals[j] = switch (v) {
+                .text => |s| .{ .text = ctx.gpa.dupe(u8, s) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                } },
+                else => v,
+            };
+        }
+        ctx.results[i] = .{ .vals = vals };
+    }
+}
+
+fn listPartPaths(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8) ![][]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var names = std.ArrayList([]const u8).empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zdb")) continue;
+        try names.append(gpa, try gpa.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
+    const paths = try gpa.alloc([]const u8, names.items.len);
+    for (names.items, 0..) |n, i| paths[i] = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, n });
+    return paths;
+}
+
+const AccKind = enum { count, sum, avg, min, max };
+const Acc = struct {
+    kind: AccKind,
+    sum: f64 = 0,
+    n: f64 = 0,
+    val: Value = .null,
+    init: bool = false,
+    is_float: bool = false,
+};
+
+fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []const u8, jobs: usize) !void {
+    const paths = try listPartPaths(io, gpa, dir_path);
+    defer {
+        for (paths) |p| gpa.free(p);
+        gpa.free(paths);
+    }
+    if (paths.len == 0) return error.NoSnapshotParts;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parser = sql.Parser.init(a, query) catch return error.BadQuery;
+    const plan = parser.parseStatement() catch return error.BadQuery;
+    if (plan != .select) return error.NotSelect;
+    const sel = plan.select;
+    if (sel.group_by.len != 0 or sel.having != null) return error.UnsupportedPartitionShape;
+    var accs = try gpa.alloc(Acc, sel.items.len);
+    defer gpa.free(accs);
+    for (sel.items, 0..) |it, i| {
+        if (it.expr.* != .call) return error.UnsupportedPartitionShape;
+        const c = it.expr.call;
+        if (c.distinct) return error.UnsupportedPartitionShape;
+        const kind: AccKind = if (std.ascii.eqlIgnoreCase(c.name, "count"))
+            .count
+        else if (std.ascii.eqlIgnoreCase(c.name, "sum"))
+            .sum
+        else if (std.ascii.eqlIgnoreCase(c.name, "avg"))
+            .avg
+        else if (std.ascii.eqlIgnoreCase(c.name, "min"))
+            .min
+        else if (std.ascii.eqlIgnoreCase(c.name, "max"))
+            .max
+        else
+            return error.UnsupportedPartitionShape;
+        accs[i] = .{ .kind = kind };
+    }
+
+    const results = try gpa.alloc(?PartResult, paths.len);
+    defer gpa.free(results);
+    @memset(results, null);
+    const nrows = try gpa.alloc(usize, paths.len);
+    defer gpa.free(nrows);
+    @memset(nrows, 0);
+
+    const started = std.Io.Clock.now(.awake, io).nanoseconds;
+    var ctx = PartQueryCtx{
+        .io = io,
+        .gpa = gpa,
+        .paths = paths,
+        .query = query,
+        .results = results,
+        .nrows = nrows,
+    };
+    const nthreads = @min(jobs, paths.len);
+    const threads = try gpa.alloc(?std.Thread, nthreads);
+    defer gpa.free(threads);
+    var spawned: usize = 0;
+    for (0..nthreads) |i| {
+        threads[i] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, partQueryWorker, .{&ctx}) catch null;
+        if (threads[i] != null) spawned += 1;
+    }
+    if (spawned == 0) {
+        partQueryWorker(&ctx);
+    } else {
+        for (threads) |maybe| if (maybe) |th| th.join();
+    }
+    if (ctx.err) |e| return e;
+
+    for (results, 0..) |maybe, pi| {
+        const pr = maybe orelse continue;
+        if (pr.vals.len < accs.len) continue;
+        for (accs, 0..) |*acc, i| {
+            const v = pr.vals[i];
+            switch (acc.kind) {
+                .count, .sum => {
+                    if (!acc.init) {
+                        acc.is_float = v == .float;
+                        acc.init = true;
+                    }
+                    acc.sum += v.asFloat();
+                },
+                .avg => {
+                    acc.sum += v.asFloat() * @as(f64, @floatFromInt(nrows[pi]));
+                    acc.n += @as(f64, @floatFromInt(nrows[pi]));
+                    acc.init = true;
+                },
+                .min => {
+                    if (!acc.init or Value.order(v, acc.val) == .lt) acc.val = v;
+                    acc.init = true;
+                },
+                .max => {
+                    if (!acc.init or Value.order(v, acc.val) == .gt) acc.val = v;
+                    acc.init = true;
+                },
+            }
+        }
+    }
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    for (accs, 0..) |acc, i| {
+        if (i > 0) try out.append(gpa, '\t');
+        const v: Value = switch (acc.kind) {
+            .count => .{ .int = @intFromFloat(acc.sum) },
+            .sum => if (acc.is_float) .{ .float = acc.sum } else .{ .int = @intFromFloat(acc.sum) },
+            .avg => .{ .float = if (acc.n > 0) acc.sum / acc.n else 0 },
+            .min, .max => acc.val,
+        };
+        const sv = try engine_mod.formatValue(gpa, v);
+        defer gpa.free(sv);
+        try out.appendSlice(gpa, sv);
+    }
+    try out.append(gpa, '\n');
+    try std.Io.File.stdout().writeStreamingAll(io, out.items);
+    const elapsed = std.Io.Clock.now(.awake, io).nanoseconds - started;
+    std.debug.print("partquery: {d} parts, {d:.3} ms\n", .{ paths.len, @as(f64, @floatFromInt(elapsed)) / 1e6 });
 }
 fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
