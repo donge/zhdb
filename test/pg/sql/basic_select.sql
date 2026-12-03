@@ -22,6 +22,8 @@ INSERT INTO basic_t VALUES (3, 'c'), (1, 'a'), (2, 'b'), (4, NULL);
 SELECT id, v FROM basic_t ORDER BY id;
 SELECT id, v FROM basic_t ORDER BY id DESC;
 SELECT id FROM basic_t ORDER BY id LIMIT 2 OFFSET 1;
+-- PostgreSQL coerces string constants for LIMIT/OFFSET.
+SELECT id FROM basic_t ORDER BY id LIMIT '2' OFFSET '1';
 SELECT DISTINCT v FROM basic_t ORDER BY v;
 
 SELECT 'where' AS section;
