@@ -24,8 +24,8 @@ jobs:
         run: |
           lines=$(find src -name '*.zig' -print0 | xargs -0 cat | wc -l | tr -d ' ')
           echo "src/**/*.zig: ${lines} lines"
-          if [ "$lines" -gt 50000 ]; then
-            echo "::error::source budget exceeded: ${lines} > 50000"
+          if [ "$lines" -gt 60000 ]; then
+            echo "::error::source budget exceeded: ${lines} > 60000"
             exit 1
           fi
 

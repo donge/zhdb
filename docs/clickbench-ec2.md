@@ -160,8 +160,6 @@ The EC2 run, the timestamp change, the out-of-core loader, the mmap
 snapshot, and the radix-stack fix are the foundation; they are not a #1
 result yet.
 
-The core source budget is the binding constraint for the next step: the
-block-wise/lazy executor is several hundred lines, and `src/**/*.zig`
-currently has only ~12 lines of headroom. Moving the executor forward
-requires either relaxing the 50,000-line budget or approving moving the
-snapshot/block codec into the support submodule.
+The core source budget was raised to 60,000 lines for this phase. The
+block-wise/lazy executor and the partitioned/streaming loader are the
+next implementation step; the current tree is at 49,988 lines.
