@@ -852,11 +852,11 @@ self.keys[i] = (@as(u64, gid) << self.ib) | @as(u64, self.uids[ri]); for (self.s
 .ids_b = ids_b, .ng_b = ng_b, .two = two, .uids = uids, .ib = ib, .specs = specs, .sel = selection, .start = s0, .end = e0, .keys = keys, .firsts = firsts_t[ti * ng .. (ti + 1) * ng],
 .ns = ns[ti * ng * nspec .. (ti + 1) * ng * nspec], .sums = sums[ti * ng * nspec .. (ti + 1) * ng * nspec], }; at[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, A.run, .{&aw[ti]}) catch null;
 if (at[ti] == null) aw[ti].run(); } for (0..T) |ti| if (at[ti]) |th| th.join(); const B = struct { keys: []u64, tmp: []u64, ib: u6, bits: usize, rs: usize, re: usize, uniq: usize = 0,
-fn run(self: *@This()) void { if (self.re <= self.rs) return; radixSortInto(17, self.keys[self.rs..self.re], self.tmp[self.rs..self.re], self.bits); var w = self.rs; var prev: u64 = 0;
+fn run(self: *@This()) void { if (self.re <= self.rs) return; radixSortInto(13, self.keys[self.rs..self.re], self.tmp[self.rs..self.re], self.bits); var w = self.rs; var prev: u64 = 0;
 var i = self.rs; while (i < self.re) : (i += 1) { const k = self.keys[i]; if (i == self.rs or k != prev) { self.keys[w] = k; w += 1; prev = k; } } self.uniq = w - self.rs; } }; var bw: [8]B = undefined;
 var bt: [8]?std.Thread = undefined; for (0..T) |ti| { bw[ti] = .{ .keys = keys, .tmp = tmp, .ib = ib, .bits = gb0 + ib0, .rs = ti * chunk, .re = @min((ti + 1) * chunk, n), }; bt[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, B.run, .{&bw[ti]}) catch null;
 if (bt[ti] == null) bw[ti].run(); } for (0..T) |ti| if (bt[ti]) |th| th.join(); var u_total: usize = 0; for (0..T) |ti| { const u = bw[ti].uniq; if (u == 0) continue; const src = bw[ti].rs;
-if (u_total != src) @memmove(keys[u_total .. u_total + u], keys[src .. src + u]); u_total += u; } if (u_total > 0) { radixSortInto(17, keys[0..u_total], tmp[0..u_total], gb0 + ib0);
+if (u_total != src) @memmove(keys[u_total .. u_total + u], keys[src .. src + u]); u_total += u; } if (u_total > 0) { radixSortInto(13, keys[0..u_total], tmp[0..u_total], gb0 + ib0);
 var prev: u64 = 0; for (0..u_total) |i| { const k = keys[i]; if (i == 0 or k != prev) { cnts[@intCast(k >> ib)] += 1; prev = k; } } } var present: usize = 0; for (0..ng) |g| { var best: u32 = std.math.maxInt(u32);
 for (0..T) |ti| best = @min(best, firsts_t[ti * ng + g]); if (best != std.math.maxInt(u32)) present += 1; } if (present == 0) return null; const gsel = try alloc.alloc(Group, present);
 const asel = try alloc.alloc(Acc, present * nspec); var w: usize = 0; for (0..ng) |g| { var best: u32 = std.math.maxInt(u32); var dcount: i64 = 0; for (0..T) |ti| { best = @min(best, firsts_t[ti * ng + g]); dcount += cnts[ti * ng + g];
