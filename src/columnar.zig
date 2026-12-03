@@ -8,7 +8,7 @@ const v: V = hay[i..][0..16].*; var mask: u16 = @bitCast(v == splat); while (mas
 mask &= mask - 1; } if (i >= last_start) return false; } while (i <= last_start) : (i += 1) { if (hay[i] == first and std.mem.eql(u8, hay[i .. i + needle.len], needle)) return true;
 } return false; } if (hay.len <= 128 and needle.len <= 16) { var j: usize = 0; while (j <= last_start) : (j += 1) { if (hay[j] == first and std.mem.eql(u8, hay[j .. j + needle.len], needle)) return true;
 } return false; } return memmem(hay.ptr, hay.len, needle.ptr, needle.len) != null; } const sql = @import("sql.zig"); const storage = @import("storage.zig"); const btree = @import("btree");
-const jit = @import("jit"); const Value = @import("value.zig").Value; pub const Kind = enum { int, float, str }; pub const Scratch = struct { buf: []u8 = &.{}, used: usize = 0,
+const jit = @import("jit"); const Value = @import("value").Value; pub const Kind = enum { int, float, str }; pub const Scratch = struct { buf: []u8 = &.{}, used: usize = 0,
 pub fn reset(self: *Scratch) void { self.used = 0; } pub fn alloc(self: *Scratch, comptime T: type, count: usize) ?[]T { const al = @alignOf(T); const used = std.mem.alignForward(usize, self.used, al);
 const bytes = count * @sizeOf(T); if (used + bytes > self.buf.len) return null; self.used = used + bytes; const base: [*]u8 = self.buf.ptr + used; return @as([*]T, @ptrCast(@alignCast(base)))[0..count];
 } }; pub const Column = struct { name: []const u8, kind: Kind, numeric: bool = false, }; pub const delta_magic = "ZDBD"; const D_INT: u8 = 0; const D_FLOAT: u8 = 1; const D_TEXT: u8 = 2;

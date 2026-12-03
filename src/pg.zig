@@ -4,8 +4,8 @@ const storage = @import("storage.zig");
 const tls_mod = @import("tls");
 const lockmgr = @import("lockmgr");
 const engine_mod = @import("engine.zig");
-const value = @import("value.zig");
-const Value = @import("value.zig").Value;
+const value = @import("value");
+const Value = @import("value").Value;
 pub const Server = struct {
     engine: *engine_mod.Engine,
     tls: bool = false,

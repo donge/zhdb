@@ -11,7 +11,7 @@ const storage = @import("storage.zig");
 const tls_mod = @import("tls");
 const lockmgr = @import("lockmgr");
 const mutex_alloc = @import("mutex_alloc");
-const Value = @import("value.zig").Value;
+const Value = @import("value").Value;
 const usage =
     \\zhdb - a PostgreSQL-wire-compatible SQL engine written in Zig 0.17
     \\

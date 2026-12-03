@@ -1,5 +1,5 @@
 const std = @import("std");
-const Value = @import("value.zig").Value;
+const Value = @import("value").Value;
 pub const Error = error{ SyntaxError, OutOfMemory };
 pub const TokenKind = enum {
     ident,
