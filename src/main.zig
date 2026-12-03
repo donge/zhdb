@@ -1062,9 +1062,12 @@ fn saveSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
 }
 fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
-    const bytes = try readFileChunked(io, gpa, path, 8 * 1024 * 1024 * 1024);
-    defer gpa.free(bytes);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    const fsize: usize = @intCast((try file.stat(io)).size);
+    const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    file.close(io);
     const t = try columnar_mod.Table.loadBytes(gpa, bytes);
+    t.narrowIntColumns() catch {};
     {
         const dpath = try std.fmt.allocPrint(gpa, "{s}.delta", .{path});
         defer gpa.free(dpath);
