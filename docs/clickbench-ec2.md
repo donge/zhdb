@@ -128,6 +128,16 @@ would win.
   small mapping failed cleanly with OutOfMemory.
 - **Radix stack fix.** `4bdf943` removed the 1 MiB histogram from 1 MiB
   worker stacks; Q9 no longer segfaults on Linux/arm64.
+- **Mapped snapshots and narrowed ints.** `362e3a7` replaced the 8 GiB
+  readFileChunked buffer with a read-only mmap and runs
+  `narrowIntColumns` after `loadBytes`. The 1M/105 server holds 1.36 GiB
+  and runs Q43 in 10.3 ms; the 12.3 GiB 100M snapshot can now be opened at
+  all (the old reader rejected it at 8 GiB).
+- **Narrow-int NEON filter.** `cd35ac1` compares 4x i32 / 8x i16 / 16x i8
+  lanes and walks the match mask. The 10M/25 total is unchanged
+  (1648 -> 1660 ms) because block statistics prune the ordered
+  CounterID/RegionID ranges, but the wide path is active for unpruned
+  ranges. All 43 checksums still match.
 
 ## Verdict
 
@@ -146,5 +156,12 @@ The data size would win (~12.3 GB vs 20.94 GB), but hot/cold query time and
 load time would not. A real #1 needs a **compressed/block-wise execution
 layout** (not 8 bytes per int per column), full SQL over lazy blocks,
 dictionary-aware group-by, key indexes, and vectorized parallel kernels.
-The EC2 run, the timestamp change, the out-of-core loader, and the
-radix-stack fix are the foundation; they are not a #1 result yet.
+The EC2 run, the timestamp change, the out-of-core loader, the mmap
+snapshot, and the radix-stack fix are the foundation; they are not a #1
+result yet.
+
+The core source budget is the binding constraint for the next step: the
+block-wise/lazy executor is several hundred lines, and `src/**/*.zig`
+currently has only ~12 lines of headroom. Moving the executor forward
+requires either relaxing the 50,000-line budget or approving moving the
+snapshot/block codec into the support submodule.
