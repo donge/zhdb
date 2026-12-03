@@ -44,6 +44,34 @@ on this snapshot: `./start`, `./check`, `./data-size` and `./query` work.
 The first `COUNT(*)` after a cold start takes 2.416 s (server open + lazy
 column warm-up); the next two take 4.2-4.6 ms.
 
+## 10M / 105-column scaled run
+
+The first 10,000,000 rows were loaded through the new out-of-core path
+(`ZHDB_MMAP_LOAD=32G`) and queried with the official 43-query file:
+
+```
+load:     2:48, 14,728,716 KiB peak RSS
+snapshot: 1,230,984,717 B
+bench:    43/43, 3184.0 ms hot (best of 3), 10,830,268 KiB peak
+slowest:  Q29 742.9 ms, Q19 268.3 ms, Q33 232.3 ms,
+          Q10 169.2 ms, Q14 156.6 ms, Q28 132.7 ms,
+          Q9 129.3 ms, Q17 121.6 ms
+```
+
+The server path is the blocker. `zhdb serve --db=hits10m.zdb` loaded the
+10M snapshot in 17.1 s and held 9.7 GiB, then the first 43-query pass was
+OOM-killed by the 30 GiB machine:
+
+```
+systemd[1]: zhdb-10m.service: A process of this unit has been killed by the OOM killer.
+```
+
+The snapshot is compressed (1.23 GB at 10M), but loading it into the
+current columnar table expands the 105 columns to roughly 9.7 GiB at 10M.
+At 100M that is ~97 GiB, before query working memory. The official
+c8g.4xlarge has 30 GiB. This is independent of the loader: the execution
+layout itself does not fit the official machine.
+
 ## Crash found and fixed on EC2
 
 Before `4bdf943`, Q9 (`COUNT(DISTINCT UserID) GROUP BY RegionID`)
@@ -86,19 +114,37 @@ machine: the 1M load already peaks at 638 MiB because the columnar builder
 holds the whole table in memory. The data size is the one metric where zhdb
 would win.
 
+## What the optimizations changed
+
+- **Timestamps as epoch ints.** `loadFileColumnar` now maps TIMESTAMP
+  columns to int columns and parses each TSV timestamp once. On the 1M/105
+  slice the 43-query total fell from ~3.1 s to ~0.19 s; Q43 fell from
+  ~1.08 s to ~7 ms. `DATE_TRUNC`/`EXTRACT` already treat int columns as
+  epoch seconds.
+- **Out-of-core loader.** `ZHDB_MMAP_LOAD=<size>` routes the columnar table
+  and snapshot buffer through a sparse file-backed allocator. The 10M/105
+  load completed at 14.7 GiB RSS; the old in-memory path would have held
+  the whole table. The 1M test was driven to 1.7 GiB before a deliberately
+  small mapping failed cleanly with OutOfMemory.
+- **Radix stack fix.** `4bdf943` removed the 1 MiB histogram from 1 MiB
+  worker stacks; Q9 no longer segfaults on Linux/arm64.
+
 ## Verdict
 
 The current engine is **not ready** for a competitive ClickBench 100M
 submission on c8g.4xlarge:
 
-1. The 105-column loader needs a streaming/chunked builder to fit 30 GiB;
-   the current builder extrapolates to ~64 GiB.
-2. Q19's unindexed point lookup and Q43's text-timestamp parsing dominate the
-   query time; at 100M they extrapolate to hundreds of seconds versus
-   Rayforce's 4 seconds.
-3. The engine is single-threaded; the official machine has 16 vCPUs.
+1. The 10M server already OOMs at 30 GiB. The in-memory columnar table is
+   ~9.7 GiB at 10M (~97 GiB at 100M), far beyond the official machine.
+   The loader now fits; the execution layout does not.
+2. The 10M/105 hot 43-query total is 3.18 s. Scaling to 100M is ~30 s+
+   versus Rayforce's 4.036 s. Q29/Q33 (dictionary/regex group-by) and
+   Q19 (point lookup) dominate.
+3. Load time is 168 s at 10M (~28 min at 100M) versus Rayforce's 130 s.
 
-A real submission needs, in order: a block-streaming loader, native
-timestamp/date storage, key indexes for UserID/URLHash/RefererHash, and
-parallel scans/aggregation. The EC2 run and the radix-stack fix are the
-foundation; they are not a #1 result yet.
+The data size would win (~12.3 GB vs 20.94 GB), but hot/cold query time and
+load time would not. A real #1 needs a **compressed/block-wise execution
+layout** (not 8 bytes per int per column), full SQL over lazy blocks,
+dictionary-aware group-by, key indexes, and vectorized parallel kernels.
+The EC2 run, the timestamp change, the out-of-core loader, and the
+radix-stack fix are the foundation; they are not a #1 result yet.
