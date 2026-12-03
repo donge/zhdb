@@ -1252,7 +1252,13 @@ pub const Parser = struct {
         return name;
     }
     fn skipToSemicolon(self: *Parser) void {
-        while (self.peek().kind != .semicolon and self.peek().kind != .eof and !(self.in_copy and self.atSym(.rparen))) _ = self.next();
+        var depth: usize = 0;
+        while (self.peek().kind != .eof) {
+            if (self.atSym(.semicolon) and depth == 0) return;
+            if (self.in_copy and self.atSym(.rparen)) return;
+            if (self.atSym(.lparen)) depth += 1 else if (self.atSym(.rparen) and depth > 0) depth -= 1;
+            _ = self.next();
+        }
     }
     fn parseIncludeList(self: *Parser) Error![]const []const u8 {
         var inc = std.ArrayList([]const u8).empty;
@@ -1666,7 +1672,12 @@ pub const Parser = struct {
         if (std.ascii.eqlIgnoreCase(t.text, "with")) return error.SyntaxError;
         if (self.i == 0) {
             const raw_kw = [_][]const u8{ "notify", "listen", "unlisten", "load", "checkpoint", "discard", "security", "import", "call", "merge", "values", "table", "check", "start", "abort", "savepoint", "release", "show", "reset", "perform", "raise", "return", "if", "loop", "while", "for", "foreach", "exit", "continue", "execute", "get", "open", "fetch", "close", "case", "when", "else", "end", "begin", "declare", "exception", "notice", "warning", "info", "assert", "null" };
-            for (raw_kw) |kw| if (std.ascii.eqlIgnoreCase(t.text, kw)) return .noop;
+            for (raw_kw) |kw| {
+                if (std.ascii.eqlIgnoreCase(t.text, kw)) {
+                    self.skipToSemicolon();
+                    return .noop;
+                }
+            }
             return error.SyntaxError;
         }
         self.skipToSemicolon();
@@ -1979,6 +1990,7 @@ pub const Parser = struct {
             self.eatKw("language") or self.eatKw("publication") or self.eatKw("subscription") or self.eatKw("policy") or self.eatKw("server") or self.eatKw("foreign") or self.eatKw("access") or self.eatKw("statistics") or self.eatKw("text") or
             self.eatKw("transform"))
         {
+            self.skipToSemicolon();
             return .{ .raw = self.src };
         }
         var unique_index = false;
@@ -2952,8 +2964,19 @@ pub const Parser = struct {
                 }
             }
         }
-        self.skipToSemicolon();
         const is_atomic = ciContains(raw, "begin atomic");
+        if (is_atomic) {
+            var seen_end = false;
+            while (self.peek().kind != .eof) {
+                if (self.atKw("end")) seen_end = true;
+                if (self.atSym(.semicolon)) {
+                    _ = self.next();
+                    if (seen_end) break;
+                    continue;
+                }
+                _ = self.next();
+            }
+        } else self.skipToSemicolon();
         return .{ .create_function = .{ .name = name, .body = body, .args = args, .plpgsql = is_plpgsql, .ret_setof = ret_setof, .ret_type = ret_type, .strict = strict, .stable = stable, .atomic = is_atomic } };
     }
     fn parsePrepared(self: *Parser) Error!Stmt {
@@ -3605,6 +3628,7 @@ pub const Parser = struct {
             self.skipToSemicolon();
             return .{ .alter_role = .{ .name = name, .opts = opts } };
         }
+        self.skipToSemicolon();
         return .{ .raw = self.src };
     }
     fn parseRoleOpts(self: *Parser) Error!RoleOpts {
@@ -3864,7 +3888,10 @@ pub const Parser = struct {
             self.skipToSemicolon();
             return .{ .drop_role = .{ .names = try names.toOwnedSlice(self.alloc), .if_exists = if_exists } };
         }
-        if (!self.eatKw("table")) return .{ .raw = self.src };
+        if (!self.eatKw("table")) {
+            self.skipToSemicolon();
+            return .{ .raw = self.src };
+        }
         var if_exists = false;
         if (self.eatKw("if")) {
             try self.expectKw("exists");

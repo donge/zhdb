@@ -1204,7 +1204,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             try sendErrorAt(alloc, writer, "42601", em, parser.errOffset());
             return;
         };
-        if (parser.errTokenText().len != 0) {
+        if (parser.errTokenText().len != 0 and !std.mem.eql(u8, parser.errTokenText(), ";")) {
             const et = parser.errTokenText();
             const em = try std.fmt.allocPrint(alloc, "syntax error at or near \"{s}\"", .{et});
             try sendErrorAt(alloc, writer, "42601", em, parser.errOffset());
