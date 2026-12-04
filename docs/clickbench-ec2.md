@@ -224,40 +224,39 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: mmap raw parts
+## 10M: mmap raw parts with JIT
 
-A second, query-oriented representation now exists next to the compressed
-ZDB snapshot:
+A query-oriented raw representation now sits next to the compressed ZDB
+snapshot:
 
-- `partraw` converts each part to per-column raw files.
-- integers are narrowed by the actual value range (1/2/4/8 bytes),
-  strings keep dictionary offsets/bytes plus `u32` ids.
-- `partbenchraw` mmaps the column files and builds a `Table` whose
-  `Data`/`StrData` slices point into the mappings; no per-part decode or
-  copy.
+- `partraw` converts each part into per-column files.
+- integers are narrowed by value range (1/2/4/8 bytes).
+- `partbenchraw` mmaps the columns and points `Table.Data` directly into
+  the mappings; there is no per-part decode or copy.
+- JIT group kernels now accept mmapped `ints8/16/32` keys by materialising
+  a per-part i64 key view, and the two-pass JIT sum path reads narrow sum
+  columns through `Data.intAt` instead of casting them to `i64*`.
 
 10 x 1M rows:
 
 ```text
 raw size                      1.9 GB      (ZDB: 849 MB)
-raw load all 10 parts         151 ms
-43 queries, first pass      15.4 s
-43 queries, second pass     16.3 s
-peak RSS                     6.8 GiB
+raw load all 10 parts         158 ms
+43 queries, first pass      14.7 s
+43 queries, second pass     15.0 s
+peak RSS                     7.0 GiB
 ```
 
-Raw parts keep the exact answers (Q10/Q23/Q33 checked against the
-single-table engine) and cut the load phase and baseline load memory
-dramatically: `COUNT(*)` now peaks at 452 MB instead of 5.0 GiB. At 100M
-the raw files project to about 19 GB, which is below Rayforce's 20.9 GB.
+`COUNT(*)` peaks at 452 MB instead of 5.0 GiB, and Q10/Q23/Q33 match the
+single-table engine. At 100M the raw files project to about 19 GB, still
+below Rayforce's 20.9 GB.
 
-The remaining peak is the group table, not the input: Q31 on 10M alone
-still holds several GiB of groups. Hot time is also unchanged in
-practice (about 15 s), because the part-per-query merge and high
-cardinality group state dominate; mmap only removes the full decode.
-JIT group kernels are disabled for the raw path for now because the JIT
-key path does not yet accept the narrow mmapped integer slices.
+Hot time and peak are still dominated by the high-cardinality group
+table, not the input. Q10 still takes ~570 ms and Q31 ~3.4 s on 10M,
+while the single-table engine does the whole 43-query set in 1.77 s.
+At 100M the group state still projects past 30 GiB.
 
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

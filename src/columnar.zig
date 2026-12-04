@@ -1035,12 +1035,16 @@ if (kinds.items.len >= 3) return null; const ptr_idx: u8 = @intCast(sum_src.item
 .ints32 => |a| @ptrFromInt(@intFromPtr(a.ptr)), else => unreachable, }; try kinds.append(alloc, .{ .sum = .{ .ptr = ptr_idx, .width = width } }); try sum_src.append(alloc, sptr); sum_views[ptr_idx] = sum_data;
 }, .count_distinct, .min, .max => return null, } } for (specs, 0..) |sp, si| { _ = si; if (sp.kind == .avg) { var have = false; for (specs) |o| if (o.kind == .count_all or o.kind == .count) {
 have = true; }; if (!have) { if (kinds.items.len >= 3) return null; avg_count = kinds.items.len; try kinds.append(alloc, .count_all); } } } const kc: usize = group_cols.len; if (kc > 3) return null;
-var has_expr_key = false; for (group_cols) |gc| { if (gc == no_col) has_expr_key = true; } const T: usize = 8; const k0 = group_keys[0]; if (k0.ids == null and k0.raw == null and k0.narrow == null) return null;
-const k1 = if (kc > 1) group_keys[1] else k0; if (kc > 1 and k1.ids == null and k1.raw == null and k1.narrow == null) return null; const k2 = if (kc > 2) group_keys[2] else k0; if (kc > 2 and k2.ids == null and k2.raw == null and k2.narrow == null) return null;
+var has_expr_key = false; for (group_cols) |gc| { if (gc == no_col) has_expr_key = true; }
+const keys_owned = try alloc.alloc(KeySrc, group_keys.len); @memcpy(keys_owned, group_keys);
+for (keys_owned) |*kk| { if (kk.ids == null and kk.raw == null) { if (kk.narrow) |nd| { const arr = try alloc.alloc(i64, t.nrows); var ri: usize = 0;
+while (ri < t.nrows) : (ri += 1) arr[ri] = nd.intAt(ri); kk.raw = arr.ptr; } } }
+const lkeys = keys_owned; const T: usize = 8; const k0 = lkeys[0]; if (k0.ids == null and k0.raw == null and k0.narrow == null) return null;
+const k1 = if (kc > 1) lkeys[1] else k0; if (kc > 1 and k1.ids == null and k1.raw == null and k1.narrow == null) return null; const k2 = if (kc > 2) lkeys[2] else k0; if (kc > 2 and k2.ids == null and k2.raw == null and k2.narrow == null) return null;
 const all_raw = k0.raw != null and (kc < 2 or k1.raw != null) and (kc < 3 or k2.raw != null); const all_ids = k0.ids != null and (kc < 2 or k1.ids != null) and (kc < 3 or k2.ids != null);
 const collapse = kc == 2 and all_ids and std.c.getenv("ZHDB_NO_COLLAPSE") == null; const pack_hi_skewed = collapse and maxIdCount(t, group_cols[0]) >= maxIdCount(t, group_cols[1]);
 const eff_kc: usize = if (collapse) 1 else kc; var dummy_key: i64 = 0; const dummy_ptr: [*]const i64 = @ptrCast(&dummy_key); var sums: [3][*]const i64 = .{ k0.raw orelse dummy_ptr, k0.raw orelse dummy_ptr, k0.raw orelse dummy_ptr };
-for (sum_src.items, 0..) |ptr, idx| { if (idx < 3) sums[idx] = ptr; } const low_card = blk: { for (group_keys) |k| { if (k.ids == null) break :blk false; if (k.ids.?.len > 65_536) break :blk false;
+for (sum_src.items, 0..) |ptr, idx| { if (idx < 3) sums[idx] = ptr; } const low_card = blk: { for (lkeys) |k| { if (k.ids == null) break :blk false; if (k.ids.?.len > 65_536) break :blk false;
 } break :blk true; }; const rescan = rows_sel.list == null and low_card and (all_raw or all_ids) and !collapse; const key32_live = rescan and all_ids and std.c.getenv("ZHDB_NO_KEY32") == null;
 if (!rescan) { for (kinds.items) |*k| switch (k.*) { .sum => |*ss| ss.width = 8, else => {}, }; } const exe = try jit.compileGroupAggCached(@intCast(eff_kc), kinds.items, key32_live);
 const f = exe.as(*const fn (*jit.GroupCtx) callconv(.c) u64); const P: usize = blk: { if (std.c.getenv("ZHDB_GP")) |v| { const gpn = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64;
@@ -1070,8 +1074,8 @@ own[3] = true; break :blk try alloc.alloc(i64, n); }; } else gc_all = ga_all; fo
 } else { gs_all[q] = try alloc.alloc(i64, n); own[4 + q] = true; } } { const mix1 = struct { fn mix2(x: i64) u64 { const cc: u64 = 0x9E3779B97F4A7C15; const h = @as(u64, @bitCast(x)) *% cc; return h ^ (h >> 29);
 } }.mix2; _ = mix1; const cursor = try alloc.alloc(usize, nb); defer alloc.free(cursor); @memcpy(cursor, counts[0..nb]); var pi: usize = 0; while (pi < n) : (pi += 1) { const ri = rows_sel.at(pi);
 const b: usize = bkt[pi]; const pos = cursor[b]; order[pos] = ri; ga_all[pos] = if (collapse) blk: { const ia: i64 = k0.ids.?[ri]; const ib: i64 = k1.ids.?[ri]; break :blk if (pack_hi_skewed) (ia << 32) | ib else (ib << 32) | ia;
-} else k0.at(ri); if (kc > 1 and !collapse) gb_all[pos] = k1.at(ri); if (kc > 2) gc_all[pos] = k2.at(ri); if (nsums2 > 0) gs_all[0][pos] = sums[0][ri]; if (nsums2 > 1) gs_all[1][pos] = sums[1][ri];
-if (nsums2 > 2) gs_all[2][pos] = sums[2][ri]; cursor[b] += 1; } } } } prof("hash+partition"); const nsums: usize = sum_src.items.len; _ = &nsums; const Worker = struct { ctx: jit.GroupCtx,
+} else k0.at(ri); if (kc > 1 and !collapse) gb_all[pos] = k1.at(ri); if (kc > 2) gc_all[pos] = k2.at(ri); if (nsums2 > 0) gs_all[0][pos] = if (sum_views[0]) |v| v.intAt(ri) else 0; if (nsums2 > 1) gs_all[1][pos] = if (sum_views[1]) |v| v.intAt(ri) else 0;
+if (nsums2 > 2) gs_all[2][pos] = if (sum_views[2]) |v| v.intAt(ri) else 0; cursor[b] += 1; } } } } prof("hash+partition"); const nsums: usize = sum_src.items.len; _ = &nsums; const Worker = struct { ctx: jit.GroupCtx,
 ng: u64 = 0, }; var workers: [64]Worker = undefined; var slots_t: [64][]u32 = undefined; const rstride: usize = if (kinds.items.len == 1) 2 else 4; var recs_t: [64][]i64 = undefined;
 var rows_t: [64][]u32 = undefined; const rescan_cap = n / T + n / (T * 4) + 64; for (0..nb) |ti| { const cnt = if (rescan) rescan_cap else sizes[ti]; rows_t[ti] = if (rescan) order[0..0] else order[offs[ti] .. offs[ti] + cnt];
 var cap: usize = 16; while (cap < cnt * 2 + 16) cap <<= 1; slots_t[ti] = try alloc.alloc(u32, cap); @memset(slots_t[ti], 0); recs_t[ti] = try alloc.alloc(i64, (cnt + 1) * rstride); @memset(recs_t[ti], 0);

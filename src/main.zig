@@ -3466,7 +3466,6 @@ fn loadRawEngines(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, nparts: u
 }
 
 fn partBenchRaw(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, queries_path: []const u8, repeat: usize, jobs: usize) !void {
-    columnar_mod.disable_jit = true;
     const nparts = try listRawParts(io, gpa, dir_path);
     if (nparts == 0) return error.NoSnapshotParts;
     var arena = std.heap.ArenaAllocator.init(gpa);
