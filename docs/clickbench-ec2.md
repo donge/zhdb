@@ -224,44 +224,41 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: top-K merge and the memory ceiling
+## 10M: compact group merge, JIT cache, memory ceiling
 
-`partquery` handles all 43 shapes, including scalar/grouped
-`COUNT(DISTINCT)` and row projections with a global `ORDER BY`/`LIMIT`.
-Q23/Q25/Q26 are byte-identical to the single-table engine; Q24 differs
-only in `EventTime` tie order.
+Grouped aggregation now stores keys and aggregate state in flat arrays
+instead of one `vals`/`accs` allocation per group; ordering uses a bounded
+top-K heap when `LIMIT` is present; and JIT group kernels are cached by
+shape across parts/queries instead of being recompiled per part.
+Q10, Q23, and Q33 still match the single-table engine exactly.
 
-The old `partbench` segfault was heap corruption from freeing
-`formatValue`'s static strings. Output formatting now uses arena storage,
-so a resident benchmark completes all 43 queries and can repeat them.
-
-For grouped queries, ordering now uses a bounded top-K heap when a
-`LIMIT` is present instead of sorting every group. Combined with freeing
-each part's rows as soon as it is merged, 10M hot 43 went from 25.3 s to:
+10 x 1M parts, 16 jobs, one pass:
 
 ```text
-10 x 1M parts, 16 jobs
-43 queries                            16,167 ms
-peak RSS                        6,955,876,352 B
-single-table 10M hot 43               1,766 ms
-Rayforce hot target                   4,036 ms
+43 queries              13.6 s (second pass 15.2 s)
+peak RSS                7.4 GiB
+single-table 10M hot     1.77 s
+Rayforce hot target      4.036 s
 ```
 
-The remaining blocker is memory, not just merge time. Loading only
-`COUNT(*)` shows the cost of keeping parts resident:
+That is down from 25.3 s initially and 16.2 s last round, but still about
+3.5x the Rayforce target.
+
+The hard ceiling is the execution layout. Loading the 10M parts and
+running only `COUNT(*)` already takes 5.0 GiB; 100M therefore needs about
+50 GiB before any group state. Small 100k-row parts bound the peak to
+1.2 GiB, but every query must reload 100 parts for 10M (1000 for 100M),
+so hot becomes reload-bound:
 
 ```text
 10 x 1M parts     1.92 s/query    4,985,487,360 B peak
 100 x 100k parts  2.23 s/query    1,213,087,744 B peak
 ```
 
-That is 5.0 GiB for a 10M-row resident set, so 100M would need about
-50 GiB before any group table is built. Small parts keep the peak near
-1.2 GiB but make every query reload 100 parts; the 43-query hot total
-becomes reload-bound. A 100M run is therefore deferred until snapshot
-columns can be queried from mmap/compressed blocks instead of being
-decoded into owned arrays at load time.
+The 100M EC2 run remains deferred until snapshot columns can be scanned
+from mmap/compressed blocks instead of being decoded into owned arrays.
 
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

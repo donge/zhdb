@@ -2471,21 +2471,45 @@ fn updateAcc(acc: *Acc, v: Value) void {
     }
 }
 
-const Group = struct { vals: []Value, accs: []Acc };
+const NO_SLOT: u16 = std.math.maxInt(u16);
+const Group = struct { key: []const u8, koff: u32, aoff: u32 };
 
-fn groupValue(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Expr) ?Value {
+const GView = struct {
+    keys: []const Value,
+    accs: []const Acc,
+    key_slot: []const u16,
+    agg_slot: []const u16,
+    spec_for_item: []const ?usize,
+    distinct_counts: [][]usize,
+    fn value(self: GView, g: Group, ci: usize, gi: usize) Value {
+        if (ci < self.spec_for_item.len) {
+            if (self.spec_for_item[ci]) |si| {
+                return .{ .int = @as(i64, @intCast(self.distinct_counts[si][gi])) };
+            }
+        }
+        if (ci < self.agg_slot.len and self.agg_slot[ci] != NO_SLOT) {
+            return finalAcc(self.accs[g.aoff + self.agg_slot[ci]]);
+        }
+        if (ci < self.key_slot.len and self.key_slot[ci] != NO_SLOT) {
+            return self.keys[g.koff + self.key_slot[ci]];
+        }
+        return .null;
+    }
+};
+
+fn groupValue(sel: *const sql.Select, g: Group, view: GView, gi: usize, e: *sql.Expr) ?Value {
     const idx = partOrderIndex(sel, e) orelse return null;
-    return if (is_agg[idx]) finalAcc(g.accs[idx]) else g.vals[idx];
+    return view.value(g, idx, gi);
 }
 
-fn havingScalar(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Expr) ?Value {
+fn havingScalar(sel: *const sql.Select, g: Group, view: GView, gi: usize, e: *sql.Expr) ?Value {
     return switch (e.*) {
         .int => |x| .{ .int = x },
         .float => |x| .{ .float = x },
         .string => |x| .{ .text = x },
-        .column, .call => groupValue(sel, g, is_agg, e),
+        .column, .call => groupValue(sel, g, view, gi, e),
         .negate => |x| blk: {
-            const v = havingScalar(sel, g, is_agg, x) orelse break :blk null;
+            const v = havingScalar(sel, g, view, gi, x) orelse break :blk null;
             break :blk switch (v) {
                 .int => |n| .{ .int = -n },
                 .float => |n| .{ .float = -n },
@@ -2496,13 +2520,13 @@ fn havingScalar(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.
     };
 }
 
-fn havingEval(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Expr) bool {
+fn havingEval(sel: *const sql.Select, g: Group, view: GView, gi: usize, e: *sql.Expr) bool {
     switch (e.*) {
         .binary => |b| {
-            if (b.op == .and_op) return havingEval(sel, g, is_agg, b.lhs) and havingEval(sel, g, is_agg, b.rhs);
-            if (b.op == .or_op) return havingEval(sel, g, is_agg, b.lhs) or havingEval(sel, g, is_agg, b.rhs);
-            const l = havingScalar(sel, g, is_agg, b.lhs) orelse return true;
-            const r = havingScalar(sel, g, is_agg, b.rhs) orelse return true;
+            if (b.op == .and_op) return havingEval(sel, g, view, gi, b.lhs) and havingEval(sel, g, view, gi, b.rhs);
+            if (b.op == .or_op) return havingEval(sel, g, view, gi, b.lhs) or havingEval(sel, g, view, gi, b.rhs);
+            const l = havingScalar(sel, g, view, gi, b.lhs) orelse return true;
+            const r = havingScalar(sel, g, view, gi, b.rhs) orelse return true;
             const ord = Value.order(l, r);
             return switch (b.op) {
                 .eq => ord == .eq,
@@ -2514,9 +2538,9 @@ fn havingEval(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Ex
                 else => true,
             };
         },
-        .not => |x| return !havingEval(sel, g, is_agg, x),
+        .not => |x| return !havingEval(sel, g, view, gi, x),
         else => {
-            const v = havingScalar(sel, g, is_agg, e) orelse return true;
+            const v = havingScalar(sel, g, view, gi, e) orelse return true;
             return v.asFloat() != 0;
         },
     }
@@ -2587,6 +2611,18 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
     defer map.deinit();
     var kb = std.ArrayList(u8).empty;
     defer kb.deinit(gpa);
+    var key_store = std.ArrayList(Value).empty;
+    defer key_store.deinit(gpa);
+    var acc_store = std.ArrayList(Acc).empty;
+    defer acc_store.deinit(gpa);
+    const key_slot = try gpa.alloc(u16, sel.items.len);
+    defer gpa.free(key_slot);
+    const agg_slot = try gpa.alloc(u16, sel.items.len);
+    defer gpa.free(agg_slot);
+    @memset(key_slot, NO_SLOT);
+    @memset(agg_slot, NO_SLOT);
+    for (key_idx, 0..) |ki, ks| key_slot[ki] = @intCast(ks);
+    for (agg_idx, 0..) |ai, as| agg_slot[ai] = @intCast(as);
     var count_idx: ?usize = null;
     for (agg_idx) |ai| {
         if (accs[ai].kind == .count) {
@@ -2606,28 +2642,31 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
             if (row.len < ncols) continue;
             kb.clearRetainingCapacity();
             for (key_idx) |ki| try appendKey(gpa, &kb, row[col_map[ki]]);
+            const gop = try map.getOrPut(kb.items);
             var gi: usize = undefined;
-            if (map.get(kb.items)) |g| {
-                gi = g;
+            if (gop.found_existing) {
+                gi = gop.value_ptr.*;
             } else {
                 gi = groups.items.len;
-                const vals = try aa.alloc(Value, sel.items.len);
-                for (vals) |*v| v.* = .null;
-                for (key_idx) |ki| vals[ki] = try copyValue(aa, row[col_map[ki]]);
-                const ga = try aa.alloc(Acc, sel.items.len);
-                @memcpy(ga, accs);
-                for (agg_idx) |ai| ga[ai] = .{ .kind = accs[ai].kind };
-                try groups.append(gpa, .{ .vals = vals, .accs = ga });
-                try map.put(try aa.dupe(u8, kb.items), gi);
+                const koff: u32 = @intCast(key_store.items.len);
+                for (key_idx) |_| try key_store.append(gpa, .null);
+                for (key_idx, 0..) |ki, ks| key_store.items[koff + ks] = try copyValue(aa, row[col_map[ki]]);
+                const aoff: u32 = @intCast(acc_store.items.len);
+                for (agg_idx) |ai| try acc_store.append(gpa, .{ .kind = accs[ai].kind });
+                gop.value_ptr.* = gi;
+                const key = try aa.dupe(u8, kb.items);
+                try groups.append(gpa, .{ .key = key, .koff = koff, .aoff = aoff });
+                gop.key_ptr.* = key;
             }
-            const g = &groups.items[gi];
+            const g = groups.items[gi];
             for (agg_idx) |ai| {
+                const ap = &acc_store.items[g.aoff + agg_slot[ai]];
                 if (accs[ai].kind == .avg) {
                     const n = if (count_idx) |ci| row[col_map[ci]].asFloat() else 1;
-                    g.accs[ai].sum += row[col_map[ai]].asFloat() * n;
-                    g.accs[ai].n += n;
-                    g.accs[ai].init = true;
-                } else updateAcc(&g.accs[ai], row[col_map[ai]]);
+                    ap.sum += row[col_map[ai]].asFloat() * n;
+                    ap.n += n;
+                    ap.init = true;
+                } else updateAcc(ap, row[col_map[ai]]);
             }
         }
         if (!has_minmax) {
@@ -2635,11 +2674,6 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
             maybe.* = null;
         }
     }
-
-    const is_agg = try gpa.alloc(bool, sel.items.len);
-    defer gpa.free(is_agg);
-    @memset(is_agg, false);
-    for (agg_idx) |ai| is_agg[ai] = true;
 
     const spec_for_item = try gpa.alloc(?usize, sel.items.len);
     defer gpa.free(spec_for_item);
@@ -2664,6 +2698,14 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
             c.*[gi] += 1;
         }
     }
+    const view = GView{
+        .keys = key_store.items,
+        .accs = acc_store.items,
+        .key_slot = key_slot,
+        .agg_slot = agg_slot,
+        .spec_for_item = spec_for_item,
+        .distinct_counts = distinct_counts,
+    };
 
     const idxs = try gpa.alloc(u32, groups.items.len);
     defer gpa.free(idxs);
@@ -2671,7 +2713,7 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
     var keep = std.ArrayList(u32).empty;
     defer keep.deinit(gpa);
     const src: []u32 = if (sel.having) |h| blk: {
-        for (idxs) |gi| if (havingEval(sel, groups.items[gi], is_agg, h)) try keep.append(gpa, gi);
+        for (idxs) |gi| if (havingEval(sel, groups.items[gi], view, gi, h)) try keep.append(gpa, gi);
         break :blk keep.items;
     } else idxs;
 
@@ -2691,19 +2733,11 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
         }
         const Ctx = struct {
             groups: []Group,
-            is_agg: []const bool,
+            view: GView,
             ocols: []const usize,
             odesc: []const bool,
-            accs: []const Acc,
-            spec_for_item: []const ?usize,
-            distinct_counts: [][]usize,
             fn value(self: @This(), gi: u32, col: usize) Value {
-                if (col < self.accs.len and self.accs[col].kind == .distinct) {
-                    const si = self.spec_for_item[col] orelse return .null;
-                    return .{ .int = @intCast(self.distinct_counts[si][gi]) };
-                }
-                const g = self.groups[gi];
-                return if (self.is_agg[col]) finalAcc(g.accs[col]) else g.vals[col];
+                return self.view.value(self.groups[gi], col, gi);
             }
             fn less(self: @This(), a: u32, b: u32) bool {
                 for (self.ocols, self.odesc) |col, desc| {
@@ -2738,7 +2772,7 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
                 }
             }
         };
-        const ctx = Ctx{ .groups = groups.items, .is_agg = is_agg, .ocols = ocols, .odesc = odesc, .accs = accs, .spec_for_item = spec_for_item, .distinct_counts = distinct_counts };
+        const ctx = Ctx{ .groups = groups.items, .view = view, .ocols = ocols, .odesc = odesc };
         const want = if (sel.limit != null) @min(src.len, off + lim) else src.len;
         if (sel.limit != null and want < src.len) {
             try top.ensureTotalCapacity(gpa, want);
@@ -2770,10 +2804,7 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
         const g = groups.items[gi];
         for (sel.items, 0..) |_, ci| {
             if (ci > 0) try out.append(gpa, '\t');
-            const v: Value = if (accs[ci].kind == .distinct) blk: {
-                const si = spec_for_item[ci].?;
-                break :blk Value{ .int = @as(i64, @intCast(distinct_counts[si][gi])) };
-            } else if (is_agg[ci]) finalAcc(g.accs[ci]) else g.vals[ci];
+            const v = view.value(g, ci, gi);
             const sv = try engine_mod.formatValue(fa, v);
             try out.appendSlice(gpa, sv);
         }

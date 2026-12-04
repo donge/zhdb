@@ -1041,8 +1041,8 @@ const collapse = kc == 2 and all_ids and std.c.getenv("ZHDB_NO_COLLAPSE") == nul
 const eff_kc: usize = if (collapse) 1 else kc; var dummy_key: i64 = 0; const dummy_ptr: [*]const i64 = @ptrCast(&dummy_key); var sums: [3][*]const i64 = .{ k0.raw orelse dummy_ptr, k0.raw orelse dummy_ptr, k0.raw orelse dummy_ptr };
 for (sum_src.items, 0..) |ptr, idx| { if (idx < 3) sums[idx] = ptr; } const low_card = blk: { for (group_keys) |k| { if (k.ids == null) break :blk false; if (k.ids.?.len > 65_536) break :blk false;
 } break :blk true; }; const rescan = rows_sel.list == null and low_card and (all_raw or all_ids) and !collapse; const key32_live = rescan and all_ids and std.c.getenv("ZHDB_NO_KEY32") == null;
-if (!rescan) { for (kinds.items) |*k| switch (k.*) { .sum => |*ss| ss.width = 8, else => {}, }; } var exe = try jit.compileGroupAgg(alloc, @intCast(eff_kc), kinds.items, key32_live);
-defer exe.deinit(); const f = exe.as(*const fn (*jit.GroupCtx) callconv(.c) u64); const P: usize = blk: { if (std.c.getenv("ZHDB_GP")) |v| { const gpn = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64;
+if (!rescan) { for (kinds.items) |*k| switch (k.*) { .sum => |*ss| ss.width = 8, else => {}, }; } const exe = try jit.compileGroupAggCached(@intCast(eff_kc), kinds.items, key32_live);
+const f = exe.as(*const fn (*jit.GroupCtx) callconv(.c) u64); const P: usize = blk: { if (std.c.getenv("ZHDB_GP")) |v| { const gpn = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64;
 if (gpn >= 1 and gpn <= 64 and std.math.isPowerOfTwo(gpn)) break :blk gpn; } break :blk 64; }; const nb: usize = if (rescan) T else P; const counts = try alloc.alloc(usize, nb + 1); defer alloc.free(counts);
 @memset(counts, 0); var offs: [64]usize = @splat(0); var sizes: [64]usize = @splat(0); var order: []u32 = &.{}; var ga_all: []i64 = &.{}; var gb_all: []i64 = &.{}; var gc_all: []i64 = &.{};
 var gs_all: [3][]i64 = .{ &.{}, &.{}, &.{} }; var own: [7]bool = @splat(false); defer { if (own[0]) alloc.free(order); if (own[1]) alloc.free(ga_all); if (own[2]) alloc.free(gb_all); if (own[3]) alloc.free(gc_all);
