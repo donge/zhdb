@@ -4067,11 +4067,34 @@ fn partGlobal(io: std.Io, gpa: std.mem.Allocator, raw_dir: []const u8, out_dir: 
 
     for (0..nc) |ci| {
         const kind = metas[0].kinds[ci];
+        var wrote_direct = false;
         var cb = std.ArrayList(u8).empty;
         defer cb.deinit(gpa);
         if (kind == 0 or kind == 1) {
             var w: u8 = 1;
             for (metas) |m| w = @max(w, m.widths[ci]);
+            var same = kind == 1;
+            if (kind == 0) {
+                same = true;
+                for (metas) |m| if (m.widths[ci] != w) {
+                    same = false;
+                };
+            }
+            if (same) {
+                wrote_direct = true;
+                const gp = try std.fmt.allocPrint(gpa, "{s}/c{d:0>2}.bin", .{ out_dir, ci });
+                defer gpa.free(gp);
+                const outf = try std.Io.Dir.cwd().createFile(io, gp, .{});
+                defer outf.close(io);
+                for (metas, 0..) |m, pi| {
+                    const cp = try std.fmt.allocPrint(gpa, "{s}/part_{d:0>3}.c{d:0>2}.bin", .{ raw_dir, pi, ci });
+                    defer gpa.free(cp);
+                    const data = try std.Io.Dir.cwd().readFileAlloc(io, cp, gpa, .limited(1 << 32));
+                    defer gpa.free(data);
+                    const need = m.nrows * w;
+                    try outf.writeStreamingAll(io, data[0..@min(need, data.len)]);
+                }
+            } else {
             try cb.ensureTotalCapacity(gpa, total * w);
             for (metas, 0..) |m, pi| {
                 const cp = try std.fmt.allocPrint(gpa, "{s}/part_{d:0>3}.c{d:0>2}.bin", .{ raw_dir, pi, ci });
@@ -4113,6 +4136,7 @@ fn partGlobal(io: std.Io, gpa: std.mem.Allocator, raw_dir: []const u8, out_dir: 
                         }
                     }
                 }
+            }
             }
         } else {
             var dict_map = std.StringHashMap(u32).init(gpa);
@@ -4164,10 +4188,12 @@ fn partGlobal(io: std.Io, gpa: std.mem.Allocator, raw_dir: []const u8, out_dir: 
             while (cb.items.len % 4 != 0) try cb.append(gpa, 0);
             try cb.appendSlice(gpa, std.mem.sliceAsBytes(ids));
         }
-        const gp = try std.fmt.allocPrint(gpa, "{s}/c{d:0>2}.bin", .{ out_dir, ci });
-        defer gpa.free(gp);
-        try writeFileChunked(io, gp, cb.items);
-        std.debug.print("global col {d}: {d} bytes\n", .{ ci, cb.items.len });
+        if (!wrote_direct) {
+            const gp = try std.fmt.allocPrint(gpa, "{s}/c{d:0>2}.bin", .{ out_dir, ci });
+            defer gpa.free(gp);
+            try writeFileChunked(io, gp, cb.items);
+            std.debug.print("global col {d}: {d} bytes\n", .{ ci, cb.items.len });
+        }
     }
 }
 

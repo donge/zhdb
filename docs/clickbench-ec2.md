@@ -224,37 +224,30 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: fused raw load and single global column table
+## 10M: fused raw load and global image
 
-`partloadraw` now builds each part table and writes the raw column files
-in one TSV scan. It skips the intermediate ZDB snapshot entirely and
-sizes part tables from the known row count instead of a separate
-statistics scan. String columns are dictionary-encoded while writing, so
-`partglobal` still sees one dictionary per part.
+`partloadraw` builds each part table and writes raw columns in one TSV
+scan, skipping the ZDB snapshot. `partglobal` now concatenates equal-width
+integer columns by streaming the part files directly into the global
+file, without allocating and re-encoding the whole column.
 
 10M, 100 x 100k parts, 16 jobs:
 
 ```text
-partloadraw (single TSV scan)   14.79 s   peak 6.03 GiB
-partglobal (raw -> global)       6.34 s   peak 1.67 GiB
-total load                      21.1 s
+partloadraw            14.79 s   peak 6.03 GiB
+partglobal              6.00 s   peak 1.67 GiB
+total load             20.8 s
 ```
 
-Before fusion the same chain was `partload 10.53 s + partraw 9.76 s +
-partglobal 6.59 s = 26.9 s`, so the fused loader removes about 5.8 s.
-At 100M this projects to roughly 211 s versus the 130 s target; the
-remaining cost is the string/dictionary phase and the extra global-concat
-pass.
+Previous chain was 26.9 s (`partload` + `partraw` + `partglobal`).
+The global image is 1.8 GB (100M projection ~18 GB); `benchglobal` still
+runs 43 queries in 3.33 s with 2.67 GiB peak.
 
-The resulting global image and query performance are unchanged:
+At 100M the load projection is about 208 s versus the 130 s target; the
+remaining costs are per-part string dictionary construction and the
+global string merge. No 100M run has been made yet.
 
-```text
-global image                    1.8 GB  (100M projection ~18 GB)
-benchglobal pass 1              3.49 s
-benchglobal pass 2              3.36 s
-peak RSS                        2.67 GiB
-```
-
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
