@@ -224,40 +224,41 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: compact group merge, JIT cache, memory ceiling
+## 10M: mmap raw parts
 
-Grouped aggregation now stores keys and aggregate state in flat arrays
-instead of one `vals`/`accs` allocation per group; ordering uses a bounded
-top-K heap when `LIMIT` is present; and JIT group kernels are cached by
-shape across parts/queries instead of being recompiled per part.
-Q10, Q23, and Q33 still match the single-table engine exactly.
+A second, query-oriented representation now exists next to the compressed
+ZDB snapshot:
 
-10 x 1M parts, 16 jobs, one pass:
+- `partraw` converts each part to per-column raw files.
+- integers are narrowed by the actual value range (1/2/4/8 bytes),
+  strings keep dictionary offsets/bytes plus `u32` ids.
+- `partbenchraw` mmaps the column files and builds a `Table` whose
+  `Data`/`StrData` slices point into the mappings; no per-part decode or
+  copy.
 
-```text
-43 queries              13.6 s (second pass 15.2 s)
-peak RSS                7.4 GiB
-single-table 10M hot     1.77 s
-Rayforce hot target      4.036 s
-```
-
-That is down from 25.3 s initially and 16.2 s last round, but still about
-3.5x the Rayforce target.
-
-The hard ceiling is the execution layout. Loading the 10M parts and
-running only `COUNT(*)` already takes 5.0 GiB; 100M therefore needs about
-50 GiB before any group state. Small 100k-row parts bound the peak to
-1.2 GiB, but every query must reload 100 parts for 10M (1000 for 100M),
-so hot becomes reload-bound:
+10 x 1M rows:
 
 ```text
-10 x 1M parts     1.92 s/query    4,985,487,360 B peak
-100 x 100k parts  2.23 s/query    1,213,087,744 B peak
+raw size                      1.9 GB      (ZDB: 849 MB)
+raw load all 10 parts         151 ms
+43 queries, first pass      15.4 s
+43 queries, second pass     16.3 s
+peak RSS                     6.8 GiB
 ```
 
-The 100M EC2 run remains deferred until snapshot columns can be scanned
-from mmap/compressed blocks instead of being decoded into owned arrays.
+Raw parts keep the exact answers (Q10/Q23/Q33 checked against the
+single-table engine) and cut the load phase and baseline load memory
+dramatically: `COUNT(*)` now peaks at 452 MB instead of 5.0 GiB. At 100M
+the raw files project to about 19 GB, which is below Rayforce's 20.9 GB.
 
+The remaining peak is the group table, not the input: Q31 on 10M alone
+still holds several GiB of groups. Hot time is also unchanged in
+practice (about 15 s), because the part-per-query merge and high
+cardinality group state dominate; mmap only removes the full decode.
+JIT group kernels are disabled for the raw path for now because the JIT
+key path does not yet accept the narrow mmapped integer slices.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

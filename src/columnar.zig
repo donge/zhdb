@@ -51,7 +51,8 @@ const off_a: usize = self.offsets[i]; const off_b: usize = self.offsets[i + 1]; 
 if (self.tree) |*t| { const mut: *btree.BTree = @constCast(t); return mut.countKeysInRange(lo, hi); } var n: usize = 0; var i = std.sort.lowerBound(i64, self.keys, lo, struct { fn cmp(key: i64, item: i64) std.math.Order {
 return std.math.order(key, item); } }.cmp); while (i < self.keys.len and self.keys[i] <= hi) : (i += 1) n += 1; return n; } pub fn lookup(self: *const KeyIndex, key: i64) ?[]const u32 {
 if (self.tree) |*t| { const mut: *btree.BTree = @constCast(t); return mut.lookup(key); } const i = std.sort.lowerBound(i64, self.keys, key, struct { fn cmp(k: i64, item: i64) std.math.Order {
-return std.math.order(k, item); } }.cmp); if (i < self.keys.len and self.keys[i] == key) return self.rows[self.offsets[i]..self.offsets[i + 1]]; return null; } }; pub const Table = struct {
+return std.math.order(k, item); } }.cmp); if (i < self.keys.len and self.keys[i] == key) return self.rows[self.offsets[i]..self.offsets[i + 1]]; return null; } }; pub var disable_jit = false;
+pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{},
@@ -1239,7 +1240,7 @@ const vals = try alloc.alloc(Value, specs.len); for (specs, 0..) |sp, si| { vals
 const cnt: ?i64 = switch (t.data[ci]) { .ints => if (t.enc[ci]) |e| try countDistinctDense(alloc, e.ids, selection, e.first.len) else try countDistinctI64(t, alloc, ci, selection, s),
 .strs => if (t.enc[ci]) |e| try countDistinctDense(alloc, e.ids, selection, e.first.len) else try countDistinctStr(t, alloc, ci, selection), else => null, }; prof("agg:scalar-distinct");
 if (cnt) |c| { const vals = try alloc.alloc(Value, 1); vals[0] = .{ .int = c }; const r = try emitScalar(t, alloc, sel, specs, vals); prof("agg:emit"); return r; } } if (group_cols.items.len == 0 and selection.len() >= 100_000) {
-var parallel_ok = true; for (specs) |sp| if (sp.kind == .count_distinct) { parallel_ok = false; }; if (parallel_ok) { var pre: ?[]?i64 = null; defer if (pre) |p| alloc.free(p); if (full_scan and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null) pre = try jitPrecompute(t, alloc, specs);
+var parallel_ok = true; for (specs) |sp| if (sp.kind == .count_distinct) { parallel_ok = false; }; if (parallel_ok) { var pre: ?[]?i64 = null; defer if (pre) |p| alloc.free(p); if (full_scan and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null and !disable_jit) pre = try jitPrecompute(t, alloc, specs);
 const vals = try scalarAggParallel(t, alloc, specs, selection, pre); return try emitScalar(t, alloc, sel, specs, vals); } } var sharded: ?ShardedGroups = null; defer if (sharded) |*sh| sh.deinit(alloc);
 if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] jit gate: full_scan={} list={} sel_n={d} gcols={d} supported={} sharded={}\n", .{ full_scan, selection.list != null, selection.len(), group_cols.items.len, jit.supported, sharded != null });
 if (sharded == null and group_cols.items.len >= 1 and sel.order_by.len == 0 and sel.having == null and sel.limit != null and selection.len() >= 65_536) { const k0 = exprUsize(t, sel.limit.?) + (if (sel.offset) |o| exprUsize(t, o) else 0);
@@ -1249,7 +1250,7 @@ if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| 
 { sharded = try denseShardedAggregate(t, alloc, specs, group_cols.items[0], selection); } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and
 selection.len() >= 65_536 and specs.len > 0 and std.c.getenv("ZHDB_NO_SORTD") == null) { if (try sortedGroupedDistinct(t, alloc, group_cols.items, specs, selection, s)) |sg| { sharded = sg;
 } } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and selection.len() >= 16_384 and specs.len > 0) { if (try groupedDistinctAgg(t, alloc, group_cols.items, specs, selection, s)) |sg| {
-sharded = sg; } } if (sharded == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 16_384 and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null)
+sharded = sg; } } if (sharded == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 16_384 and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null and !disable_jit)
 { const maybe = try jitGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s); if (maybe) |sg| { sharded = sg; } else if (std.c.getenv("ZHDB_PROF") != null) {
 std.debug.print("  [prof] jitGroupAgg DECLINED (gcols={d} specs={d})\n", .{ group_cols.items.len, specs.len }); } } var cap_hint: usize = 64; if (sharded == null) { var ht0 = GroupTable.initEmpty(t, alloc, group_cols.items);
 var seen = std.AutoHashMap(u64, void).init(alloc); defer seen.deinit(); const sample = @min(selection.len(), 8192); var si: usize = 0; while (si < sample) : (si += 1) seen.put(ht0.hashRow(selection.at(si)), {}) catch {
