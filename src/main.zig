@@ -1567,6 +1567,16 @@ const PartQueryCtx = struct {
     query: []const u8,
     results: []?PartResult,
     nrows: []usize,
+    distinct_items: []const usize = &.{},
+    key_idx: []const usize = &.{},
+    distinct_sets: []std.StringHashMap(void) = &.{},
+    col_map: []const usize = &.{},
+    ncols: usize = 0,
+    row_mode: bool = false,
+    row_vis: []usize = &.{},
+    row_key_idx: []usize = &.{},
+    row_key_desc: []const bool = &.{},
+    row_key_ready: bool = false,
     next: usize = 0,
     mu: std.Io.Mutex = std.Io.Mutex.init,
     err: ?anyerror = null,
@@ -1605,10 +1615,13 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
             ctx.fail(error.NotSelect);
             return;
         }
-        stmt.select.order_by = &.{};
-        stmt.select.limit = null;
-        stmt.select.offset = null;
-        stmt.select.having = null;
+        const base_sel = stmt.select;
+        if (!ctx.row_mode) {
+            stmt.select.order_by = &.{};
+            stmt.select.limit = null;
+            stmt.select.offset = null;
+            stmt.select.having = null;
+        }
 
         var eng = engine_mod.Engine.init(ctx.gpa);
         eng.io = ctx.io;
@@ -1618,38 +1631,278 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
             return;
         };
         ctx.nrows[i] = if (eng.columnarTable("hits")) |t| t.nrows else 0;
-        const res = eng.exec(a, stmt) catch |e| {
-            ctx.fail(e);
+
+        if (ctx.row_mode) {
+            var rsel = stmt.select.*;
+            if (eng.columnarTable("hits")) |ct| {
+                var exp_items = std.ArrayList(sql.SelectItem).empty;
+                for (rsel.items) |it| {
+                    switch (it.expr.*) {
+                        .star, .star_table => {
+                            for (ct.cols) |col| {
+                                const ce = a.create(sql.Expr) catch {
+                                    ctx.fail(error.OutOfMemory);
+                                    return;
+                                };
+                                const cname = a.dupe(u8, col.name) catch {
+                                    ctx.fail(error.OutOfMemory);
+                                    return;
+                                };
+                                ce.* = .{ .column = cname };
+                                exp_items.append(a, .{ .expr = ce, .alias = null }) catch {
+                                    ctx.fail(error.OutOfMemory);
+                                    return;
+                                };
+                            }
+                        },
+                        else => exp_items.append(a, it) catch {
+                            ctx.fail(error.OutOfMemory);
+                            return;
+                        },
+                    }
+                }
+                rsel.items = exp_items.items;
+            }
+            const row_vis = rsel.items.len;
+            var extra = std.ArrayList(*sql.Expr).empty;
+            defer extra.deinit(a);
+            for (rsel.order_by) |o| {
+                if (partOrderIndex(&rsel, o.expr) != null) continue;
+                const ce = sql.cloneExpr(a, o.expr) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                extra.append(a, ce) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+            }
+            if (extra.items.len > 0) {
+                const items = a.alloc(sql.SelectItem, rsel.items.len + extra.items.len) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                @memcpy(items[0..rsel.items.len], rsel.items);
+                for (extra.items, 0..) |e, k| items[rsel.items.len + k] = .{ .expr = e, .alias = null };
+                rsel.items = items;
+            }
+            ctx.mu.lockUncancelable(ctx.io);
+            if (!ctx.row_key_ready) {
+                var hid: usize = 0;
+                for (rsel.order_by, 0..) |o, oi| {
+                    if (partOrderIndex(&rsel, o.expr)) |ci| {
+                        ctx.row_key_idx[oi] = ci;
+                    } else {
+                        ctx.row_key_idx[oi] = row_vis + hid;
+                        hid += 1;
+                    }
+                }
+                ctx.row_key_ready = true;
+            }
+            ctx.mu.unlock(ctx.io);
+            const orig_off = exprIndex(rsel.offset) orelse 0;
+            const orig_lim = exprIndex(rsel.limit);
+            rsel.order_by = &.{};
+            rsel.limit = null;
+            rsel.offset = null;
+
+            const rres = eng.exec(a, .{ .select = &rsel }) catch |e| {
+                ctx.fail(e);
+                return;
+            };
+            ctx.row_vis[i] = if (rres.columns.len >= extra.items.len) rres.columns.len - extra.items.len else 0;
+            if (rres.rows.len == 0) {
+                ctx.results[i] = .{ .rows = ctx.gpa.alloc([]Value, 0) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                } };
+                continue;
+            }
+
+            var refs = ctx.gpa.alloc(RowRef, rres.rows.len) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
+            };
+            defer ctx.gpa.free(refs);
+            for (rres.rows, 0..) |row, ri| refs[ri] = .{ .part = i, .row = row };
+            sortRowRefs(refs, ctx.row_key_idx, ctx.row_key_desc);
+            const keep = if (orig_lim) |lim| @min(refs.len, orig_off + lim) else refs.len;
+            const rows = ctx.gpa.alloc([]Value, keep) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
+            };
+            for (refs[0..keep], 0..) |ref, ri| {
+                const vals = ctx.gpa.alloc(Value, ref.row.len) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                for (ref.row, 0..) |v, j| {
+                    vals[j] = switch (v) {
+                        .text => |str| .{ .text = ctx.gpa.dupe(u8, str) catch {
+                            ctx.fail(error.OutOfMemory);
+                            return;
+                        } },
+                        else => v,
+                    };
+                }
+                rows[ri] = vals;
+            }
+            ctx.results[i] = .{ .rows = rows };
+            continue;
+        }
+
+        // Clone the expressions used by the DISTINCT subqueries before the
+        // main EXEC binds (and rewrites) the shared expression nodes.
+        const dsels = a.alloc(?sql.Select, ctx.distinct_items.len) catch {
+            ctx.fail(error.OutOfMemory);
             return;
         };
-        if (res.rows.len == 0) {
+        @memset(dsels, null);
+        for (ctx.distinct_items, 0..) |item_idx, si| {
+            const call = base_sel.items[item_idx].expr.call;
+            if (call.args.len == 0) {
+                ctx.fail(error.UnsupportedPartitionShape);
+                return;
+            }
+            const arg = sql.cloneExpr(a, call.args[0]) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
+            };
+            const items = a.alloc(sql.SelectItem, ctx.key_idx.len + 1) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
+            };
+            for (ctx.key_idx, 0..) |ki, ii| {
+                const ce = sql.cloneExpr(a, base_sel.items[ki].expr) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                items[ii] = .{ .expr = ce, .alias = base_sel.items[ki].alias };
+            }
+            items[ctx.key_idx.len] = .{ .expr = arg, .alias = null };
+            const gb = a.alloc(*sql.Expr, ctx.key_idx.len + 1) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
+            };
+            for (ctx.key_idx, 0..) |_, ii| gb[ii] = items[ii].expr;
+            gb[ctx.key_idx.len] = arg;
+            var dsel = base_sel.*;
+            dsel.items = items;
+            dsel.group_by = gb;
+            dsel.having = null;
+            dsel.order_by = &.{};
+            dsel.limit = null;
+            dsel.offset = null;
+            dsel.union_all = null;
+            if (base_sel.where) |w| {
+                dsel.where = sql.cloneExpr(a, w) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+            }
+            dsels[si] = dsel;
+        }
+
+        const main_res: ?engine_mod.Result = if (ctx.ncols > 0) blk: {
+            var fitems = a.alloc(sql.SelectItem, ctx.ncols) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
+            };
+            var fw: usize = 0;
+            for (base_sel.items, 0..) |it, ii| {
+                if (ctx.col_map[ii] != std.math.maxInt(usize)) {
+                    fitems[fw] = it;
+                    fw += 1;
+                }
+            }
+            var main_sel = stmt.select;
+            main_sel.items = fitems;
+            break :blk eng.exec(a, .{ .select = main_sel }) catch |e| {
+                ctx.fail(e);
+                return;
+            };
+        } else null;
+
+        if (main_res) |res| {
+            if (res.rows.len == 0) {
+                ctx.results[i] = .{ .rows = ctx.gpa.alloc([]Value, 0) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                } };
+            } else {
+                const rows = ctx.gpa.alloc([]Value, res.rows.len) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                for (res.rows, 0..) |row, ri| {
+                    const vals = ctx.gpa.alloc(Value, row.len) catch {
+                        ctx.fail(error.OutOfMemory);
+                        return;
+                    };
+                    for (row, 0..) |v, j| {
+                        vals[j] = switch (v) {
+                            .text => |str| .{ .text = ctx.gpa.dupe(u8, str) catch {
+                                ctx.fail(error.OutOfMemory);
+                                return;
+                            } },
+                            else => v,
+                        };
+                    }
+                    rows[ri] = vals;
+                }
+                ctx.results[i] = .{ .rows = rows };
+            }
+        } else {
             ctx.results[i] = .{ .rows = ctx.gpa.alloc([]Value, 0) catch {
                 ctx.fail(error.OutOfMemory);
                 return;
             } };
-            continue;
         }
-        const rows = ctx.gpa.alloc([]Value, res.rows.len) catch {
-            ctx.fail(error.OutOfMemory);
-            return;
-        };
-        for (res.rows, 0..) |row, ri| {
-            const vals = ctx.gpa.alloc(Value, row.len) catch {
-                ctx.fail(error.OutOfMemory);
+
+        for (dsels, 0..) |*maybe, si| {
+            const dsel = if (maybe.*) |*dp| dp else continue;
+            const dres = eng.exec(a, .{ .select = dsel }) catch |e| {
+                ctx.fail(e);
                 return;
             };
-            for (row, 0..) |v, j| {
-                vals[j] = switch (v) {
-                    .text => |s| .{ .text = ctx.gpa.dupe(u8, s) catch {
+            for (dres.rows) |row| {
+                if (row.len < ctx.key_idx.len + 1) continue;
+                var gbuf = std.ArrayList(u8).empty;
+                defer gbuf.deinit(ctx.gpa);
+                for (0..ctx.key_idx.len) |ki| {
+                    appendKey(ctx.gpa, &gbuf, row[ki]) catch {
                         ctx.fail(error.OutOfMemory);
                         return;
-                    } },
-                    else => v,
+                    };
+                }
+                const glen: u32 = @intCast(gbuf.items.len);
+                var full = std.ArrayList(u8).empty;
+                defer full.deinit(ctx.gpa);
+                full.appendSlice(ctx.gpa, std.mem.asBytes(&glen)) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                full.appendSlice(ctx.gpa, gbuf.items) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                appendKey(ctx.gpa, &full, row[ctx.key_idx.len]) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                const key = ctx.gpa.dupe(u8, full.items) catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
+                ctx.mu.lockUncancelable(ctx.io);
+                const put_res = ctx.distinct_sets[si].put(key, {});
+                ctx.mu.unlock(ctx.io);
+                put_res catch {
+                    ctx.fail(error.OutOfMemory);
+                    return;
                 };
             }
-            rows[ri] = vals;
         }
-        ctx.results[i] = .{ .rows = rows };
     }
 }
 
@@ -1677,7 +1930,7 @@ fn listPartPaths(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8) ![][]
     return paths;
 }
 
-const AccKind = enum { count, sum, avg, min, max };
+const AccKind = enum { count, sum, avg, min, max, distinct };
 const Acc = struct {
     kind: AccKind,
     sum: f64 = 0,
@@ -1707,10 +1960,14 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
     defer key_idx.deinit(gpa);
     var agg_idx = std.ArrayList(usize).empty;
     defer agg_idx.deinit(gpa);
+    var distinct_items = std.ArrayList(usize).empty;
+    defer distinct_items.deinit(gpa);
     var has_avg = false;
     var has_count = false;
+    var row_mode = false;
     const accs = try gpa.alloc(Acc, sel.items.len);
     defer gpa.free(accs);
+    @memset(accs, .{ .kind = .count });
     for (sel.items, 0..) |it, i| {
         var is_agg = false;
         if (it.expr.* == .call) {
@@ -1719,7 +1976,12 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
                 std.ascii.eqlIgnoreCase(c.name, "avg") or std.ascii.eqlIgnoreCase(c.name, "min") or
                 std.ascii.eqlIgnoreCase(c.name, "max");
             if (is_agg) {
-                if (c.distinct) return error.UnsupportedPartitionShape;
+                if (c.distinct) {
+                    accs[i] = .{ .kind = .distinct };
+                    try agg_idx.append(gpa, i);
+                    try distinct_items.append(gpa, i);
+                    continue;
+                }
                 const kind: AccKind = if (std.ascii.eqlIgnoreCase(c.name, "count"))
                     .count
                 else if (std.ascii.eqlIgnoreCase(c.name, "sum"))
@@ -1737,15 +1999,31 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
                 continue;
             }
         }
-        if (!grouped) return error.UnsupportedPartitionShape;
+        if (!grouped) {
+            row_mode = true;
+            continue;
+        }
         switch (it.expr.*) {
             .star, .star_table => return error.UnsupportedPartitionShape,
             else => {},
         }
         try key_idx.append(gpa, i);
     }
+    if (row_mode and agg_idx.items.len > 0) return error.UnsupportedPartitionShape;
     if (grouped and agg_idx.items.len == 0) return error.UnsupportedPartitionShape;
     if (grouped and has_avg and !has_count) return error.UnsupportedPartitionShape;
+
+    const col_map = try gpa.alloc(usize, sel.items.len);
+    defer gpa.free(col_map);
+    var ncols: usize = 0;
+    for (sel.items, 0..) |it, i| {
+        if (it.expr.* == .call and it.expr.call.distinct and accs[i].kind == .distinct) {
+            col_map[i] = std.math.maxInt(usize);
+        } else {
+            col_map[i] = ncols;
+            ncols += 1;
+        }
+    }
 
     const results = try gpa.alloc(?PartResult, paths.len);
     defer gpa.free(results);
@@ -1753,6 +2031,21 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
     const nrows = try gpa.alloc(usize, paths.len);
     defer gpa.free(nrows);
     @memset(nrows, 0);
+    const row_vis = try gpa.alloc(usize, paths.len);
+    defer gpa.free(row_vis);
+    @memset(row_vis, 0);
+    const row_key_idx = try gpa.alloc(usize, sel.order_by.len);
+    defer gpa.free(row_key_idx);
+    @memset(row_key_idx, 0);
+    const row_key_desc = try gpa.alloc(bool, sel.order_by.len);
+    defer gpa.free(row_key_desc);
+    for (sel.order_by, 0..) |o, oi| row_key_desc[oi] = o.desc;
+    const distinct_sets = try gpa.alloc(std.StringHashMap(void), distinct_items.items.len);
+    defer {
+        for (distinct_sets) |*m| m.deinit();
+        gpa.free(distinct_sets);
+    }
+    for (distinct_sets) |*m| m.* = std.StringHashMap(void).init(gpa);
 
     const started = std.Io.Clock.now(.awake, io).nanoseconds;
     var ctx = PartQueryCtx{
@@ -1762,6 +2055,15 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
         .query = query,
         .results = results,
         .nrows = nrows,
+        .distinct_items = distinct_items.items,
+        .key_idx = key_idx.items,
+        .distinct_sets = distinct_sets,
+        .col_map = col_map,
+        .ncols = ncols,
+        .row_mode = row_mode,
+        .row_vis = row_vis,
+        .row_key_idx = row_key_idx,
+        .row_key_desc = row_key_desc,
     };
     const nthreads = @min(jobs, paths.len);
     const threads = try gpa.alloc(?std.Thread, nthreads);
@@ -1777,9 +2079,15 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
         for (threads) |maybe| if (maybe) |th| th.join();
     }
     if (ctx.err) |e| return e;
+    if (row_mode) {
+        try outputRows(io, gpa, sel, results, row_vis, row_key_idx, row_key_desc);
+        const elapsed_r = std.Io.Clock.now(.awake, io).nanoseconds - started;
+        std.debug.print("partquery: {d} parts, {d:.3} ms\n", .{ paths.len, @as(f64, @floatFromInt(elapsed_r)) / 1e6 });
+        return;
+    }
 
     if (grouped) {
-        try outputGroups(io, gpa, sel, results, accs, key_idx.items, agg_idx.items);
+        try outputGroups(io, gpa, sel, results, accs, key_idx.items, agg_idx.items, distinct_items.items, distinct_sets, col_map, ncols);
         const elapsed_g = std.Io.Clock.now(.awake, io).nanoseconds - started;
         std.debug.print("partquery: {d} parts, {d:.3} ms\n", .{ paths.len, @as(f64, @floatFromInt(elapsed_g)) / 1e6 });
         return;
@@ -1789,9 +2097,11 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
         const pr = maybe orelse continue;
         if (pr.rows.len == 0) continue;
         const vals = pr.rows[0];
-        if (vals.len < accs.len) continue;
+        if (vals.len < ncols) continue;
         for (accs, 0..) |*acc, i| {
-            const v = vals[i];
+            if (acc.kind == .distinct) continue;
+            if (col_map[i] >= vals.len) continue;
+            const v = vals[col_map[i]];
             switch (acc.kind) {
                 .count, .sum => {
                     if (!acc.init) {
@@ -1813,6 +2123,7 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
                     if (!acc.init or Value.order(v, acc.val) == .gt) acc.val = v;
                     acc.init = true;
                 },
+                .distinct => {},
             }
         }
     }
@@ -1821,11 +2132,17 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
     defer out.deinit(gpa);
     for (accs, 0..) |acc, i| {
         if (i > 0) try out.append(gpa, '\t');
-        const v: Value = switch (acc.kind) {
+        const v: Value = if (acc.kind == .distinct) blk: {
+            var si: usize = 0;
+            while (si < distinct_items.items.len and distinct_items.items[si] != i) : (si += 1) {}
+            const cnt = if (si < distinct_sets.len) distinct_sets[si].count() else 0;
+            break :blk .{ .int = @intCast(cnt) };
+        } else switch (acc.kind) {
             .count => .{ .int = @intFromFloat(acc.sum) },
             .sum => if (acc.is_float) .{ .float = acc.sum } else .{ .int = @intFromFloat(acc.sum) },
             .avg => .{ .float = if (acc.n > 0) acc.sum / acc.n else 0 },
             .min, .max => acc.val,
+            .distinct => unreachable,
         };
         const sv = try engine_mod.formatValue(gpa, v);
         defer gpa.free(sv);
@@ -1949,6 +2266,7 @@ fn finalAcc(acc: Acc) Value {
         .sum => if (acc.is_float) .{ .float = acc.sum } else .{ .int = @intFromFloat(acc.sum) },
         .avg => .{ .float = if (acc.n > 0) acc.sum / acc.n else 0 },
         .min, .max => acc.val,
+        .distinct => .{ .int = 0 },
     };
 }
 
@@ -1969,7 +2287,7 @@ fn updateAcc(acc: *Acc, v: Value) void {
             if (!acc.init or Value.order(v, acc.val) == .gt) acc.val = v;
             acc.init = true;
         },
-        .avg => {},
+        .avg, .distinct => {},
     }
 }
 
@@ -2024,7 +2342,60 @@ fn havingEval(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Ex
     }
 }
 
-fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize) !void {
+const RowRef = struct { part: usize, row: []Value };
+
+fn sortRowRefs(refs: []RowRef, key_idx: []const usize, key_desc: []const bool) void {
+    const Ctx = struct {
+        key_idx: []const usize,
+        key_desc: []const bool,
+        fn less(self: @This(), a: RowRef, b: RowRef) bool {
+            for (self.key_idx, self.key_desc) |ci, desc| {
+                const va = if (ci < a.row.len) a.row[ci] else Value.null;
+                const vb = if (ci < b.row.len) b.row[ci] else Value.null;
+                const ord = Value.order(va, vb);
+                if (ord == .eq) continue;
+                return if (desc) ord == .gt else ord == .lt;
+            }
+            return false;
+        }
+    };
+    if (key_idx.len > 0) std.mem.sort(RowRef, refs, Ctx{ .key_idx = key_idx, .key_desc = key_desc }, Ctx.less);
+}
+
+fn outputRows(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, row_vis: []const usize, key_idx: []const usize, key_desc: []const bool) !void {
+    var refs = std.ArrayList(RowRef).empty;
+    defer refs.deinit(gpa);
+    var vis: usize = 0;
+    for (results, 0..) |maybe, pi| {
+        const pr = maybe orelse continue;
+        if (vis == 0 and row_vis[pi] > 0) vis = row_vis[pi];
+        for (pr.rows) |row| try refs.append(gpa, .{ .part = pi, .row = row });
+    }
+    if (vis == 0) vis = if (sel.items.len > 0) sel.items.len else 1;
+
+    sortRowRefs(refs.items, key_idx, key_desc);
+
+    const off = exprIndex(sel.offset) orelse 0;
+    const lim = exprIndex(sel.limit) orelse refs.items.len;
+    const start = @min(off, refs.items.len);
+    const end = @min(start + lim, refs.items.len);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    for (refs.items[start..end]) |ref| {
+        const ncols = @min(vis, ref.row.len);
+        for (ref.row[0..ncols], 0..) |v, ci| {
+            if (ci > 0) try out.append(gpa, '\t');
+            const sv = try engine_mod.formatValue(gpa, v);
+            defer gpa.free(sv);
+            try out.appendSlice(gpa, sv);
+        }
+        try out.append(gpa, '\n');
+    }
+    try std.Io.File.stdout().writeStreamingAll(io, out.items);
+}
+
+fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize, distinct_items: []const usize, distinct_sets: []const std.StringHashMap(void), col_map: []const usize, ncols: usize) !void {
     var groups = std.ArrayList(Group).empty;
     defer {
         for (groups.items) |g| {
@@ -2048,9 +2419,9 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
     for (results) |maybe| {
         const pr = maybe orelse continue;
         for (pr.rows) |row| {
-            if (row.len < sel.items.len) continue;
+            if (row.len < ncols) continue;
             kb.clearRetainingCapacity();
-            for (key_idx) |ki| try appendKey(gpa, &kb, row[ki]);
+            for (key_idx) |ki| try appendKey(gpa, &kb, row[col_map[ki]]);
             var gi: usize = undefined;
             if (map.get(kb.items)) |g| {
                 gi = g;
@@ -2058,7 +2429,7 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
                 gi = groups.items.len;
                 const vals = try gpa.alloc(Value, sel.items.len);
                 for (vals) |*v| v.* = .null;
-                for (key_idx) |ki| vals[ki] = try copyValue(gpa, row[ki]);
+                for (key_idx) |ki| vals[ki] = try copyValue(gpa, row[col_map[ki]]);
                 const ga = try gpa.alloc(Acc, sel.items.len);
                 @memcpy(ga, accs);
                 for (agg_idx) |ai| ga[ai] = .{ .kind = accs[ai].kind };
@@ -2068,11 +2439,11 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
             const g = &groups.items[gi];
             for (agg_idx) |ai| {
                 if (accs[ai].kind == .avg) {
-                    const n = if (count_idx) |ci| row[ci].asFloat() else 1;
-                    g.accs[ai].sum += row[ai].asFloat() * n;
+                    const n = if (count_idx) |ci| row[col_map[ci]].asFloat() else 1;
+                    g.accs[ai].sum += row[col_map[ai]].asFloat() * n;
                     g.accs[ai].n += n;
                     g.accs[ai].init = true;
-                } else updateAcc(&g.accs[ai], row[ai]);
+                } else updateAcc(&g.accs[ai], row[col_map[ai]]);
             }
         }
     }
@@ -2081,6 +2452,30 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
     defer gpa.free(is_agg);
     @memset(is_agg, false);
     for (agg_idx) |ai| is_agg[ai] = true;
+
+    const spec_for_item = try gpa.alloc(?usize, sel.items.len);
+    defer gpa.free(spec_for_item);
+    @memset(spec_for_item, null);
+    for (distinct_items, 0..) |it, si| spec_for_item[it] = si;
+    const distinct_counts = try gpa.alloc([]usize, distinct_items.len);
+    defer {
+        for (distinct_counts) |c| gpa.free(c);
+        gpa.free(distinct_counts);
+    }
+    for (distinct_counts, 0..) |*c, si| {
+        c.* = try gpa.alloc(usize, groups.items.len);
+        @memset(c.*, 0);
+        var kit = distinct_sets[si].iterator();
+        while (kit.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (k.len < 4) continue;
+            const glen: usize = std.mem.readInt(u32, k[0..4], .little);
+            if (4 + glen > k.len) continue;
+            const gkey = k[4 .. 4 + glen];
+            const gi = map.get(gkey) orelse continue;
+            c.*[gi] += 1;
+        }
+    }
 
     const idxs = try gpa.alloc(u32, groups.items.len);
     defer gpa.free(idxs);
@@ -2106,21 +2501,27 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
             is_agg: []const bool,
             ocols: []const usize,
             odesc: []const bool,
-            fn value(self: @This(), g: Group, col: usize) Value {
+            accs: []const Acc,
+            spec_for_item: []const ?usize,
+            distinct_counts: [][]usize,
+            fn value(self: @This(), gi: u32, col: usize) Value {
+                if (col < self.accs.len and self.accs[col].kind == .distinct) {
+                    const si = self.spec_for_item[col] orelse return .null;
+                    return .{ .int = @intCast(self.distinct_counts[si][gi]) };
+                }
+                const g = self.groups[gi];
                 return if (self.is_agg[col]) finalAcc(g.accs[col]) else g.vals[col];
             }
             fn less(self: @This(), a: u32, b: u32) bool {
-                const ga = self.groups[a];
-                const gb = self.groups[b];
                 for (self.ocols, self.odesc) |col, desc| {
-                    const ord = Value.order(self.value(ga, col), self.value(gb, col));
+                    const ord = Value.order(self.value(a, col), self.value(b, col));
                     if (ord == .eq) continue;
                     return if (desc) ord == .gt else ord == .lt;
                 }
                 return false;
             }
         };
-        const ctx = Ctx{ .groups = groups.items, .is_agg = is_agg, .ocols = ocols, .odesc = odesc };
+        const ctx = Ctx{ .groups = groups.items, .is_agg = is_agg, .ocols = ocols, .odesc = odesc, .accs = accs, .spec_for_item = spec_for_item, .distinct_counts = distinct_counts };
         std.mem.sort(u32, src, ctx, Ctx.less);
     }
 
@@ -2135,7 +2536,10 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
         const g = groups.items[gi];
         for (sel.items, 0..) |_, ci| {
             if (ci > 0) try out.append(gpa, '\t');
-            const v = if (is_agg[ci]) finalAcc(g.accs[ci]) else g.vals[ci];
+            const v: Value = if (accs[ci].kind == .distinct) blk: {
+                const si = spec_for_item[ci].?;
+                break :blk Value{ .int = @as(i64, @intCast(distinct_counts[si][gi])) };
+            } else if (is_agg[ci]) finalAcc(g.accs[ci]) else g.vals[ci];
             const sv = try engine_mod.formatValue(gpa, v);
             defer gpa.free(sv);
             try out.appendSlice(gpa, sv);
