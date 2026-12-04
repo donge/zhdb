@@ -224,30 +224,47 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: streaming bucket sink with disk spill
+## 10M: single global column table
 
-Workers serialize each part's grouped rows into 64 hash buckets and free
-the part rows immediately. The sink has a byte budget
-(`ZHDB_BUCKET_MEM`, default 512 MiB); when the in-memory buffers exceed
-it, each non-empty bucket is appended to a spill file and the buffer is
-reused. Merging one bucket reads its memory tail plus all spill files,
-then aggregates, so only one bucket's records are live.
+Instead of merging per-part groups, `partglobal` now concatenates the raw
+parts into one globally columnar mmap image: narrowed integer columns,
+one merged string dictionary per string column, and `u32` ids.
+`benchglobal` maps that image into a single `Table` and runs the 43
+queries through the normal engine, so there is no per-part merge at all.
 
-10 x 1M rows, raw mmap, 43 queries, 64 MiB budget:
+10M rows:
 
 ```text
-jobs=2   15.6 s   peak 3,535,912,960 B (3.29 GiB)
-jobs=4   14.6 s   peak 4,867,866,624 B
-Q31 jobs=4  2.9 s   peak 3.39 GiB
+global image                    1.8 GB  (100M projection ~18 GB)
+benchglobal pass 1              6.03 s  (cold)
+benchglobal pass 2              3.35 s
+peak RSS                        2.67 GiB
+Q10 / Q31 / Q32                 130 / 125 / 140 ms
+Q34 / Q35                        43 / 43 ms
 ```
 
-Without spill, jobs=2 was 14.9 s / 3.89 GB. Spill costs about 0.7 s on
-10M but bounds the sink independently of the number of parts.
+This is the first 10M configuration under both the 4.036 s hot reference
+and 4 GiB peak. It also removes the per-part merge bottleneck entirely:
+Q31 drops from 2.7 s in partbenchraw to 125 ms in benchglobal.
 
-Hot is still ~15 s; the sink is no longer the memory ceiling, but the
-per-query scan and merge cost is unchanged. 100M would now have bounded
-sink memory, but still projects to roughly 150 s for 43 queries.
+The load chain is not yet competitive:
 
+```text
+partload  (10M, 100x100k)      10.53 s
+partraw   (ZDB -> raw parts)    9.76 s
+partglobal(raw -> global)       6.59 s
+total                          ~26.9 s
+```
+
+That projects to roughly 270 s at 100M, versus the 130 s load target.
+The three conversions need to be fused into the loader (write the global
+column image directly while scanning the TSV) before the 100M run.
+
+Hot at 100M still projects by linear scan from the 3.35 s / 10M result to
+roughly 30 s; only a 100M run can confirm how much the engine's parallel
+paths improve that.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

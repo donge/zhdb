@@ -202,6 +202,30 @@ pub fn main(init: std.process.Init) !void {
             return;
         };
         try partRaw(io, gpa, zdb_dir, raw_dir);
+    } else if (std.mem.eql(u8, cmd, "partglobal")) {
+        const raw_dir = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        const out_dir = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        try partGlobal(io, gpa, raw_dir, out_dir);
+    } else if (std.mem.eql(u8, cmd, "benchglobal")) {
+        const gdir = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        const queries_path = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        var repeat: usize = 1;
+        while (args.next()) |a| {
+            if (std.mem.startsWith(u8, a, "--repeat=")) repeat = std.fmt.parseInt(usize, a["--repeat=".len..], 10) catch repeat;
+        }
+        try benchGlobal(io, gpa, gdir, queries_path, @max(repeat, 1));
     } else if (std.mem.eql(u8, cmd, "partbenchraw")) {
         const raw_dir = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
@@ -3853,4 +3877,272 @@ fn keySlotOf(keys: []const usize, item: usize) ?usize {
 fn countAgg(idx: []const usize, accs: []const Acc) ?usize {
     for (idx) |ai| if (accs[ai].kind == .count) return ai;
     return null;
+}
+
+const RawMeta = struct { nrows: usize, names: [][]const u8, kinds: []u8, widths: []u8 };
+
+fn readRawMeta(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, idx: usize) !RawMeta {
+    const mp = try std.fmt.allocPrint(gpa, "{s}/part_{d:0>3}.meta", .{ dir, idx });
+    defer gpa.free(mp);
+    const mb = try std.Io.Dir.cwd().readFileAlloc(io, mp, gpa, .limited(1 << 20));
+    var p: usize = 4;
+    _ = try rdU32(mb, &p);
+    const nr: usize = @intCast(try rdU64(mb, &p));
+    const nc: usize = @intCast(try rdU32(mb, &p));
+    const names = try gpa.alloc([]const u8, nc);
+    const kinds = try gpa.alloc(u8, nc);
+    const widths = try gpa.alloc(u8, nc);
+    for (0..nc) |ci| {
+        kinds[ci] = mb[p];
+        widths[ci] = mb[p + 1];
+        p += 3;
+        const nl = std.mem.readInt(u16, mb[p..][0..2], .little);
+        p += 2;
+        names[ci] = try gpa.dupe(u8, mb[p .. p + nl]);
+        p += nl;
+    }
+    return .{ .nrows = nr, .names = names, .kinds = kinds, .widths = widths };
+}
+
+fn partGlobal(io: std.Io, gpa: std.mem.Allocator, raw_dir: []const u8, out_dir: []const u8) !void {
+    const nparts = try listRawParts(io, gpa, raw_dir);
+    if (nparts == 0) return error.NoSnapshotParts;
+    std.Io.Dir.cwd().createDirPath(io, out_dir) catch {};
+    var metas = try gpa.alloc(RawMeta, nparts);
+    defer {
+        for (metas) |m| {
+            for (m.names) |n| gpa.free(n);
+            gpa.free(m.names);
+            gpa.free(m.kinds);
+            gpa.free(m.widths);
+        }
+        gpa.free(metas);
+    }
+    for (0..nparts) |i| metas[i] = try readRawMeta(io, gpa, raw_dir, i);
+    const nc = metas[0].names.len;
+    var total: usize = 0;
+    for (metas) |m| total += m.nrows;
+    var meta = std.ArrayList(u8).empty;
+    defer meta.deinit(gpa);
+    try meta.appendSlice(gpa, "ZGLB");
+    try appU64(gpa, &meta, total);
+    try appU32(gpa, &meta, @intCast(nc));
+    for (0..nc) |ci| {
+        var w: u8 = 1;
+        for (metas) |m| w = @max(w, m.widths[ci]);
+        const kind = metas[0].kinds[ci];
+        try meta.append(gpa, kind);
+        try meta.append(gpa, w);
+        try appU16(gpa, &meta, @intCast(metas[0].names[ci].len));
+        try meta.appendSlice(gpa, metas[0].names[ci]);
+    }
+    const mp = try std.fmt.allocPrint(gpa, "{s}/meta", .{out_dir});
+    defer gpa.free(mp);
+    try writeFileChunked(io, mp, meta.items);
+
+    for (0..nc) |ci| {
+        const kind = metas[0].kinds[ci];
+        var cb = std.ArrayList(u8).empty;
+        defer cb.deinit(gpa);
+        if (kind == 0 or kind == 1) {
+            var w: u8 = 1;
+            for (metas) |m| w = @max(w, m.widths[ci]);
+            try cb.ensureTotalCapacity(gpa, total * w);
+            for (metas, 0..) |m, pi| {
+                const cp = try std.fmt.allocPrint(gpa, "{s}/part_{d:0>3}.c{d:0>2}.bin", .{ raw_dir, pi, ci });
+                defer gpa.free(cp);
+                const data = try std.Io.Dir.cwd().readFileAlloc(io, cp, gpa, .limited(1 << 32));
+                defer gpa.free(data);
+                var ri: usize = 0;
+                if (kind == 1) {
+                    while (ri < m.nrows) : (ri += 1) {
+                        const v: f64 = @bitCast(std.mem.readInt(u64, data[ri * 8 ..][0..8], .little));
+                        try cb.appendSlice(gpa, std.mem.asBytes(&v));
+                    }
+                } else {
+                    const pw = m.widths[ci];
+                    while (ri < m.nrows) : (ri += 1) {
+                        const v: i64 = switch (pw) {
+                            1 => data[ri],
+                            2 => std.mem.readInt(i16, data[ri * 2 ..][0..2], .little),
+                            4 => std.mem.readInt(i32, data[ri * 4 ..][0..4], .little),
+                            else => std.mem.readInt(i64, data[ri * 8 ..][0..8], .little),
+                        };
+                        switch (w) {
+                            1 => cb.append(gpa, @bitCast(@as(i8, @truncate(v)))) catch return error.OutOfMemory,
+                            2 => {
+                                var b: [2]u8 = undefined;
+                                std.mem.writeInt(i16, &b, @truncate(v), .little);
+                                try cb.appendSlice(gpa, &b);
+                            },
+                            4 => {
+                                var b: [4]u8 = undefined;
+                                std.mem.writeInt(i32, &b, @truncate(v), .little);
+                                try cb.appendSlice(gpa, &b);
+                            },
+                            else => {
+                                var b: [8]u8 = undefined;
+                                std.mem.writeInt(i64, &b, v, .little);
+                                try cb.appendSlice(gpa, &b);
+                            },
+                        }
+                    }
+                }
+            }
+        } else {
+            var dict_map = std.StringHashMap(u32).init(gpa);
+            defer {
+                var kit = dict_map.keyIterator();
+                while (kit.next()) |k| gpa.free(k.*);
+                dict_map.deinit();
+            }
+            var doffs = std.ArrayList(u32).empty;
+            defer doffs.deinit(gpa);
+            var dbytes = std.ArrayList(u8).empty;
+            defer dbytes.deinit(gpa);
+            try doffs.append(gpa, 0);
+            const ids = try gpa.alloc(u32, total);
+            defer gpa.free(ids);
+            var row: usize = 0;
+            for (metas, 0..) |m, pi| {
+                const cp = try std.fmt.allocPrint(gpa, "{s}/part_{d:0>3}.c{d:0>2}.bin", .{ raw_dir, pi, ci });
+                defer gpa.free(cp);
+                const data = try std.Io.Dir.cwd().readFileAlloc(io, cp, gpa, .limited(1 << 32));
+                defer gpa.free(data);
+                var q: usize = 4;
+                const ndv: usize = @intCast(try rdU32(data, &q));
+                const po = @as([]const u32, @alignCast(std.mem.bytesAsSlice(u32, data[q .. q + (ndv + 1) * 4])));
+                q += (ndv + 1) * 4;
+                const blen: usize = @intCast(try rdU64(data, &q));
+                const dict = data[q .. q + blen];
+                q = std.mem.alignForward(usize, q + blen, 4);
+                const pids = @as([]const u32, @alignCast(std.mem.bytesAsSlice(u32, data[q .. q + m.nrows * 4])));
+                for (0..m.nrows) |ri| {
+                    const id = pids[ri];
+                    const text = dict[po[id]..po[id + 1]];
+                    const gop = try dict_map.getOrPut(text);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = @intCast(doffs.items.len - 1);
+                        gop.key_ptr.* = try gpa.dupe(u8, text);
+                        try dbytes.appendSlice(gpa, text);
+                        try doffs.append(gpa, @intCast(dbytes.items.len));
+                    }
+                    ids[row] = gop.value_ptr.*;
+                    row += 1;
+                }
+            }
+            const ndv: u32 = @intCast(doffs.items.len - 1);
+            try appU32(gpa, &cb, ndv);
+            try cb.appendSlice(gpa, std.mem.sliceAsBytes(doffs.items));
+            try appU64(gpa, &cb, dbytes.items.len);
+            try cb.appendSlice(gpa, dbytes.items);
+            while (cb.items.len % 4 != 0) try cb.append(gpa, 0);
+            try cb.appendSlice(gpa, std.mem.sliceAsBytes(ids));
+        }
+        const gp = try std.fmt.allocPrint(gpa, "{s}/c{d:0>2}.bin", .{ out_dir, ci });
+        defer gpa.free(gp);
+        try writeFileChunked(io, gp, cb.items);
+        std.debug.print("global col {d}: {d} bytes\n", .{ ci, cb.items.len });
+    }
+}
+
+fn benchGlobal(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, queries_path: []const u8, repeat: usize) !void {
+    const mp = try std.fmt.allocPrint(gpa, "{s}/meta", .{dir});
+    defer gpa.free(mp);
+    const mb = try std.Io.Dir.cwd().readFileAlloc(io, mp, gpa, .limited(1 << 20));
+    var p: usize = 4;
+    const total: usize = @intCast(try rdU64(mb, &p));
+    const nc: usize = @intCast(try rdU32(mb, &p));
+    const t = try gpa.create(columnar_mod.Table);
+    t.* = .{ .nrows = total, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), .heap = gpa };
+    const a = t.arena.allocator();
+    t.cols = try a.alloc(columnar_mod.Column, nc);
+    t.data = try a.alloc(columnar_mod.Data, nc);
+    t.enc = try a.alloc(?columnar_mod.Encoding, nc);
+    t.valid = try a.alloc(?[]u8, nc);
+    t.stats = try a.alloc(?[]columnar_mod.BlockStat, nc);
+    @memset(t.enc, null);
+    @memset(t.valid, null);
+    @memset(t.stats, null);
+    for (0..nc) |ci| {
+        const kind = mb[p];
+        const w = mb[p + 1];
+        p += 2;
+        const nl = std.mem.readInt(u16, mb[p..][0..2], .little);
+        p += 2;
+        const name = try a.dupe(u8, mb[p .. p + nl]);
+        p += nl;
+        t.cols[ci] = .{ .name = name, .kind = switch (kind) {
+            0 => .int,
+            1 => .float,
+            else => .str,
+        }, .numeric = kind != 2 };
+        const cp = try std.fmt.allocPrint(gpa, "{s}/c{d:0>2}.bin", .{ dir, ci });
+        defer gpa.free(cp);
+        const data = try mapRawFile(io, cp);
+        if (kind == 0) {
+            if (w == 1) t.data[ci] = .{ .ints8 = @as([]i8, @alignCast(std.mem.bytesAsSlice(i8, data[0..total]))) } else if (w == 2) t.data[ci] = .{ .ints16 = @as([]i16, @alignCast(std.mem.bytesAsSlice(i16, data[0 .. total * 2]))) } else if (w == 4) t.data[ci] = .{ .ints32 = @as([]i32, @alignCast(std.mem.bytesAsSlice(i32, data[0 .. total * 4]))) } else t.data[ci] = .{ .ints = @as([]i64, @alignCast(std.mem.bytesAsSlice(i64, data[0 .. total * 8]))) };
+        } else if (kind == 1) {
+            t.data[ci] = .{ .floats = @as([]f64, @alignCast(std.mem.bytesAsSlice(f64, data[0 .. total * 8]))) };
+        } else {
+            var q: usize = 0;
+            const ndv: usize = @intCast(try rdU32(data, &q));
+            const offs = @as([]u32, @alignCast(std.mem.bytesAsSlice(u32, data[q .. q + (ndv + 1) * 4])));
+            q += (ndv + 1) * 4;
+            const blen: usize = @intCast(try rdU64(data, &q));
+            const dbytes = data[q .. q + blen];
+            q = std.mem.alignForward(usize, q + blen, 4);
+            const ids = @as([]u32, @alignCast(std.mem.bytesAsSlice(u32, data[q .. q + total * 4])));
+            t.data[ci] = .{ .strs = .{ .offsets = @constCast(offs), .bytes = @constCast(dbytes), .dict_ids = ids } };
+            const first = try a.alloc(u32, @max(ndv, 1));
+            const counts = try a.alloc(u32, @max(ndv, 1));
+            @memset(first, 0);
+            @memset(counts, 0);
+            for (ids, 0..) |id, ri| {
+                if (id < ndv) {
+                    if (counts[id] == 0) first[id] = @intCast(ri);
+                    counts[id] += 1;
+                }
+            }
+            t.enc[ci] = .{ .ids = ids, .first = first, .counts = counts };
+        }
+    }
+    var eng = engine_mod.Engine.init(gpa);
+    eng.io = io;
+    defer eng.deinit();
+    try eng.adoptColumnar("hits", t);
+    const defs = try gpa.alloc(engine_mod.ColumnDef, nc);
+    defer gpa.free(defs);
+    for (t.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = switch (c.kind) {
+        .int => "int",
+        .float => "double",
+        .str => "text",
+    } };
+    try eng.createIfMissing("hits", defs);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const qa = arena.allocator();
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, queries_path, qa, .limited(64 * 1024 * 1024));
+    for (0..@max(repeat, 1)) |_| {
+        var qi: usize = 0;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \r\t");
+            if (line.len == 0) continue;
+            qi += 1;
+            var qarena = std.heap.ArenaAllocator.init(gpa);
+            defer qarena.deinit();
+            const qa2 = qarena.allocator();
+            var parser = sql.Parser.init(qa2, line) catch continue;
+            const stmt = parser.parseStatement() catch continue;
+            const s0 = std.Io.Clock.now(.awake, io).nanoseconds;
+            _ = eng.exec(qa2, stmt) catch |e| {
+                std.debug.print("q{d}\tERROR {s}\n", .{ qi, @errorName(e) });
+                continue;
+            };
+            const ms = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - s0)) / 1e6;
+            std.debug.print("q{d}\t{d:.3} ms\n", .{ qi, ms });
+        }
+    }
 }
