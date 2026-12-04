@@ -224,46 +224,38 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: single global column table
+## 10M: fused raw load and single global column table
 
-Instead of merging per-part groups, `partglobal` now concatenates the raw
-parts into one globally columnar mmap image: narrowed integer columns,
-one merged string dictionary per string column, and `u32` ids.
-`benchglobal` maps that image into a single `Table` and runs the 43
-queries through the normal engine, so there is no per-part merge at all.
+`partloadraw` now builds each part table and writes the raw column files
+in one TSV scan. It skips the intermediate ZDB snapshot entirely and
+sizes part tables from the known row count instead of a separate
+statistics scan. String columns are dictionary-encoded while writing, so
+`partglobal` still sees one dictionary per part.
 
-10M rows:
+10M, 100 x 100k parts, 16 jobs:
+
+```text
+partloadraw (single TSV scan)   14.79 s   peak 6.03 GiB
+partglobal (raw -> global)       6.34 s   peak 1.67 GiB
+total load                      21.1 s
+```
+
+Before fusion the same chain was `partload 10.53 s + partraw 9.76 s +
+partglobal 6.59 s = 26.9 s`, so the fused loader removes about 5.8 s.
+At 100M this projects to roughly 211 s versus the 130 s target; the
+remaining cost is the string/dictionary phase and the extra global-concat
+pass.
+
+The resulting global image and query performance are unchanged:
 
 ```text
 global image                    1.8 GB  (100M projection ~18 GB)
-benchglobal pass 1              6.03 s  (cold)
-benchglobal pass 2              3.35 s
+benchglobal pass 1              3.49 s
+benchglobal pass 2              3.36 s
 peak RSS                        2.67 GiB
-Q10 / Q31 / Q32                 130 / 125 / 140 ms
-Q34 / Q35                        43 / 43 ms
 ```
 
-This is the first 10M configuration under both the 4.036 s hot reference
-and 4 GiB peak. It also removes the per-part merge bottleneck entirely:
-Q31 drops from 2.7 s in partbenchraw to 125 ms in benchglobal.
-
-The load chain is not yet competitive:
-
-```text
-partload  (10M, 100x100k)      10.53 s
-partraw   (ZDB -> raw parts)    9.76 s
-partglobal(raw -> global)       6.59 s
-total                          ~26.9 s
-```
-
-That projects to roughly 270 s at 100M, versus the 130 s load target.
-The three conversions need to be fused into the loader (write the global
-column image directly while scanning the TSV) before the 100M run.
-
-Hot at 100M still projects by linear scan from the 3.35 s / 10M result to
-roughly 30 s; only a 100M run can confirm how much the engine's parallel
-paths improve that.
-
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

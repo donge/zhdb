@@ -177,7 +177,25 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
         }
         if (rows_per == 0) rows_per = 1_000_000;
-        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1));
+        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1), false, false);
+    } else if (std.mem.eql(u8, cmd, "partloadraw")) {
+        const src = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        const outdir = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        var rows_per: usize = 1_000_000;
+        var jobs: usize = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+        while (args.next()) |a| {
+            if (std.mem.startsWith(u8, a, "--rows=")) rows_per = std.fmt.parseInt(usize, a["--rows=".len..], 10) catch rows_per;
+            if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
+        }
+        if (rows_per == 0) rows_per = 1_000_000;
+        std.Io.Dir.cwd().createDirPath(io, outdir) catch {};
+        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1), true, true);
     } else if (std.mem.eql(u8, cmd, "partquery")) {
         const parts_dir = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
@@ -1443,6 +1461,9 @@ const PartCtx = struct {
     starts: []const usize,
     outdir: []const u8,
     gpa: std.mem.Allocator,
+    raw: bool = false,
+    fast: bool = false,
+    rows_per: usize = 0,
     next: usize = 0,
     mu: std.Io.Mutex = std.Io.Mutex.init,
     err: ?anyerror = null,
@@ -1466,6 +1487,26 @@ const PartCtx = struct {
 
 fn partWorker(ctx: *PartCtx) void {
     while (ctx.nextIndex()) |i| {
+        if (ctx.raw) {
+            const ct = blk: {
+                if (ctx.fast) {
+                    break :blk buildPartTableFast(ctx.gpa, ctx.bytes, ctx.starts[i], ctx.starts[i + 1], ctx.defs, ctx.rows_per) catch |e| {
+                        ctx.fail(e);
+                        return;
+                    };
+                }
+                break :blk buildPartTable(ctx.io, ctx.gpa, ctx.bytes, ctx.starts[i], ctx.starts[i + 1], ctx.defs) catch |e| {
+                    ctx.fail(e);
+                    return;
+                };
+            };
+            defer ct.destroy(ctx.gpa);
+            writeRawPart(ctx.io, ctx.gpa, ct, ctx.outdir, i) catch |e| {
+                ctx.fail(e);
+                return;
+            };
+            continue;
+        }
         const path = std.fmt.allocPrint(ctx.gpa, "{s}/part_{d:0>3}.zdb", .{ ctx.outdir, i }) catch |e| {
             ctx.fail(e);
             return;
@@ -1515,7 +1556,50 @@ fn rangeStats(bytes: []const u8, start: usize, end: usize, defs: []const engine_
     return .{ .caps = caps, .rows = rows, .isint = isint, .imin = imin, .imax = imax };
 }
 
-fn buildPartRange(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, start: usize, end: usize, defs: []const engine_mod.ColumnDef, path: []const u8) !void {
+fn buildPartTableFast(gpa: std.mem.Allocator, bytes: []const u8, start: usize, end: usize, defs: []const engine_mod.ColumnDef, rows: usize) !*columnar_mod.Table {
+    const cols = try gpa.alloc(columnar_mod.Column, defs.len);
+    defer gpa.free(cols);
+    for (defs, 0..) |d, i| {
+        cols[i] = .{ .name = d.name, .kind = switch (engine_mod.mapType(d.type_name)) {
+            .int, .boolean => .int,
+            .float => .float,
+            .timestamp => .int,
+            else => .str,
+        } };
+    }
+    const ct = try columnar_mod.Table.buildEmpty(gpa, cols, rows + 1, null, null, null, null);
+    errdefer ct.destroy(gpa);
+    const vals = try gpa.alloc(Value, defs.len);
+    defer gpa.free(vals);
+    var pos = start;
+    while (pos < end) {
+        const nl = std.mem.indexOfScalarPos(u8, bytes, pos, '\n') orelse end;
+        const line = std.mem.trimEnd(u8, bytes[pos..nl], "\r");
+        pos = if (nl < end) nl + 1 else end;
+        if (line.len == 0) continue;
+        for (vals) |*v| v.* = .null;
+        var ci: usize = 0;
+        var it = std.mem.splitScalar(u8, line, '\t');
+        while (it.next()) |cell| : (ci += 1) {
+            if (ci >= defs.len) break;
+            if (std.mem.eql(u8, cell, "\\N") or std.ascii.eqlIgnoreCase(cell, "NULL")) continue;
+            const ty = engine_mod.mapType(defs[ci].type_name);
+            if (ty == .timestamp) {
+                vals[ci] = .{ .int = datetime.parseTimestampLoose(cell) orelse 0 };
+            } else if (ty == .text or ty == .date) {
+                vals[ci] = .{ .text = cell };
+            } else {
+                vals[ci] = .{ .int = parseIntFast(cell) };
+            }
+        }
+        if (!ct.appendRow(ct.arena.allocator(), vals)) return error.OutOfMemory;
+    }
+    try ct.finalizeLoad();
+    return ct;
+}
+
+fn buildPartTable(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, start: usize, end: usize, defs: []const engine_mod.ColumnDef) !*columnar_mod.Table {
+    _ = io;
     const st = try rangeStats(bytes, start, end, defs, gpa);
     defer gpa.free(st.caps);
     defer gpa.free(st.isint);
@@ -1533,7 +1617,7 @@ fn buildPartRange(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, start: 
         } };
     }
     const ct = try columnar_mod.Table.buildEmpty(gpa, cols, st.rows + 1, st.caps, st.isint, st.imin, st.imax);
-    defer ct.destroy(gpa);
+    errdefer ct.destroy(gpa);
     const vals = try gpa.alloc(Value, defs.len);
     defer gpa.free(vals);
 
@@ -1564,14 +1648,20 @@ fn buildPartRange(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, start: 
     }
     try ct.finalizeLoad();
     try ct.narrowIntColumns();
+    return ct;
+}
+
+fn buildPartRange(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, start: usize, end: usize, defs: []const engine_mod.ColumnDef, path: []const u8) !void {
+    const ct = try buildPartTable(io, gpa, bytes, start, end, defs);
+    defer ct.destroy(gpa);
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(gpa);
     try ct.save(gpa, &buf);
     try writeFileChunked(io, path, buf.items);
-    std.debug.print("part {s}: {d} rows, {d} bytes\n", .{ path, n, buf.items.len });
+    std.debug.print("part {s}: {d} rows, {d} bytes\n", .{ path, ct.nrows, buf.items.len });
 }
 
-fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const u8, rows_per: usize, jobs: usize) !void {
+fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const u8, rows_per: usize, jobs: usize, raw: bool, fast: bool) !void {
     const file = try std.Io.Dir.cwd().openFile(io, src, .{});
     const fsize: usize = @intCast((try file.stat(io)).size);
     const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
@@ -1609,6 +1699,9 @@ fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const
         .starts = starts.items,
         .outdir = outdir,
         .gpa = gpa,
+        .raw = raw,
+        .fast = fast,
+        .rows_per = rows_per,
     };
     const nthreads = @min(jobs, starts.items.len - 1);
     const threads = try gpa.alloc(?std.Thread, nthreads);
@@ -3409,16 +3502,48 @@ fn writeRawPart(io: std.Io, gpa: std.mem.Allocator, t: *columnar_mod.Table, dir:
             },
             .str => {
                 const sd = t.data[ci].strs;
-                if (sd.dict_ids.len == 0) return error.RawStringNotDict;
                 try cb.append(gpa, 1);
                 try cb.appendSlice(gpa, &[_]u8{ 0, 0, 0 });
-                const ndv: u32 = @intCast(sd.offsets.len - 1);
-                try appU32(gpa, &cb, ndv);
-                try cb.appendSlice(gpa, std.mem.sliceAsBytes(sd.offsets));
-                try appU64(gpa, &cb, sd.bytes.len);
-                try cb.appendSlice(gpa, sd.bytes);
-                while (cb.items.len % 4 != 0) try cb.append(gpa, 0);
-                try cb.appendSlice(gpa, std.mem.sliceAsBytes(sd.dict_ids));
+                if (sd.dict_ids.len != 0) {
+                    const ndv: u32 = @intCast(sd.offsets.len - 1);
+                    try appU32(gpa, &cb, ndv);
+                    try cb.appendSlice(gpa, std.mem.sliceAsBytes(sd.offsets));
+                    try appU64(gpa, &cb, sd.bytes.len);
+                    try cb.appendSlice(gpa, sd.bytes);
+                    while (cb.items.len % 4 != 0) try cb.append(gpa, 0);
+                    try cb.appendSlice(gpa, std.mem.sliceAsBytes(sd.dict_ids));
+                } else {
+                    var map = std.StringHashMap(u32).init(gpa);
+                    defer {
+                        var kit = map.keyIterator();
+                        while (kit.next()) |k| gpa.free(k.*);
+                        map.deinit();
+                    }
+                    var doffs = std.ArrayList(u32).empty;
+                    defer doffs.deinit(gpa);
+                    var dbytes = std.ArrayList(u8).empty;
+                    defer dbytes.deinit(gpa);
+                    try doffs.append(gpa, 0);
+                    const ids = try gpa.alloc(u32, t.nrows);
+                    defer gpa.free(ids);
+                    for (0..t.nrows) |ri| {
+                        const text = sd.at(ri);
+                        const gop = try map.getOrPut(text);
+                        if (!gop.found_existing) {
+                            gop.value_ptr.* = @intCast(doffs.items.len - 1);
+                            gop.key_ptr.* = try gpa.dupe(u8, text);
+                            try dbytes.appendSlice(gpa, text);
+                            try doffs.append(gpa, @intCast(dbytes.items.len));
+                        }
+                        ids[ri] = gop.value_ptr.*;
+                    }
+                    try appU32(gpa, &cb, @intCast(doffs.items.len - 1));
+                    try cb.appendSlice(gpa, std.mem.sliceAsBytes(doffs.items));
+                    try appU64(gpa, &cb, dbytes.items.len);
+                    try cb.appendSlice(gpa, dbytes.items);
+                    while (cb.items.len % 4 != 0) try cb.append(gpa, 0);
+                    try cb.appendSlice(gpa, std.mem.sliceAsBytes(ids));
+                }
             },
         }
         if (cb.items.len == 0) continue;
