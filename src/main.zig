@@ -1558,7 +1558,7 @@ fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const
     if (ctx.err) |e| return e;
     std.debug.print("partload: {d} parts, rows_per_part={d}, jobs={d}\n", .{ starts.items.len - 1, rows_per, nthreads });
 }
-const PartResult = struct { vals: []Value };
+const PartResult = struct { rows: [][]Value };
 
 const PartQueryCtx = struct {
     io: std.Io,
@@ -1623,27 +1623,33 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
             return;
         };
         if (res.rows.len == 0) {
-            ctx.results[i] = .{ .vals = ctx.gpa.alloc(Value, 0) catch {
+            ctx.results[i] = .{ .rows = ctx.gpa.alloc([]Value, 0) catch {
                 ctx.fail(error.OutOfMemory);
                 return;
             } };
             continue;
         }
-        const row = res.rows[0];
-        const vals = ctx.gpa.alloc(Value, row.len) catch {
+        const rows = ctx.gpa.alloc([]Value, res.rows.len) catch {
             ctx.fail(error.OutOfMemory);
             return;
         };
-        for (row, 0..) |v, j| {
-            vals[j] = switch (v) {
-                .text => |s| .{ .text = ctx.gpa.dupe(u8, s) catch {
-                    ctx.fail(error.OutOfMemory);
-                    return;
-                } },
-                else => v,
+        for (res.rows, 0..) |row, ri| {
+            const vals = ctx.gpa.alloc(Value, row.len) catch {
+                ctx.fail(error.OutOfMemory);
+                return;
             };
+            for (row, 0..) |v, j| {
+                vals[j] = switch (v) {
+                    .text => |s| .{ .text = ctx.gpa.dupe(u8, s) catch {
+                        ctx.fail(error.OutOfMemory);
+                        return;
+                    } },
+                    else => v,
+                };
+            }
+            rows[ri] = vals;
         }
-        ctx.results[i] = .{ .vals = vals };
+        ctx.results[i] = .{ .rows = rows };
     }
 }
 
@@ -1696,27 +1702,50 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
     const plan = parser.parseStatement() catch return error.BadQuery;
     if (plan != .select) return error.NotSelect;
     const sel = plan.select;
-    if (sel.group_by.len != 0 or sel.having != null) return error.UnsupportedPartitionShape;
-    var accs = try gpa.alloc(Acc, sel.items.len);
+    const grouped = sel.group_by.len != 0;
+    var key_idx = std.ArrayList(usize).empty;
+    defer key_idx.deinit(gpa);
+    var agg_idx = std.ArrayList(usize).empty;
+    defer agg_idx.deinit(gpa);
+    var has_avg = false;
+    var has_count = false;
+    const accs = try gpa.alloc(Acc, sel.items.len);
     defer gpa.free(accs);
     for (sel.items, 0..) |it, i| {
-        if (it.expr.* != .call) return error.UnsupportedPartitionShape;
-        const c = it.expr.call;
-        if (c.distinct) return error.UnsupportedPartitionShape;
-        const kind: AccKind = if (std.ascii.eqlIgnoreCase(c.name, "count"))
-            .count
-        else if (std.ascii.eqlIgnoreCase(c.name, "sum"))
-            .sum
-        else if (std.ascii.eqlIgnoreCase(c.name, "avg"))
-            .avg
-        else if (std.ascii.eqlIgnoreCase(c.name, "min"))
-            .min
-        else if (std.ascii.eqlIgnoreCase(c.name, "max"))
-            .max
-        else
-            return error.UnsupportedPartitionShape;
-        accs[i] = .{ .kind = kind };
+        var is_agg = false;
+        if (it.expr.* == .call) {
+            const c = it.expr.call;
+            is_agg = std.ascii.eqlIgnoreCase(c.name, "count") or std.ascii.eqlIgnoreCase(c.name, "sum") or
+                std.ascii.eqlIgnoreCase(c.name, "avg") or std.ascii.eqlIgnoreCase(c.name, "min") or
+                std.ascii.eqlIgnoreCase(c.name, "max");
+            if (is_agg) {
+                if (c.distinct) return error.UnsupportedPartitionShape;
+                const kind: AccKind = if (std.ascii.eqlIgnoreCase(c.name, "count"))
+                    .count
+                else if (std.ascii.eqlIgnoreCase(c.name, "sum"))
+                    .sum
+                else if (std.ascii.eqlIgnoreCase(c.name, "avg"))
+                    .avg
+                else if (std.ascii.eqlIgnoreCase(c.name, "min"))
+                    .min
+                else
+                    .max;
+                if (kind == .avg) has_avg = true;
+                if (kind == .count) has_count = true;
+                accs[i] = .{ .kind = kind };
+                try agg_idx.append(gpa, i);
+                continue;
+            }
+        }
+        if (!grouped) return error.UnsupportedPartitionShape;
+        switch (it.expr.*) {
+            .star, .star_table => return error.UnsupportedPartitionShape,
+            else => {},
+        }
+        try key_idx.append(gpa, i);
     }
+    if (grouped and agg_idx.items.len == 0) return error.UnsupportedPartitionShape;
+    if (grouped and has_avg and !has_count) return error.UnsupportedPartitionShape;
 
     const results = try gpa.alloc(?PartResult, paths.len);
     defer gpa.free(results);
@@ -1749,11 +1778,20 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
     }
     if (ctx.err) |e| return e;
 
+    if (grouped) {
+        try outputGroups(io, gpa, sel, results, accs, key_idx.items, agg_idx.items);
+        const elapsed_g = std.Io.Clock.now(.awake, io).nanoseconds - started;
+        std.debug.print("partquery: {d} parts, {d:.3} ms\n", .{ paths.len, @as(f64, @floatFromInt(elapsed_g)) / 1e6 });
+        return;
+    }
+
     for (results, 0..) |maybe, pi| {
         const pr = maybe orelse continue;
-        if (pr.vals.len < accs.len) continue;
+        if (pr.rows.len == 0) continue;
+        const vals = pr.rows[0];
+        if (vals.len < accs.len) continue;
         for (accs, 0..) |*acc, i| {
-            const v = pr.vals[i];
+            const v = vals[i];
             switch (acc.kind) {
                 .count, .sum => {
                     if (!acc.init) {
@@ -1797,6 +1835,314 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
     try std.Io.File.stdout().writeStreamingAll(io, out.items);
     const elapsed = std.Io.Clock.now(.awake, io).nanoseconds - started;
     std.debug.print("partquery: {d} parts, {d:.3} ms\n", .{ paths.len, @as(f64, @floatFromInt(elapsed)) / 1e6 });
+}
+fn copyValue(gpa: std.mem.Allocator, v: Value) !Value {
+    return switch (v) {
+        .text => |s| .{ .text = try gpa.dupe(u8, s) },
+        else => v,
+    };
+}
+
+fn appendKey(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value) !void {
+    switch (v) {
+        .null => try buf.append(gpa, 0),
+        .int => |x| {
+            try buf.append(gpa, 1);
+            try buf.appendSlice(gpa, std.mem.asBytes(&x));
+        },
+        .uint => |x| {
+            try buf.append(gpa, 2);
+            try buf.appendSlice(gpa, std.mem.asBytes(&x));
+        },
+        .float => |x| {
+            try buf.append(gpa, 3);
+            try buf.appendSlice(gpa, std.mem.asBytes(&x));
+        },
+        .boolean => |x| {
+            try buf.append(gpa, 4);
+            try buf.append(gpa, @intFromBool(x));
+        },
+        .text => |s| {
+            try buf.append(gpa, 5);
+            const n: u32 = @intCast(s.len);
+            try buf.appendSlice(gpa, std.mem.asBytes(&n));
+            try buf.appendSlice(gpa, s);
+        },
+    }
+}
+
+fn sameExpr(a: *sql.Expr, b: *sql.Expr) bool {
+    return switch (a.*) {
+        .column => |x| switch (b.*) {
+            .column => |y| std.mem.eql(u8, x, y),
+            else => false,
+        },
+        .int => |x| switch (b.*) {
+            .int => |y| x == y,
+            else => false,
+        },
+        .string => |x| switch (b.*) {
+            .string => |y| std.mem.eql(u8, x, y),
+            else => false,
+        },
+        .call => |x| switch (b.*) {
+            .call => |y| blk: {
+                if (!std.ascii.eqlIgnoreCase(x.name, y.name) or x.star != y.star or x.distinct != y.distinct or x.args.len != y.args.len) break :blk false;
+                for (x.args, y.args) |xa, ya| if (!sameExpr(xa, ya)) break :blk false;
+                break :blk true;
+            },
+            else => false,
+        },
+        .binary => |x| switch (b.*) {
+            .binary => |y| x.op == y.op and sameExpr(x.lhs, y.lhs) and sameExpr(x.rhs, y.rhs),
+            else => false,
+        },
+        .negate => |x| switch (b.*) {
+            .negate => |y| sameExpr(x, y),
+            else => false,
+        },
+        .case_expr => |x| switch (b.*) {
+            .case_expr => |y| blk: {
+                if (x.whens.len != y.whens.len) break :blk false;
+                for (x.whens, y.whens) |xw, yw| if (!sameExpr(xw.cond, yw.cond) or !sameExpr(xw.then, yw.then)) break :blk false;
+                if ((x.else_expr == null) != (y.else_expr == null)) break :blk false;
+                if (x.else_expr) |xe| if (!sameExpr(xe, y.else_expr.?)) break :blk false;
+                break :blk true;
+            },
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn partOrderIndex(sel: *const sql.Select, e: *sql.Expr) ?usize {
+    switch (e.*) {
+        .int => |n| {
+            if (n >= 1 and @as(usize, @intCast(n)) <= sel.items.len) return @intCast(n - 1);
+        },
+        .column => |name| {
+            for (sel.items, 0..) |it, i| {
+                if (it.alias) |al| if (std.ascii.eqlIgnoreCase(al, name)) return i;
+                if (it.expr.* == .column) {
+                    const cn = it.expr.column;
+                    if (std.ascii.eqlIgnoreCase(cn, name)) return i;
+                }
+            }
+        },
+        else => {},
+    }
+    for (sel.items, 0..) |it, i| {
+        if (sameExpr(it.expr, e)) return i;
+    }
+    return null;
+}
+
+fn exprIndex(e: ?*sql.Expr) ?usize {
+    const x = e orelse return null;
+    if (x.* == .int and x.int >= 0) return @intCast(x.int);
+    return null;
+}
+
+fn finalAcc(acc: Acc) Value {
+    return switch (acc.kind) {
+        .count => .{ .int = @intFromFloat(acc.sum) },
+        .sum => if (acc.is_float) .{ .float = acc.sum } else .{ .int = @intFromFloat(acc.sum) },
+        .avg => .{ .float = if (acc.n > 0) acc.sum / acc.n else 0 },
+        .min, .max => acc.val,
+    };
+}
+
+fn updateAcc(acc: *Acc, v: Value) void {
+    switch (acc.kind) {
+        .count, .sum => {
+            if (!acc.init) {
+                acc.is_float = v == .float;
+                acc.init = true;
+            }
+            acc.sum += v.asFloat();
+        },
+        .min => {
+            if (!acc.init or Value.order(v, acc.val) == .lt) acc.val = v;
+            acc.init = true;
+        },
+        .max => {
+            if (!acc.init or Value.order(v, acc.val) == .gt) acc.val = v;
+            acc.init = true;
+        },
+        .avg => {},
+    }
+}
+
+const Group = struct { vals: []Value, accs: []Acc };
+
+fn groupValue(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Expr) ?Value {
+    const idx = partOrderIndex(sel, e) orelse return null;
+    return if (is_agg[idx]) finalAcc(g.accs[idx]) else g.vals[idx];
+}
+
+fn havingScalar(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Expr) ?Value {
+    return switch (e.*) {
+        .int => |x| .{ .int = x },
+        .float => |x| .{ .float = x },
+        .string => |x| .{ .text = x },
+        .column, .call => groupValue(sel, g, is_agg, e),
+        .negate => |x| blk: {
+            const v = havingScalar(sel, g, is_agg, x) orelse break :blk null;
+            break :blk switch (v) {
+                .int => |n| .{ .int = -n },
+                .float => |n| .{ .float = -n },
+                else => null,
+            };
+        },
+        else => null,
+    };
+}
+
+fn havingEval(sel: *const sql.Select, g: Group, is_agg: []const bool, e: *sql.Expr) bool {
+    switch (e.*) {
+        .binary => |b| {
+            if (b.op == .and_op) return havingEval(sel, g, is_agg, b.lhs) and havingEval(sel, g, is_agg, b.rhs);
+            if (b.op == .or_op) return havingEval(sel, g, is_agg, b.lhs) or havingEval(sel, g, is_agg, b.rhs);
+            const l = havingScalar(sel, g, is_agg, b.lhs) orelse return true;
+            const r = havingScalar(sel, g, is_agg, b.rhs) orelse return true;
+            const ord = Value.order(l, r);
+            return switch (b.op) {
+                .eq => ord == .eq,
+                .neq => ord != .eq,
+                .lt => ord == .lt,
+                .le => ord != .gt,
+                .gt => ord == .gt,
+                .ge => ord != .lt,
+                else => true,
+            };
+        },
+        .not => |x| return !havingEval(sel, g, is_agg, x),
+        else => {
+            const v = havingScalar(sel, g, is_agg, e) orelse return true;
+            return v.asFloat() != 0;
+        },
+    }
+}
+
+fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize) !void {
+    var groups = std.ArrayList(Group).empty;
+    defer {
+        for (groups.items) |g| {
+            gpa.free(g.vals);
+            gpa.free(g.accs);
+        }
+        groups.deinit(gpa);
+    }
+    var map = std.StringHashMap(usize).init(gpa);
+    defer map.deinit();
+    var kb = std.ArrayList(u8).empty;
+    defer kb.deinit(gpa);
+    var count_idx: ?usize = null;
+    for (agg_idx) |ai| {
+        if (accs[ai].kind == .count) {
+            count_idx = ai;
+            break;
+        }
+    }
+
+    for (results) |maybe| {
+        const pr = maybe orelse continue;
+        for (pr.rows) |row| {
+            if (row.len < sel.items.len) continue;
+            kb.clearRetainingCapacity();
+            for (key_idx) |ki| try appendKey(gpa, &kb, row[ki]);
+            var gi: usize = undefined;
+            if (map.get(kb.items)) |g| {
+                gi = g;
+            } else {
+                gi = groups.items.len;
+                const vals = try gpa.alloc(Value, sel.items.len);
+                for (vals) |*v| v.* = .null;
+                for (key_idx) |ki| vals[ki] = try copyValue(gpa, row[ki]);
+                const ga = try gpa.alloc(Acc, sel.items.len);
+                @memcpy(ga, accs);
+                for (agg_idx) |ai| ga[ai] = .{ .kind = accs[ai].kind };
+                try groups.append(gpa, .{ .vals = vals, .accs = ga });
+                try map.put(try gpa.dupe(u8, kb.items), gi);
+            }
+            const g = &groups.items[gi];
+            for (agg_idx) |ai| {
+                if (accs[ai].kind == .avg) {
+                    const n = if (count_idx) |ci| row[ci].asFloat() else 1;
+                    g.accs[ai].sum += row[ai].asFloat() * n;
+                    g.accs[ai].n += n;
+                    g.accs[ai].init = true;
+                } else updateAcc(&g.accs[ai], row[ai]);
+            }
+        }
+    }
+
+    const is_agg = try gpa.alloc(bool, sel.items.len);
+    defer gpa.free(is_agg);
+    @memset(is_agg, false);
+    for (agg_idx) |ai| is_agg[ai] = true;
+
+    const idxs = try gpa.alloc(u32, groups.items.len);
+    defer gpa.free(idxs);
+    for (idxs, 0..) |*x, i| x.* = @intCast(i);
+    var keep = std.ArrayList(u32).empty;
+    defer keep.deinit(gpa);
+    const src: []u32 = if (sel.having) |h| blk: {
+        for (idxs) |gi| if (havingEval(sel, groups.items[gi], is_agg, h)) try keep.append(gpa, gi);
+        break :blk keep.items;
+    } else idxs;
+
+    if (sel.order_by.len > 0) {
+        const ocols = try gpa.alloc(usize, sel.order_by.len);
+        defer gpa.free(ocols);
+        const odesc = try gpa.alloc(bool, sel.order_by.len);
+        defer gpa.free(odesc);
+        for (sel.order_by, 0..) |o, oi| {
+            ocols[oi] = partOrderIndex(sel, o.expr) orelse return error.UnsupportedOrder;
+            odesc[oi] = o.desc;
+        }
+        const Ctx = struct {
+            groups: []Group,
+            is_agg: []const bool,
+            ocols: []const usize,
+            odesc: []const bool,
+            fn value(self: @This(), g: Group, col: usize) Value {
+                return if (self.is_agg[col]) finalAcc(g.accs[col]) else g.vals[col];
+            }
+            fn less(self: @This(), a: u32, b: u32) bool {
+                const ga = self.groups[a];
+                const gb = self.groups[b];
+                for (self.ocols, self.odesc) |col, desc| {
+                    const ord = Value.order(self.value(ga, col), self.value(gb, col));
+                    if (ord == .eq) continue;
+                    return if (desc) ord == .gt else ord == .lt;
+                }
+                return false;
+            }
+        };
+        const ctx = Ctx{ .groups = groups.items, .is_agg = is_agg, .ocols = ocols, .odesc = odesc };
+        std.mem.sort(u32, src, ctx, Ctx.less);
+    }
+
+    const off = exprIndex(sel.offset) orelse 0;
+    const lim = exprIndex(sel.limit) orelse src.len;
+    const start = @min(off, src.len);
+    const end = @min(start + lim, src.len);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    for (src[start..end]) |gi| {
+        const g = groups.items[gi];
+        for (sel.items, 0..) |_, ci| {
+            if (ci > 0) try out.append(gpa, '\t');
+            const v = if (is_agg[ci]) finalAcc(g.accs[ci]) else g.vals[ci];
+            const sv = try engine_mod.formatValue(gpa, v);
+            defer gpa.free(sv);
+            try out.appendSlice(gpa, sv);
+        }
+        try out.append(gpa, '\n');
+    }
+    try std.Io.File.stdout().writeStreamingAll(io, out.items);
 }
 fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
