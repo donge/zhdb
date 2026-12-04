@@ -691,13 +691,15 @@ pub fn main(init: std.process.Init) !void {
                 defer eng.deinit();
                 try loadSnapshot(&eng, io, gpa, path);
                 const res = try eng.exec(a2, stmt);
+                var fmt = std.heap.ArenaAllocator.init(gpa);
+                defer fmt.deinit();
+                const fa = fmt.allocator();
                 var out2 = std.ArrayList(u8).empty;
                 defer out2.deinit(gpa);
                 for (res.rows) |row| {
                     for (row, 0..) |v, i| {
                         if (i > 0) try out2.append(gpa, '\t');
-                        const sv = try engine_mod.formatValue(gpa, v);
-                        defer gpa.free(sv);
+                        const sv = try engine_mod.formatValue(fa, v);
                         try out2.appendSlice(gpa, sv);
                     }
                     try out2.append(gpa, '\n');
@@ -1830,6 +1832,12 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
         }
 
         const main_res: ?engine_mod.Result = if (ctx.ncols > 0) blk: {
+            if (ctx.ncols == base_sel.items.len) {
+                break :blk eng.exec(a, stmt) catch |e| {
+                    ctx.fail(e);
+                    return;
+                };
+            }
             var fitems = a.alloc(sql.SelectItem, ctx.ncols) catch {
                 ctx.fail(error.OutOfMemory);
                 return;
@@ -2076,13 +2084,13 @@ fn partBench(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, queries_p
 
     part_quiet = true;
     defer part_quiet = false;
-    var qi: usize = 0;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \r\t");
-        if (line.len == 0) continue;
-        qi += 1;
-        for (0..@max(repeat, 1)) |_| {
+    for (0..@max(repeat, 1)) |_| {
+        var qi: usize = 0;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \r\t");
+            if (line.len == 0) continue;
+            qi += 1;
             const s0 = std.Io.Clock.now(.awake, io).nanoseconds;
             partQueryImpl(io, gpa, paths, line, jobs, engines) catch |e| {
                 std.debug.print("q{d}\tERROR {s}\n", .{ qi, @errorName(e) });
@@ -2091,6 +2099,21 @@ fn partBench(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, queries_p
             const ms = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - s0)) / 1e6;
             std.debug.print("q{d}\t{d:.3} ms\n", .{ qi, ms });
         }
+    }
+}
+
+fn freePartResult(gpa: std.mem.Allocator, pr: PartResult) void {
+    for (pr.rows) |row| {
+        for (row) |v| if (v == .text) gpa.free(v.text);
+        gpa.free(row);
+    }
+    gpa.free(pr.rows);
+}
+
+fn freePartResults(gpa: std.mem.Allocator, results: []?PartResult) void {
+    for (results) |maybe| {
+        const pr = maybe orelse continue;
+        freePartResult(gpa, pr);
     }
 }
 
@@ -2177,6 +2200,7 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
     const results = try gpa.alloc(?PartResult, paths.len);
     defer gpa.free(results);
     @memset(results, null);
+    defer freePartResults(gpa, results);
     const nrows = try gpa.alloc(usize, paths.len);
     defer gpa.free(nrows);
     @memset(nrows, 0);
@@ -2191,7 +2215,11 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
     for (sel.order_by, 0..) |o, oi| row_key_desc[oi] = o.desc;
     const distinct_sets = try gpa.alloc(std.StringHashMap(void), distinct_items.items.len);
     defer {
-        for (distinct_sets) |*m| m.deinit();
+        for (distinct_sets) |*m| {
+            var kit = m.iterator();
+            while (kit.next()) |entry| gpa.free(entry.key_ptr.*);
+            m.deinit();
+        }
         gpa.free(distinct_sets);
     }
     for (distinct_sets) |*m| m.* = std.StringHashMap(void).init(gpa);
@@ -2278,6 +2306,9 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
         }
     }
 
+    var fmt = std.heap.ArenaAllocator.init(gpa);
+    defer fmt.deinit();
+    const fa = fmt.allocator();
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
     for (accs, 0..) |acc, i| {
@@ -2294,8 +2325,7 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
             .min, .max => acc.val,
             .distinct => unreachable,
         };
-        const sv = try engine_mod.formatValue(gpa, v);
-        defer gpa.free(sv);
+        const sv = try engine_mod.formatValue(fa, v);
         try out.appendSlice(gpa, sv);
     }
     try out.append(gpa, '\n');
@@ -2530,14 +2560,16 @@ fn outputRows(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, result
     const start = @min(off, refs.items.len);
     const end = @min(start + lim, refs.items.len);
 
+    var fmt = std.heap.ArenaAllocator.init(gpa);
+    defer fmt.deinit();
+    const fa = fmt.allocator();
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
     for (refs.items[start..end]) |ref| {
         const ncols = @min(vis, ref.row.len);
         for (ref.row[0..ncols], 0..) |v, ci| {
             if (ci > 0) try out.append(gpa, '\t');
-            const sv = try engine_mod.formatValue(gpa, v);
-            defer gpa.free(sv);
+            const sv = try engine_mod.formatValue(fa, v);
             try out.appendSlice(gpa, sv);
         }
         try out.append(gpa, '\n');
@@ -2563,8 +2595,13 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
         }
     }
 
-    for (results) |maybe| {
-        const pr = maybe orelse continue;
+    var has_minmax = false;
+    for (accs) |acc| if (acc.kind == .min or acc.kind == .max) {
+        has_minmax = true;
+    };
+    for (0..results.len) |pi| {
+        const maybe = &results[pi];
+        const pr = maybe.* orelse continue;
         for (pr.rows) |row| {
             if (row.len < ncols) continue;
             kb.clearRetainingCapacity();
@@ -2592,6 +2629,10 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
                     g.accs[ai].init = true;
                 } else updateAcc(&g.accs[ai], row[col_map[ai]]);
             }
+        }
+        if (!has_minmax) {
+            freePartResult(gpa, pr);
+            maybe.* = null;
         }
     }
 
@@ -2677,6 +2718,9 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
     const start = @min(off, src.len);
     const end = @min(start + lim, src.len);
 
+    var fmt = std.heap.ArenaAllocator.init(gpa);
+    defer fmt.deinit();
+    const fa = fmt.allocator();
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
     for (src[start..end]) |gi| {
@@ -2687,8 +2731,7 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
                 const si = spec_for_item[ci].?;
                 break :blk Value{ .int = @as(i64, @intCast(distinct_counts[si][gi])) };
             } else if (is_agg[ci]) finalAcc(g.accs[ci]) else g.vals[ci];
-            const sv = try engine_mod.formatValue(gpa, v);
-            defer gpa.free(sv);
+            const sv = try engine_mod.formatValue(fa, v);
             try out.appendSlice(gpa, sv);
         }
         try out.append(gpa, '\n');

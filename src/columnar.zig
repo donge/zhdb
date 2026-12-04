@@ -110,8 +110,9 @@ for (0..self.nrows) |i| { const s = sd.at(i); @memcpy(buf[pos .. pos + s.len], s
 sd.bytes_owner = null; sd.bytes_cap = 0; sd.dict_ids = &.{}; } } pub fn isDeleted(self: *const Table, ri: usize) bool { const tb = self.tomb orelse return false; return (tb[ri / 8] >> @intCast(ri % 8)) & 1 != 0;
 } pub fn anyDeleted(self: *const Table) bool { const tb = self.tomb orelse return false; for (tb) |b| { if (b != 0) return true; } return false; } pub fn isNull(self: *const Table, ci: usize, ri: usize) bool {
 if (self.valid.len <= ci) return false; const v = self.valid[ci] orelse return false; if (ri / 8 >= v.len) return false; return (v[ri / 8] >> @intCast(ri % 8)) & 1 == 0; } fn encMapFor(self: *Table, a: std.mem.Allocator, ci: usize) ?*std.StringHashMap(u32) {
-if (self.enc_maps.len != self.cols.len) { self.enc_maps = a.alloc(?std.StringHashMap(u32), self.cols.len) catch return null; for (self.enc_maps) |*m| m.* = null; } if (self.enc_maps[ci] == null) {
-const e = self.enc[ci] orelse return null; var m = std.StringHashMap(u32).init(a); for (e.first, 0..) |first_row, id| { m.put(self.data[ci].strs.at(first_row), @intCast(id)) catch return null;
+_ = a; const ta = self.arena.allocator();
+if (self.enc_maps.len != self.cols.len) { self.enc_maps = ta.alloc(?std.StringHashMap(u32), self.cols.len) catch return null; for (self.enc_maps) |*m| m.* = null; } if (self.enc_maps[ci] == null) {
+const e = self.enc[ci] orelse return null; var m = std.StringHashMap(u32).init(ta); for (e.first, 0..) |first_row, id| { m.put(self.data[ci].strs.at(first_row), @intCast(id)) catch return null;
 } self.enc_maps[ci] = m; } return &self.enc_maps[ci].?; } pub fn padRows(self: *Table, a: std.mem.Allocator, target: usize) bool { if (self.nrows >= target) return true; const blank = a.alloc(Value, self.cols.len) catch return false;
 defer a.free(blank); for (blank) |*c| c.* = .{ .int = 0 }; while (self.nrows < target) { const ri = self.nrows; if (!self.appendRow(a, blank)) return false; self.setTomb(a, ri, true) catch return false;
 } return true; } pub fn appendRow(self: *Table, a: std.mem.Allocator, vals: []const Value) bool { if (self.data.len == 0) return false; if (self.dict_load.len == 0) self.demoteDictStrings();
