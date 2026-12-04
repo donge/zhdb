@@ -1606,6 +1606,42 @@ const PartResult = struct { rows: [][]Value };
 const BucketSink = struct {
     bufs: [64]std.ArrayList(u8) = @splat(std.ArrayList(u8).empty),
     mu: std.Io.Mutex = std.Io.Mutex.init,
+    dir: []const u8 = "",
+    rounds: usize = 0,
+    mem_bytes: usize = 0,
+    budget: usize = 512 << 20,
+
+    fn init(io: std.Io, gpa: std.mem.Allocator) !BucketSink {
+        var sk = BucketSink{};
+        if (std.c.getenv("ZHDB_BUCKET_MEM")) |v| {
+            const mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 512;
+            sk.budget = mb << 20;
+        }
+        const ts = std.Io.Clock.now(.awake, io).nanoseconds;
+        sk.dir = try std.fmt.allocPrint(gpa, ".zhdb_buckets_{d}", .{ts});
+        std.Io.Dir.cwd().createDirPath(io, sk.dir) catch {};
+        return sk;
+    }
+
+    fn spillLocked(self: *BucketSink, io: std.Io, gpa: std.mem.Allocator) !void {
+        for (&self.bufs, 0..) |*b, bi| {
+            if (b.items.len == 0) continue;
+            const path = try std.fmt.allocPrint(gpa, "{s}/b{d}_{d}.bin", .{ self.dir, bi, self.rounds });
+            defer gpa.free(path);
+            try writeFileChunked(io, path, b.items);
+            b.clearRetainingCapacity();
+        }
+        self.rounds += 1;
+        self.mem_bytes = 0;
+    }
+
+    fn deinit(self: *BucketSink, io: std.Io, gpa: std.mem.Allocator) void {
+        for (&self.bufs) |*b| b.deinit(gpa);
+        if (self.dir.len > 0) {
+            std.Io.Dir.cwd().deleteTree(io, self.dir) catch {};
+            gpa.free(self.dir);
+        }
+    }
 };
 var part_quiet = false;
 
@@ -1923,7 +1959,13 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
                         ctx.fail(error.OutOfMemory);
                         return;
                     };
+                    sk.mem_bytes += local[bi].items.len;
                 }
+                if (sk.mem_bytes > sk.budget) sk.spillLocked(ctx.io, ctx.gpa) catch {
+                    sk.mu.unlock(ctx.io);
+                    ctx.fail(error.OutOfMemory);
+                    return;
+                };
                 sk.mu.unlock(ctx.io);
                 ctx.results[i] = null;
                 continue;
@@ -2294,8 +2336,8 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
     }
     for (distinct_sets) |*m| m.* = std.StringHashMap(void).init(gpa);
 
-    var sink = BucketSink{};
-    defer for (&sink.bufs) |*b| b.deinit(gpa);
+    var sink = try BucketSink.init(io, gpa);
+    defer sink.deinit(io, gpa);
     var use_sink = distinct_items.items.len == 0 and sel.having == null and sel.limit != null and sel.order_by.len > 0 and agg_idx.items.len > 0 and key_idx.items.len > 0;
     if (use_sink) {
         for (agg_idx.items) |ai| switch (accs[ai].kind) {
@@ -3682,7 +3724,22 @@ fn bucketedGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, re
     const oa = out_arena.allocator();
 
     for (0..nb) |bi| {
-        const buf = buckets[bi].items;
+        var combined = std.ArrayList(u8).empty;
+        defer combined.deinit(gpa);
+        var buf: []const u8 = buckets[bi].items;
+        if (sink) |sk| {
+            if (sk.rounds > 0) {
+                combined.appendSlice(gpa, buf) catch return error.OutOfMemory;
+                for (0..sk.rounds) |r| {
+                    const path = std.fmt.allocPrint(gpa, "{s}/b{d}_{d}.bin", .{ sk.dir, bi, r }) catch return error.OutOfMemory;
+                    defer gpa.free(path);
+                    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 32)) catch continue;
+                    defer gpa.free(data);
+                    combined.appendSlice(gpa, data) catch return error.OutOfMemory;
+                }
+                buf = combined.items;
+            }
+        }
         var p: usize = 0;
         var map = std.StringHashMap(u32).init(gpa);
         defer map.deinit();

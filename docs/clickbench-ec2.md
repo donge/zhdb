@@ -224,38 +224,31 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: streaming bucket sink
+## 10M: streaming bucket sink with disk spill
 
-Workers now serialize each part's grouped rows into 64 hash buckets as
-soon as the part query finishes, then free the part rows immediately.
-The sink replaces the old pattern where every part's `PartResult` was
-kept until the merge phase.
+Workers serialize each part's grouped rows into 64 hash buckets and free
+the part rows immediately. The sink has a byte budget
+(`ZHDB_BUCKET_MEM`, default 512 MiB); when the in-memory buffers exceed
+it, each non-empty bucket is appended to a spill file and the buffer is
+reused. Merging one bucket reads its memory tail plus all spill files,
+then aggregates, so only one bucket's records are live.
 
-10 x 1M rows, raw mmap, 43 queries:
-
-```text
-jobs=2   14.9 s   peak 3,890,249,728 B (3.62 GiB)
-jobs=3   13.6 s   peak 4,506,238,976 B
-jobs=4   13.9 s   peak 5,048,844,288 B
-```
-
-Q31 alone:
+10 x 1M rows, raw mmap, 43 queries, 64 MiB budget:
 
 ```text
-jobs=2   3.3 s    peak 2.39 GiB
-jobs=4   2.65 s   peak 3.58 GiB
+jobs=2   15.6 s   peak 3,535,912,960 B (3.29 GiB)
+jobs=4   14.6 s   peak 4,867,866,624 B
+Q31 jobs=4  2.9 s   peak 3.39 GiB
 ```
 
-Peak is now below 4 GiB at jobs=2, down from 7.0 GiB. Hot is still
-14.9 s at that memory budget, about 3.7x the Rayforce target; jobs=4 is
-slightly faster but crosses 4 GiB.
+Without spill, jobs=2 was 14.9 s / 3.89 GB. Spill costs about 0.7 s on
+10M but bounds the sink independently of the number of parts.
 
-The sink accumulates about 490 MB of records for 10M, so 100M projects
-to roughly 5 GB of bucket records. Together with two concurrent part
-results this should fit 30 GiB, but the query time still scales with
-the full 100M scan and merge. An on-disk spill path is not implemented
-yet; the sink is memory-only.
+Hot is still ~15 s; the sink is no longer the memory ceiling, but the
+per-query scan and merge cost is unchanged. 100M would now have bounded
+sink memory, but still projects to roughly 150 s for 43 queries.
 
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
