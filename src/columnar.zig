@@ -28,7 +28,11 @@ a ^= std.mem.readInt(u64, text[len - 8 ..][0..8], .little) *% 0xC2B2AE3D27D4EB4F
 } fn grow(self: *DictLoad) !void { const ncap: usize = if (self.tab.len == 0) 1 << 12 else self.tab.len * 2; const nt = try self.gpa.alloc(u32, ncap); @memset(nt, 0); const nmask = ncap - 1;
 for (0..self.ndv) |id| { const h = hashOf(self.bytes[self.offs[id]..self.offs[id + 1]]); var slot = @as(usize, h) & nmask; while (nt[slot] != 0) slot = (slot + 1) & nmask; nt[slot] = @intCast(id + 1);
 } if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = nt; self.mask = nmask; } fn intern(self: *DictLoad, text: []const u8) !u32 { if (self.tab.len == 0 or (self.ndv + 1) * 10 >= self.tab.len * 8) try self.grow();
-const h = hashOf(text); var slot = @as(usize, h) & self.mask; while (true) { const e = self.tab[slot]; if (e == 0) { if (self.used + text.len > self.bytes.len or self.ndv + 1 >= self.offs.len) return error.NoSpaceLeft;
+const h = hashOf(text); var slot = @as(usize, h) & self.mask; while (true) { const e = self.tab[slot]; if (e == 0) {
+if (self.used + text.len > self.bytes.len) { var ncap: usize = if (self.bytes.len == 0) 4096 else self.bytes.len * 2; while (ncap < self.used + text.len) ncap *= 2;
+const nb = try self.gpa.alloc(u8, ncap); if (self.used > 0) @memcpy(nb[0..self.used], self.bytes[0..self.used]); if (self.bytes.len > 0) self.gpa.free(self.bytes); self.bytes = nb; }
+if (self.ndv + 1 >= self.offs.len) { var n: usize = if (self.offs.len == 0) 4096 else self.offs.len * 2; while (n < self.ndv + 2) n *= 2;
+const no = try self.gpa.alloc(u32, n); if (self.ndv > 0) @memcpy(no[0..self.ndv], self.offs[0..self.ndv]); if (self.offs.len > 0) self.gpa.free(self.offs); self.offs = no; }
 const off = self.used; if (text.len > 0) @memcpy(self.bytes[off .. off + text.len], text); self.used += text.len; self.offs[self.ndv] = @intCast(off); self.ndv += 1; self.offs[self.ndv] = @intCast(self.used);
 const id: u32 = @intCast(self.ndv - 1); self.tab[slot] = id + 1; return id; } const id: u32 = e - 1; if (
 std.mem.eql(u8, text, self.bytes[self.offs[id]..self.offs[id + 1]])) return id; slot = (slot + 1) & self.mask; } } fn deinit(self: *DictLoad) void { if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = &.{};

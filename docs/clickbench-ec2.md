@@ -247,6 +247,36 @@ At 100M the load projection is about 208 s versus the 130 s target; the
 remaining costs are per-part string dictionary construction and the
 global string merge. No 100M run has been made yet.
 
+## 100M load attempt and the memory fix
+
+The official 105-column `hits.tsv` (70 GB, 99,997,497 rows) was downloaded
+and the arm64 build succeeded on a c8g.4xlarge spot. The first
+`partloadraw` runs used the raw-string fast path:
+
+```text
+100k rows/part, 16 jobs: RSS 30.6 GB, no part written
+ 50k rows/part, 16 jobs: RSS 28.0 GB, no part written
+```
+
+The instance was terminated; no 100M hot or peak numbers were produced.
+
+Root cause: part tables were built with raw (non-dictionary) string
+columns, and 16 workers each held a full 105-column part. The string
+buffers grew by copying and the arena retained the old copies.
+
+Fix: `DictLoad` now grows its byte and offset buffers on demand, and
+`partloadraw` gives every string column a 1 MiB dictionary buffer while
+parsing. Strings are therefore interned during the TSV scan instead of
+being materialised as raw row buffers. Local 10M/25-col validation:
+
+```text
+partloadraw  17.80 s   peak 6.11 GiB
+```
+
+The 100M load still has to be rerun with this build; no 100M result is
+claimed.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
