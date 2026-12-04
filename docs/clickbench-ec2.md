@@ -192,6 +192,38 @@ per-part query, inside the 4 s hot target for this shape. GROUP BY,
 HAVING, COUNT(DISTINCT), and star projection are the next merge-plan
 extensions; until they exist the 43-query hot total is not comparable.
 
+## 10M/25 partition correctness and smaller parts
+
+The 10M/25 TSV was split into 100 x 100k-row parts with 16 workers:
+
+```text
+# parts 100
+# rows_per_part 100000
+# jobs 16
+wall 10.53 s
+peak RSS 6,136,266,752 B
+bytes 849,376,856
+```
+
+Using 100k-row parts instead of 1M-row parts cut the 10M partition load from
+25.3 s to 10.53 s and kept peak RSS near 6.1 GiB. At 100M this projects to
+1000 parts / 16 workers; CPU is roughly 10x the 10M run, still inside the
+130 s target if the 78 GB input can be read quickly enough.
+
+The partition query merge was checked on the 10 x 1M-row parts:
+
+- Scalar: Q1=10,000,000; Q2=202,134; Q3=80778/1000000/1604.08959;
+  Q4 matches; Q7 min/max; Q20=95; Q30 +1/+2 sums exact.
+- Grouped: Q8/Q13/Q16/Q34/Q37/Q43 match the single-table rows exactly.
+- Q27 returns 12 groups and counts matching DuckDB; the single-table path
+  returns only 5, a separate single-engine HAVING bug.
+- Q31/Q32 differ from the single table only in count=1 tie order.
+
+COUNT(DISTINCT) and the row-projection queries (Q19, Q23-Q26) are not in
+this slice. The per-query part reload also means the 43-query hot total is
+not yet competitive: a 100M scan needs a block-wise part cache rather than
+loading every 1M-row part in full for each query.
+
 ## Verdict
 
 The current engine is **not ready** for a competitive ClickBench 100M
