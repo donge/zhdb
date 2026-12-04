@@ -2628,6 +2628,7 @@ fn outputRows(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, result
 }
 
 fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize, distinct_items: []const usize, distinct_sets: []const std.StringHashMap(void), col_map: []const usize, ncols: usize) !void {
+    if (distinct_items.len == 0 and try bucketedGroups(io, gpa, sel, results, accs, key_idx, agg_idx, col_map, ncols)) return;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -3504,4 +3505,207 @@ fn partBenchRaw(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, querie
             std.debug.print("q{d}\t{d:.3} ms\n", .{ qi, ms });
         }
     }
+}
+
+fn rdSerVal(buf: []const u8, p: *usize) !Value {
+    if (p.* >= buf.len) return error.BadRaw;
+    const tag = buf[p.*];
+    p.* += 1;
+    switch (tag) {
+        0 => return .null,
+        1 => {
+            if (p.* + 8 > buf.len) return error.BadRaw;
+            const v = std.mem.readInt(i64, buf[p.*..][0..8], .little);
+            p.* += 8;
+            return .{ .int = v };
+        },
+        3 => {
+            if (p.* + 8 > buf.len) return error.BadRaw;
+            const v = std.mem.readInt(u64, buf[p.*..][0..8], .little);
+            p.* += 8;
+            return .{ .float = @bitCast(v) };
+        },
+        else => return .null,
+    }
+}
+
+fn bucketedGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize, col_map: []const usize, ncols: usize) !bool {
+    if (sel.having != null or sel.limit == null or sel.order_by.len == 0) return false;
+    if (agg_idx.len == 0) return false;
+    for (agg_idx) |ai| switch (accs[ai].kind) {
+        .count, .sum, .avg => {},
+        else => return false,
+    };
+    var count_slot: ?usize = null;
+    for (agg_idx, 0..) |ai, as| if (accs[ai].kind == .count) {
+        count_slot = as;
+    };
+    const agg_slot = try gpa.alloc(u16, sel.items.len);
+    defer gpa.free(agg_slot);
+    @memset(agg_slot, NO_SLOT);
+    for (agg_idx, 0..) |ai, as| agg_slot[ai] = @intCast(as);
+    const order_slot = try gpa.alloc(u16, sel.order_by.len);
+    defer gpa.free(order_slot);
+    for (sel.order_by, 0..) |o, oi| {
+        const ci = partOrderIndex(sel, o.expr) orelse return false;
+        if (agg_slot[ci] == NO_SLOT) return false;
+        order_slot[oi] = agg_slot[ci];
+    }
+    var total_rows: usize = 0;
+    for (results) |m| if (m) |pr| {
+        total_rows += pr.rows.len;
+    };
+    if (total_rows < 200_000) return false;
+
+    const nb: usize = 64;
+    const buckets = try gpa.alloc(std.ArrayList(u8), nb);
+    defer gpa.free(buckets);
+    for (buckets) |*b| b.* = .empty;
+    defer for (buckets) |*b| b.deinit(gpa);
+    var kb = std.ArrayList(u8).empty;
+    defer kb.deinit(gpa);
+
+    for (0..results.len) |pi| {
+        const maybe = &results[pi];
+        const pr = maybe.* orelse continue;
+        for (pr.rows) |row| {
+            if (row.len < ncols) continue;
+            kb.clearRetainingCapacity();
+            for (key_idx) |ki| try appendKey(gpa, &kb, row[col_map[ki]]);
+            const h = std.hash.Wyhash.hash(0, kb.items);
+            const b = &buckets[h & (nb - 1)];
+            try appU32(gpa, b, @intCast(kb.items.len));
+            try b.appendSlice(gpa, kb.items);
+            for (agg_idx) |ai| try appendKey(gpa, b, row[col_map[ai]]);
+        }
+        freePartResult(gpa, pr);
+        maybe.* = null;
+    }
+
+    const off = exprIndex(sel.offset) orelse 0;
+    const lim = exprIndex(sel.limit) orelse 0;
+    const kk = off + lim;
+    var cand_keys = std.ArrayList([]const u8).empty;
+    defer cand_keys.deinit(gpa);
+    var cand_acc = std.ArrayList(Acc).empty;
+    defer cand_acc.deinit(gpa);
+    var out_arena = std.heap.ArenaAllocator.init(gpa);
+    defer out_arena.deinit();
+    const oa = out_arena.allocator();
+
+    for (0..nb) |bi| {
+        const buf = buckets[bi].items;
+        var p: usize = 0;
+        var map = std.StringHashMap(u32).init(gpa);
+        defer map.deinit();
+        var keys = std.ArrayList([]const u8).empty;
+        defer keys.deinit(gpa);
+        var store = std.ArrayList(Acc).empty;
+        defer store.deinit(gpa);
+        while (p < buf.len) {
+            const klen: usize = try rdU32(buf, &p);
+            if (p + klen > buf.len) break;
+            const key = buf[p .. p + klen];
+            p += klen;
+            const gop = try map.getOrPut(key);
+            var gi: u32 = undefined;
+            if (gop.found_existing) {
+                gi = gop.value_ptr.*;
+            } else {
+                gi = @intCast(keys.items.len);
+                gop.value_ptr.* = gi;
+                try keys.append(gpa, key);
+                for (agg_idx) |ai| try store.append(gpa, .{ .kind = accs[ai].kind });
+            }
+            var vals: [16]Value = undefined;
+            for (agg_idx, 0..) |_, as| vals[as] = try rdSerVal(buf, &p);
+            for (agg_idx, 0..) |ai, as| {
+                const ap = &store.items[@as(usize, gi) * agg_idx.len + as];
+                if (accs[ai].kind == .avg) {
+                    const w = if (count_slot) |cs| vals[cs].asFloat() else 1;
+                    ap.sum += vals[as].asFloat() * w;
+                    ap.n += w;
+                    ap.init = true;
+                } else updateAcc(ap, vals[as]);
+            }
+        }
+        var idxs = try gpa.alloc(u32, keys.items.len);
+        defer gpa.free(idxs);
+        for (idxs, 0..) |*x, i| x.* = @intCast(i);
+        // single sort key: aggregate slot
+        const desc = sel.order_by[0].desc;
+        const BC = struct {
+            store: []const Acc,
+            nagg: usize,
+            slot: u16,
+            desc: bool,
+            fn lt(self: @This(), a: u32, b: u32) bool {
+                const aa = finalAcc(self.store[@as(usize, a) * self.nagg + self.slot]);
+                const bb = finalAcc(self.store[@as(usize, b) * self.nagg + self.slot]);
+                const ord = Value.order(aa, bb);
+                if (ord == .eq) return a < b;
+                return if (self.desc) ord == .gt else ord == .lt;
+            }
+        };
+        std.mem.sort(u32, idxs, BC{ .store = store.items, .nagg = agg_idx.len, .slot = order_slot[0], .desc = desc }, BC.lt);
+        const take = @min(kk, idxs.len);
+        for (idxs[0..take]) |gi| {
+            try cand_keys.append(gpa, try oa.dupe(u8, keys.items[gi]));
+            for (0..agg_idx.len) |as| try cand_acc.append(gpa, store.items[@as(usize, gi) * agg_idx.len + as]);
+        }
+    }
+
+    const nagg = agg_idx.len;
+    var idxs = try gpa.alloc(u32, cand_keys.items.len);
+    defer gpa.free(idxs);
+    for (idxs, 0..) |*x, i| x.* = @intCast(i);
+    const GC = struct {
+        store: []const Acc,
+        nagg: usize,
+        slot: u16,
+        desc: bool,
+        fn lt(self: @This(), a: u32, b: u32) bool {
+            const aa = finalAcc(self.store[@as(usize, a) * self.nagg + self.slot]);
+            const bb = finalAcc(self.store[@as(usize, b) * self.nagg + self.slot]);
+            const ord = Value.order(aa, bb);
+            if (ord == .eq) return a < b;
+            return if (self.desc) ord == .gt else ord == .lt;
+        }
+    };
+    std.mem.sort(u32, idxs, GC{ .store = cand_acc.items, .nagg = nagg, .slot = order_slot[0], .desc = sel.order_by[0].desc }, GC.lt);
+    const start = @min(off, idxs.len);
+    const end = @min(start + lim, idxs.len);
+    var fmt = std.heap.ArenaAllocator.init(gpa);
+    defer fmt.deinit();
+    const fa = fmt.allocator();
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    for (idxs[start..end]) |ci| {
+        const key = cand_keys.items[ci];
+        var kp: usize = 0;
+        for (sel.items, 0..) |_, item| {
+            if (item > 0) try out.append(gpa, '\t');
+            var v: Value = .null;
+            if (keySlotOf(key_idx, item)) |_| {
+                v = try rdSerVal(key, &kp);
+            } else if (agg_slot[item] != NO_SLOT) {
+                v = finalAcc(cand_acc.items[@as(usize, ci) * nagg + agg_slot[item]]);
+            }
+            const sv = try engine_mod.formatValue(fa, v);
+            try out.appendSlice(gpa, sv);
+        }
+        try out.append(gpa, '\n');
+    }
+    if (!part_quiet) try std.Io.File.stdout().writeStreamingAll(io, out.items);
+    return true;
+}
+
+fn keySlotOf(keys: []const usize, item: usize) ?usize {
+    for (keys, 0..) |k, i| if (k == item) return i;
+    return null;
+}
+
+fn countAgg(idx: []const usize, accs: []const Acc) ?usize {
+    for (idx) |ai| if (accs[ai].kind == .count) return ai;
+    return null;
 }
