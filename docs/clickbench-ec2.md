@@ -224,38 +224,33 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: mmap raw parts with JIT
+## 10M: bucketed high-cardinality group merge
 
-A query-oriented raw representation now sits next to the compressed ZDB
-snapshot:
+Grouped queries with a `LIMIT` and only COUNT/SUM/AVG aggregates now
+serialize each part's groups into 64 hash buckets, free the part rows,
+then aggregate one bucket at a time. Only one bucket's group table is
+live, instead of the full 10M-group table.
 
-- `partraw` converts each part into per-column files.
-- integers are narrowed by value range (1/2/4/8 bytes).
-- `partbenchraw` mmaps the columns and points `Table.Data` directly into
-  the mappings; there is no per-part decode or copy.
-- JIT group kernels now accept mmapped `ints8/16/32` keys by materialising
-  a per-part i64 key view, and the two-pass JIT sum path reads narrow sum
-  columns through `Data.intAt` instead of casting them to `i64*`.
-
-10 x 1M rows:
+10 x 1M rows, raw mmap:
 
 ```text
-raw size                      1.9 GB      (ZDB: 849 MB)
-raw load all 10 parts         158 ms
-43 queries, first pass      14.7 s
-43 queries, second pass     15.0 s
-peak RSS                     7.0 GiB
+jobs=16  43 queries 14.7 s   peak 7.0 GiB
+jobs=4   43 queries 13.9 s   peak 5.7 GiB
+jobs=2   43 queries 17.2 s   peak 4.5 GiB
+Q31      jobs=16     2.7 s  (was 3.4 s)
 ```
 
-`COUNT(*)` peaks at 452 MB instead of 5.0 GiB, and Q10/Q23/Q33 match the
-single-table engine. At 100M the raw files project to about 19 GB, still
-below Rayforce's 20.9 GB.
+Peak is now dominated by the concurrently materialised part results:
+each 1M-row part holds roughly 430 MB of rows, so 10 workers alone
+account for >4 GiB before the merge starts. The bucket table itself is
+small (Q31 writes 490 MB of records; the largest bucket is 7.7 MB).
 
-Hot time and peak are still dominated by the high-cardinality group
-table, not the input. Q10 still takes ~570 ms and Q31 ~3.4 s on 10M,
-while the single-table engine does the whole 43-query set in 1.77 s.
-At 100M the group state still projects past 30 GiB.
+The target is therefore not reached: jobs=2 is still 4.5 GiB and 17 s,
+while jobs=4 is 5.7 GiB and 13.9 s. Streaming part results into the
+buckets as they are produced is the next required step, followed by an
+on-disk spill path for 100M.
 
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
