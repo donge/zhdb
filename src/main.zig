@@ -177,7 +177,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
         }
         if (rows_per == 0) rows_per = 1_000_000;
-        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1), false, false);
+        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1), false, false, null);
     } else if (std.mem.eql(u8, cmd, "partloadraw")) {
         const src = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
@@ -189,13 +189,15 @@ pub fn main(init: std.process.Init) !void {
         };
         var rows_per: usize = 1_000_000;
         var jobs: usize = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+        var schema_path: ?[]const u8 = null;
         while (args.next()) |a| {
             if (std.mem.startsWith(u8, a, "--rows=")) rows_per = std.fmt.parseInt(usize, a["--rows=".len..], 10) catch rows_per;
             if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
+            if (std.mem.startsWith(u8, a, "--schema=")) schema_path = a["--schema=".len..];
         }
         if (rows_per == 0) rows_per = 1_000_000;
         std.Io.Dir.cwd().createDirPath(io, outdir) catch {};
-        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1), true, true);
+        try partLoad(io, gpa, src, outdir, rows_per, @max(jobs, 1), true, true, schema_path);
     } else if (std.mem.eql(u8, cmd, "partquery")) {
         const parts_dir = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
@@ -1664,23 +1666,33 @@ fn buildPartRange(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, start: 
     std.debug.print("part {s}: {d} rows, {d} bytes\n", .{ path, ct.nrows, buf.items.len });
 }
 
-fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const u8, rows_per: usize, jobs: usize, raw: bool, fast: bool) !void {
+fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const u8, rows_per: usize, jobs: usize, raw: bool, fast: bool, schema_path: ?[]const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, src, .{});
     const fsize: usize = @intCast((try file.stat(io)).size);
     const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     file.close(io);
-    const nl = std.mem.indexOfScalar(u8, bytes, '\n') orelse return error.BadHeader;
-    const header = bytes[0..nl];
-    if (!std.mem.startsWith(u8, header, "#schema:")) return error.BadHeader;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    var data_start: usize = 0;
+    var header: []const u8 = undefined;
+    if (schema_path) |sp| {
+        const sb = try std.Io.Dir.cwd().readFileAlloc(io, sp, a, .limited(1 << 20));
+        header = std.mem.trimEnd(u8, sb, "\r\n");
+        if (!std.mem.startsWith(u8, header, "#schema:")) return error.BadHeader;
+        data_start = 0;
+    } else {
+        const nl = std.mem.indexOfScalar(u8, bytes, '\n') orelse return error.BadHeader;
+        header = bytes[0..nl];
+        if (!std.mem.startsWith(u8, header, "#schema:")) return error.BadHeader;
+        data_start = nl + 1;
+    }
     const defs = try parseSchemaDefs(a, header["#schema:".len..]);
 
     var starts = std.ArrayList(usize).empty;
     defer starts.deinit(gpa);
-    try starts.append(gpa, nl + 1);
-    var pos = nl + 1;
+    try starts.append(gpa, data_start);
+    var pos = data_start;
     var rows: usize = 0;
     while (std.mem.indexOfScalarPos(u8, bytes, pos, '\n')) |x| {
         pos = x + 1;
