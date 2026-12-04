@@ -224,47 +224,45 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: all 43 shapes, stable resident benchmark, hot still behind
+## 10M: top-K merge and the memory ceiling
 
-`partquery` now merges scalar/grouped `COUNT(DISTINCT)` and row
-projections with a global `ORDER BY`/`LIMIT`. All 43 queries exit 0 on
-`/tmp/parts10m`; Q23/Q25/Q26 are byte-identical to the single-table
-engine and Q24 differs only in `EventTime` tie order.
+`partquery` handles all 43 shapes, including scalar/grouped
+`COUNT(DISTINCT)` and row projections with a global `ORDER BY`/`LIMIT`.
+Q23/Q25/Q26 are byte-identical to the single-table engine; Q24 differs
+only in `EventTime` tie order.
 
-The `partbench` segfault was not engine reuse. `formatValue` returns
-static strings for `.null`, `.text`, and `.boolean`, but the partquery
-output paths called `gpa.free` on every formatted value. That corrupted
-the heap and only showed up when a process stayed alive across many
-queries. Formatting now uses a per-output arena. With that fixed,
-`partbench` completes all 43 queries and can repeat them.
+The old `partbench` segfault was heap corruption from freeing
+`formatValue`'s static strings. Output formatting now uses arena storage,
+so a resident benchmark completes all 43 queries and can repeat them.
 
-10 x 1M-row parts, 16 jobs:
-
-```text
-partbench load                         1,518 ms
-43 queries, first pass                17,562 ms
-43 queries, second pass               19,436 ms
-peak RSS (10M)                     8,922,562,560 B
-single-table 10M, loaded once          1,766 ms
-Rayforce hot target                    4,036 ms
-```
-
-Per-query hotspots:
+For grouped queries, ordering now uses a bounded top-K heap when a
+`LIMIT` is present instead of sorting every group. Combined with freeing
+each part's rows as soon as it is merged, 10M hot 43 went from 25.3 s to:
 
 ```text
-Q31  GROUP BY UserID, SearchPhrase      3.9 s / 5.7 s
-Q32  GROUP BY WatchID, ClientIP         2.1 s
-Q34  GROUP BY URL                       1.4 s
-Q35  GROUP BY 1, URL                    1.4 s
+10 x 1M parts, 16 jobs
+43 queries                            16,167 ms
+peak RSS                        6,955,876,352 B
+single-table 10M hot 43               1,766 ms
+Rayforce hot target                   4,036 ms
 ```
 
-Freeing each part's rows as soon as it has been merged cut the
-first-pass total from 25.3 s to 17.6 s, but the global group table is
-still the bottleneck: Q31 alone reaches about 8.8 GiB on 10M rows. At
-100M that extrapolates past the 30 GiB instance, so the 100M run is
-deferred until the merge is streaming/batched and group records are
-compact.
+The remaining blocker is memory, not just merge time. Loading only
+`COUNT(*)` shows the cost of keeping parts resident:
 
+```text
+10 x 1M parts     1.92 s/query    4,985,487,360 B peak
+100 x 100k parts  2.23 s/query    1,213,087,744 B peak
+```
+
+That is 5.0 GiB for a 10M-row resident set, so 100M would need about
+50 GiB before any group table is built. Small parts keep the peak near
+1.2 GiB but make every query reload 100 parts; the 43-query hot total
+becomes reload-bound. A 100M run is therefore deferred until snapshot
+columns can be queried from mmap/compressed blocks instead of being
+decoded into owned arrays at load time.
+
+## Verdict
 ## Verdict
 ## Verdict
 

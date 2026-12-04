@@ -2675,6 +2675,11 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
         break :blk keep.items;
     } else idxs;
 
+    const off = exprIndex(sel.offset) orelse 0;
+    const lim = exprIndex(sel.limit) orelse src.len;
+    var top = std.ArrayList(u32).empty;
+    defer top.deinit(gpa);
+    var final_src: []const u32 = src;
     if (sel.order_by.len > 0) {
         const ocols = try gpa.alloc(usize, sel.order_by.len);
         defer gpa.free(ocols);
@@ -2708,22 +2713,60 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
                 }
                 return false;
             }
+            fn worse(self: @This(), a: u32, b: u32) bool {
+                return self.less(b, a);
+            }
+            fn siftUp(self: @This(), h: []u32, start_i: usize) void {
+                var i = start_i;
+                while (i > 0) {
+                    const p = (i - 1) / 2;
+                    if (!self.worse(h[i], h[p])) break;
+                    std.mem.swap(u32, &h[i], &h[p]);
+                    i = p;
+                }
+            }
+            fn siftDown(self: @This(), h: []u32, start_i: usize) void {
+                var i = start_i;
+                while (true) {
+                    const l = 2 * i + 1;
+                    if (l >= h.len) break;
+                    var w = l;
+                    if (l + 1 < h.len and self.worse(h[l + 1], h[l])) w = l + 1;
+                    if (!self.worse(h[w], h[i])) break;
+                    std.mem.swap(u32, &h[w], &h[i]);
+                    i = w;
+                }
+            }
         };
         const ctx = Ctx{ .groups = groups.items, .is_agg = is_agg, .ocols = ocols, .odesc = odesc, .accs = accs, .spec_for_item = spec_for_item, .distinct_counts = distinct_counts };
-        std.mem.sort(u32, src, ctx, Ctx.less);
+        const want = if (sel.limit != null) @min(src.len, off + lim) else src.len;
+        if (sel.limit != null and want < src.len) {
+            try top.ensureTotalCapacity(gpa, want);
+            for (src) |gi| {
+                if (top.items.len < want) {
+                    top.appendAssumeCapacity(gi);
+                    ctx.siftUp(top.items, top.items.len - 1);
+                } else if (want > 0 and ctx.less(gi, top.items[0])) {
+                    top.items[0] = gi;
+                    ctx.siftDown(top.items, 0);
+                }
+            }
+            std.mem.sort(u32, top.items, ctx, Ctx.less);
+            final_src = top.items;
+        } else {
+            std.mem.sort(u32, src, ctx, Ctx.less);
+        }
     }
 
-    const off = exprIndex(sel.offset) orelse 0;
-    const lim = exprIndex(sel.limit) orelse src.len;
-    const start = @min(off, src.len);
-    const end = @min(start + lim, src.len);
+    const start = @min(off, final_src.len);
+    const end = @min(start + lim, final_src.len);
 
     var fmt = std.heap.ArenaAllocator.init(gpa);
     defer fmt.deinit();
     const fa = fmt.allocator();
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    for (src[start..end]) |gi| {
+    for (final_src[start..end]) |gi| {
         const g = groups.items[gi];
         for (sel.items, 0..) |_, ci| {
             if (ci > 0) try out.append(gpa, '\t');
