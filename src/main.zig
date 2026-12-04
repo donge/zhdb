@@ -1567,7 +1567,10 @@ fn buildPartTableFast(gpa: std.mem.Allocator, bytes: []const u8, start: usize, e
             else => .str,
         } };
     }
-    const ct = try columnar_mod.Table.buildEmpty(gpa, cols, rows + 1, null, null, null, null);
+    const caps = try gpa.alloc(usize, defs.len);
+    defer gpa.free(caps);
+    for (cols, 0..) |c, i| caps[i] = if (c.kind == .str) 1 << 20 else 0;
+    const ct = try columnar_mod.Table.buildEmpty(gpa, cols, rows + 1, caps, null, null, null);
     errdefer ct.destroy(gpa);
     const vals = try gpa.alloc(Value, defs.len);
     defer gpa.free(vals);

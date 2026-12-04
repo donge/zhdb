@@ -270,8 +270,13 @@ parsing. Strings are therefore interned during the TSV scan instead of
 being materialised as raw row buffers. Local 10M/25-col validation:
 
 ```text
-partloadraw  17.80 s   peak 6.11 GiB
+partloadraw   9.70 s   peak 5.92 GiB
+partglobal    5.55 s
+total load   15.25 s
 ```
+
+The dictionary path also removed the second string pass, cutting raw load
+from 17.8 s to 9.7 s on the same 10M data.
 
 The 100M load still has to be rerun with this build; no 100M result is
 claimed.
