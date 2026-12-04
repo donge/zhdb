@@ -224,6 +224,46 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
+## 10M: complete 43-query coverage and the hot gap
+
+`partquery` now merges `COUNT(DISTINCT)` (scalar and grouped) and row
+projections with a global `ORDER BY`/`LIMIT` (Q19, Q23-Q26). On
+`/tmp/parts10m` all 43 queries exit 0.
+
+Correctness against the single-table engine on 10M:
+
+- Q5/Q6: 1,530,334 and 835,093, exact.
+- Q9/Q10: exact, including per-group `COUNT(DISTINCT)`.
+- Q23/Q25/Q26: byte-identical ten rows.
+- Q24: same ten rows, only `EventTime` tie order differs.
+
+Timing, 10 x 1M-row parts, 16 jobs:
+
+```text
+partquery, reload parts per query     82,761 ms for 43 queries
+partbench, parts resident             25,283 ms for 43 queries
+partbench peak RSS                    7,253,295,104 B
+single-table 10M, loaded once          1,766 ms for 43 queries
+```
+
+The 43-query hot total is therefore still far from Rayforce's 4.036 s.
+The dominant cost is the per-part hash merge of high-cardinality groups:
+
+```text
+Q31  7,707 ms  (2,336 ms per-part exec + 2,600 ms merge)
+Q32  3,091 ms
+Q34  2,257 ms
+Q35  2,543 ms
+```
+
+Moving group storage into an arena removed several million small
+allocations, but the merge still serializes millions of string keys.
+An additional blocker: reusing loaded snapshot engines across queries in
+`partbench` currently segfaults around Q12, even with one job, while the
+fresh-engine-per-query `partquery` path is stable. That reuse bug must be
+fixed before a 100M run, otherwise the query phase either crashes or
+pays a full part reload per query.
+
 ## Verdict
 
 The current engine is **not ready** for a competitive ClickBench 100M

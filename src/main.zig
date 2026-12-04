@@ -192,6 +192,22 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
         }
         try partQuery(io, gpa, parts_dir, query_text, @max(jobs, 1));
+    } else if (std.mem.eql(u8, cmd, "partbench")) {
+        const parts_dir = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        const queries_path = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        var jobs: usize = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+        var repeat: usize = 1;
+        while (args.next()) |a| {
+            if (std.mem.startsWith(u8, a, "--jobs=")) jobs = std.fmt.parseInt(usize, a["--jobs=".len..], 10) catch jobs;
+            if (std.mem.startsWith(u8, a, "--repeat=")) repeat = std.fmt.parseInt(usize, a["--repeat=".len..], 10) catch repeat;
+        }
+        try partBench(io, gpa, parts_dir, queries_path, @max(repeat, 1), @max(jobs, 1));
     } else if (std.mem.eql(u8, cmd, "bench")) {
         var repeat: usize = 1;
         var load_path: ?[]const u8 = null;
@@ -1559,6 +1575,7 @@ fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const
     std.debug.print("partload: {d} parts, rows_per_part={d}, jobs={d}\n", .{ starts.items.len - 1, rows_per, nthreads });
 }
 const PartResult = struct { rows: [][]Value };
+var part_quiet = false;
 
 const PartQueryCtx = struct {
     io: std.Io,
@@ -1577,6 +1594,7 @@ const PartQueryCtx = struct {
     row_key_idx: []usize = &.{},
     row_key_desc: []const bool = &.{},
     row_key_ready: bool = false,
+    engines: ?[]*engine_mod.Engine = null,
     next: usize = 0,
     mu: std.Io.Mutex = std.Io.Mutex.init,
     err: ?anyerror = null,
@@ -1623,13 +1641,21 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
             stmt.select.having = null;
         }
 
-        var eng = engine_mod.Engine.init(ctx.gpa);
-        eng.io = ctx.io;
-        defer eng.deinit();
-        loadSnapshot(&eng, ctx.io, ctx.gpa, ctx.paths[i]) catch |e| {
-            ctx.fail(e);
-            return;
+        var own: engine_mod.Engine = undefined;
+        var use_own = false;
+        const eng: *engine_mod.Engine = if (ctx.engines) |es| es[i] else blk: {
+            own = engine_mod.Engine.init(ctx.gpa);
+            own.io = ctx.io;
+            use_own = true;
+            break :blk &own;
         };
+        defer if (use_own) own.deinit();
+        if (use_own) {
+            loadSnapshot(eng, ctx.io, ctx.gpa, ctx.paths[i]) catch |e| {
+                ctx.fail(e);
+                return;
+            };
+        }
         ctx.nrows[i] = if (eng.columnarTable("hits")) |t| t.nrows else 0;
 
         if (ctx.row_mode) {
@@ -1946,6 +1972,129 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
         for (paths) |p| gpa.free(p);
         gpa.free(paths);
     }
+    try partQueryImpl(io, gpa, paths, query, jobs, null);
+}
+
+const EngineLoadCtx = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    paths: []const []const u8,
+    slots: []?*engine_mod.Engine,
+    next: usize = 0,
+    mu: std.Io.Mutex = std.Io.Mutex.init,
+    err: ?anyerror = null,
+
+    fn nextIndex(self: *EngineLoadCtx) ?usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.err != null) return null;
+        if (self.next >= self.paths.len) return null;
+        const i = self.next;
+        self.next += 1;
+        return i;
+    }
+
+    fn fail(self: *EngineLoadCtx, e: anyerror) void {
+        self.mu.lockUncancelable(self.io);
+        if (self.err == null) self.err = e;
+        self.mu.unlock(self.io);
+    }
+};
+
+fn engineLoadWorker(ctx: *EngineLoadCtx) void {
+    while (ctx.nextIndex()) |i| {
+        const ep = ctx.gpa.create(engine_mod.Engine) catch {
+            ctx.fail(error.OutOfMemory);
+            return;
+        };
+        ep.* = engine_mod.Engine.init(ctx.gpa);
+        ep.io = ctx.io;
+        loadSnapshot(ep, ctx.io, ctx.gpa, ctx.paths[i]) catch |e| {
+            ep.deinit();
+            ctx.gpa.destroy(ep);
+            ctx.fail(e);
+            return;
+        };
+        ctx.slots[i] = ep;
+    }
+}
+
+fn loadPartEngines(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, jobs: usize) ![]*engine_mod.Engine {
+    const slots = try gpa.alloc(?*engine_mod.Engine, paths.len);
+    defer gpa.free(slots);
+    @memset(slots, null);
+    var ctx = EngineLoadCtx{ .io = io, .gpa = gpa, .paths = paths, .slots = slots };
+    const nthreads = @min(@max(jobs, 1), paths.len);
+    const threads = try gpa.alloc(?std.Thread, nthreads);
+    defer gpa.free(threads);
+    var spawned: usize = 0;
+    for (0..nthreads) |i| {
+        threads[i] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, engineLoadWorker, .{&ctx}) catch null;
+        if (threads[i] != null) spawned += 1;
+    }
+    if (spawned == 0) {
+        engineLoadWorker(&ctx);
+    } else {
+        for (threads) |maybe| if (maybe) |th| th.join();
+    }
+    if (ctx.err) |e| {
+        for (slots) |maybe| if (maybe) |ep| {
+            ep.deinit();
+            gpa.destroy(ep);
+        };
+        return e;
+    }
+    const out = try gpa.alloc(*engine_mod.Engine, paths.len);
+    for (slots, 0..) |maybe, i| out[i] = maybe.?;
+    return out;
+}
+
+fn partBench(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, queries_path: []const u8, repeat: usize, jobs: usize) !void {
+    const paths = try listPartPaths(io, gpa, dir_path);
+    defer {
+        for (paths) |p| gpa.free(p);
+        gpa.free(paths);
+    }
+    if (paths.len == 0) return error.NoSnapshotParts;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, queries_path, a, .limited(64 * 1024 * 1024));
+
+    const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
+    const engines = try loadPartEngines(io, gpa, paths, jobs);
+    defer {
+        for (engines) |ep| {
+            ep.deinit();
+            gpa.destroy(ep);
+        }
+        gpa.free(engines);
+    }
+    const load_ms = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t0)) / 1e6;
+    std.debug.print("partbench: {d} parts, load {d:.3} ms, jobs={d}\n", .{ paths.len, load_ms, jobs });
+
+    part_quiet = true;
+    defer part_quiet = false;
+    var qi: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        qi += 1;
+        for (0..@max(repeat, 1)) |_| {
+            const s0 = std.Io.Clock.now(.awake, io).nanoseconds;
+            partQueryImpl(io, gpa, paths, line, jobs, engines) catch |e| {
+                std.debug.print("q{d}\tERROR {s}\n", .{ qi, @errorName(e) });
+                continue;
+            };
+            const ms = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - s0)) / 1e6;
+            std.debug.print("q{d}\t{d:.3} ms\n", .{ qi, ms });
+        }
+    }
+}
+
+fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, query: []const u8, jobs: usize, engines: ?[]*engine_mod.Engine) !void {
     if (paths.len == 0) return error.NoSnapshotParts;
 
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -2064,6 +2213,7 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
         .row_vis = row_vis,
         .row_key_idx = row_key_idx,
         .row_key_desc = row_key_desc,
+        .engines = engines,
     };
     const nthreads = @min(jobs, paths.len);
     const threads = try gpa.alloc(?std.Thread, nthreads);
@@ -2149,7 +2299,7 @@ fn partQuery(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, query: []
         try out.appendSlice(gpa, sv);
     }
     try out.append(gpa, '\n');
-    try std.Io.File.stdout().writeStreamingAll(io, out.items);
+    if (!part_quiet) try std.Io.File.stdout().writeStreamingAll(io, out.items);
     const elapsed = std.Io.Clock.now(.awake, io).nanoseconds - started;
     std.debug.print("partquery: {d} parts, {d:.3} ms\n", .{ paths.len, @as(f64, @floatFromInt(elapsed)) / 1e6 });
 }
@@ -2392,18 +2542,15 @@ fn outputRows(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, result
         }
         try out.append(gpa, '\n');
     }
-    try std.Io.File.stdout().writeStreamingAll(io, out.items);
+    if (!part_quiet) try std.Io.File.stdout().writeStreamingAll(io, out.items);
 }
 
 fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize, distinct_items: []const usize, distinct_sets: []const std.StringHashMap(void), col_map: []const usize, ncols: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
     var groups = std.ArrayList(Group).empty;
-    defer {
-        for (groups.items) |g| {
-            gpa.free(g.vals);
-            gpa.free(g.accs);
-        }
-        groups.deinit(gpa);
-    }
+    defer groups.deinit(gpa);
     var map = std.StringHashMap(usize).init(gpa);
     defer map.deinit();
     var kb = std.ArrayList(u8).empty;
@@ -2427,14 +2574,14 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
                 gi = g;
             } else {
                 gi = groups.items.len;
-                const vals = try gpa.alloc(Value, sel.items.len);
+                const vals = try aa.alloc(Value, sel.items.len);
                 for (vals) |*v| v.* = .null;
-                for (key_idx) |ki| vals[ki] = try copyValue(gpa, row[col_map[ki]]);
-                const ga = try gpa.alloc(Acc, sel.items.len);
+                for (key_idx) |ki| vals[ki] = try copyValue(aa, row[col_map[ki]]);
+                const ga = try aa.alloc(Acc, sel.items.len);
                 @memcpy(ga, accs);
                 for (agg_idx) |ai| ga[ai] = .{ .kind = accs[ai].kind };
                 try groups.append(gpa, .{ .vals = vals, .accs = ga });
-                try map.put(try gpa.dupe(u8, kb.items), gi);
+                try map.put(try aa.dupe(u8, kb.items), gi);
             }
             const g = &groups.items[gi];
             for (agg_idx) |ai| {
@@ -2546,7 +2693,7 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
         }
         try out.append(gpa, '\n');
     }
-    try std.Io.File.stdout().writeStreamingAll(io, out.items);
+    if (!part_quiet) try std.Io.File.stdout().writeStreamingAll(io, out.items);
 }
 fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
