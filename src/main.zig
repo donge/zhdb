@@ -1603,6 +1603,10 @@ fn partLoad(io: std.Io, gpa: std.mem.Allocator, src: []const u8, outdir: []const
     std.debug.print("partload: {d} parts, rows_per_part={d}, jobs={d}\n", .{ starts.items.len - 1, rows_per, nthreads });
 }
 const PartResult = struct { rows: [][]Value };
+const BucketSink = struct {
+    bufs: [64]std.ArrayList(u8) = @splat(std.ArrayList(u8).empty),
+    mu: std.Io.Mutex = std.Io.Mutex.init,
+};
 var part_quiet = false;
 
 const PartQueryCtx = struct {
@@ -1623,6 +1627,8 @@ const PartQueryCtx = struct {
     row_key_desc: []const bool = &.{},
     row_key_ready: bool = false,
     engines: ?[]*engine_mod.Engine = null,
+    sink: ?*BucketSink = null,
+    agg_idx: []const usize = &.{},
     next: usize = 0,
     mu: std.Io.Mutex = std.Io.Mutex.init,
     err: ?anyerror = null,
@@ -1884,6 +1890,44 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
         } else null;
 
         if (main_res) |res| {
+            if (ctx.sink) |sk| {
+                var local: [64]std.ArrayList(u8) = @splat(std.ArrayList(u8).empty);
+                defer for (&local) |*l| l.deinit(ctx.gpa);
+                for (res.rows) |row| {
+                    if (row.len < ctx.ncols) continue;
+                    var lkb = std.ArrayList(u8).empty;
+                    defer lkb.deinit(ctx.gpa);
+                    for (ctx.key_idx) |ki| appendKey(ctx.gpa, &lkb, row[ctx.col_map[ki]]) catch {
+                        ctx.fail(error.OutOfMemory);
+                        return;
+                    };
+                    const h = std.hash.Wyhash.hash(0, lkb.items);
+                    const lb = &local[h & 63];
+                    appU32(ctx.gpa, lb, @intCast(lkb.items.len)) catch {
+                        ctx.fail(error.OutOfMemory);
+                        return;
+                    };
+                    lb.appendSlice(ctx.gpa, lkb.items) catch {
+                        ctx.fail(error.OutOfMemory);
+                        return;
+                    };
+                    for (ctx.agg_idx) |ai| appendKey(ctx.gpa, lb, row[ctx.col_map[ai]]) catch {
+                        ctx.fail(error.OutOfMemory);
+                        return;
+                    };
+                }
+                sk.mu.lockUncancelable(ctx.io);
+                for (0..64) |bi| {
+                    sk.bufs[bi].appendSlice(ctx.gpa, local[bi].items) catch {
+                        sk.mu.unlock(ctx.io);
+                        ctx.fail(error.OutOfMemory);
+                        return;
+                    };
+                }
+                sk.mu.unlock(ctx.io);
+                ctx.results[i] = null;
+                continue;
+            }
             if (res.rows.len == 0) {
                 ctx.results[i] = .{ .rows = ctx.gpa.alloc([]Value, 0) catch {
                     ctx.fail(error.OutOfMemory);
@@ -2250,6 +2294,34 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
     }
     for (distinct_sets) |*m| m.* = std.StringHashMap(void).init(gpa);
 
+    var sink = BucketSink{};
+    defer for (&sink.bufs) |*b| b.deinit(gpa);
+    var use_sink = distinct_items.items.len == 0 and sel.having == null and sel.limit != null and sel.order_by.len > 0 and agg_idx.items.len > 0 and key_idx.items.len > 0;
+    if (use_sink) {
+        for (agg_idx.items) |ai| switch (accs[ai].kind) {
+            .count, .sum, .avg => {},
+            else => {
+                use_sink = false;
+            },
+        };
+    }
+    if (use_sink) {
+        for (sel.order_by) |o| {
+            const ci = partOrderIndex(sel, o.expr) orelse {
+                use_sink = false;
+                break;
+            };
+            var is_agg = false;
+            for (agg_idx.items) |ai| {
+                if (ai == ci) is_agg = true;
+            }
+            if (!is_agg) {
+                use_sink = false;
+                break;
+            }
+        }
+    }
+
     const started = std.Io.Clock.now(.awake, io).nanoseconds;
     var ctx = PartQueryCtx{
         .io = io,
@@ -2258,6 +2330,8 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
         .query = query,
         .results = results,
         .nrows = nrows,
+        .sink = if (use_sink) &sink else null,
+        .agg_idx = agg_idx.items,
         .distinct_items = distinct_items.items,
         .key_idx = key_idx.items,
         .distinct_sets = distinct_sets,
@@ -2283,6 +2357,12 @@ fn partQueryImpl(io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8, 
         for (threads) |maybe| if (maybe) |th| th.join();
     }
     if (ctx.err) |e| return e;
+    if (use_sink) {
+        _ = try bucketedGroups(io, gpa, sel, results, accs, key_idx.items, agg_idx.items, col_map, ncols, &sink);
+        const elapsed_s = std.Io.Clock.now(.awake, io).nanoseconds - started;
+        std.debug.print("partquery: {d} parts, {d:.3} ms\n", .{ paths.len, @as(f64, @floatFromInt(elapsed_s)) / 1e6 });
+        return;
+    }
     if (row_mode) {
         try outputRows(io, gpa, sel, results, row_vis, row_key_idx, row_key_desc);
         const elapsed_r = std.Io.Clock.now(.awake, io).nanoseconds - started;
@@ -2628,7 +2708,7 @@ fn outputRows(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, result
 }
 
 fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize, distinct_items: []const usize, distinct_sets: []const std.StringHashMap(void), col_map: []const usize, ncols: usize) !void {
-    if (distinct_items.len == 0 and try bucketedGroups(io, gpa, sel, results, accs, key_idx, agg_idx, col_map, ncols)) return;
+    if (distinct_items.len == 0 and try bucketedGroups(io, gpa, sel, results, accs, key_idx, agg_idx, col_map, ncols, null)) return;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -3529,7 +3609,7 @@ fn rdSerVal(buf: []const u8, p: *usize) !Value {
     }
 }
 
-fn bucketedGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize, col_map: []const usize, ncols: usize) !bool {
+fn bucketedGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, results: []?PartResult, accs: []const Acc, key_idx: []const usize, agg_idx: []const usize, col_map: []const usize, ncols: usize, sink: ?*BucketSink) !bool {
     if (sel.having != null or sel.limit == null or sel.order_by.len == 0) return false;
     if (agg_idx.len == 0) return false;
     for (agg_idx) |ai| switch (accs[ai].kind) {
@@ -3551,35 +3631,43 @@ fn bucketedGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, re
         if (agg_slot[ci] == NO_SLOT) return false;
         order_slot[oi] = agg_slot[ci];
     }
-    var total_rows: usize = 0;
-    for (results) |m| if (m) |pr| {
-        total_rows += pr.rows.len;
-    };
-    if (total_rows < 200_000) return false;
-
     const nb: usize = 64;
-    const buckets = try gpa.alloc(std.ArrayList(u8), nb);
-    defer gpa.free(buckets);
-    for (buckets) |*b| b.* = .empty;
-    defer for (buckets) |*b| b.deinit(gpa);
+    var owned: ?[]std.ArrayList(u8) = null;
+    const buckets: []std.ArrayList(u8) = if (sink) |sk| sk.bufs[0..] else blk: {
+        var total_rows: usize = 0;
+        for (results) |m| if (m) |pr| {
+            total_rows += pr.rows.len;
+        };
+        if (total_rows < 200_000) return false;
+        const bs = try gpa.alloc(std.ArrayList(u8), nb);
+        for (bs) |*b| b.* = .empty;
+        owned = bs;
+        break :blk bs;
+    };
+    defer if (owned) |bs| {
+        for (bs) |*b| b.deinit(gpa);
+        gpa.free(bs);
+    };
     var kb = std.ArrayList(u8).empty;
     defer kb.deinit(gpa);
 
-    for (0..results.len) |pi| {
-        const maybe = &results[pi];
-        const pr = maybe.* orelse continue;
-        for (pr.rows) |row| {
-            if (row.len < ncols) continue;
-            kb.clearRetainingCapacity();
-            for (key_idx) |ki| try appendKey(gpa, &kb, row[col_map[ki]]);
-            const h = std.hash.Wyhash.hash(0, kb.items);
-            const b = &buckets[h & (nb - 1)];
-            try appU32(gpa, b, @intCast(kb.items.len));
-            try b.appendSlice(gpa, kb.items);
-            for (agg_idx) |ai| try appendKey(gpa, b, row[col_map[ai]]);
+    if (sink == null) {
+        for (0..results.len) |pi| {
+            const maybe = &results[pi];
+            const pr = maybe.* orelse continue;
+            for (pr.rows) |row| {
+                if (row.len < ncols) continue;
+                kb.clearRetainingCapacity();
+                for (key_idx) |ki| try appendKey(gpa, &kb, row[col_map[ki]]);
+                const h = std.hash.Wyhash.hash(0, kb.items);
+                const b = &buckets[h & (nb - 1)];
+                try appU32(gpa, b, @intCast(kb.items.len));
+                try b.appendSlice(gpa, kb.items);
+                for (agg_idx) |ai| try appendKey(gpa, b, row[col_map[ai]]);
+            }
+            freePartResult(gpa, pr);
+            maybe.* = null;
         }
-        freePartResult(gpa, pr);
-        maybe.* = null;
     }
 
     const off = exprIndex(sel.offset) orelse 0;

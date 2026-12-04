@@ -224,32 +224,39 @@ this slice. The per-query part reload also means the 43-query hot total is
 not yet competitive: a 100M scan needs a block-wise part cache rather than
 loading every 1M-row part in full for each query.
 
-## 10M: bucketed high-cardinality group merge
+## 10M: streaming bucket sink
 
-Grouped queries with a `LIMIT` and only COUNT/SUM/AVG aggregates now
-serialize each part's groups into 64 hash buckets, free the part rows,
-then aggregate one bucket at a time. Only one bucket's group table is
-live, instead of the full 10M-group table.
+Workers now serialize each part's grouped rows into 64 hash buckets as
+soon as the part query finishes, then free the part rows immediately.
+The sink replaces the old pattern where every part's `PartResult` was
+kept until the merge phase.
 
-10 x 1M rows, raw mmap:
+10 x 1M rows, raw mmap, 43 queries:
 
 ```text
-jobs=16  43 queries 14.7 s   peak 7.0 GiB
-jobs=4   43 queries 13.9 s   peak 5.7 GiB
-jobs=2   43 queries 17.2 s   peak 4.5 GiB
-Q31      jobs=16     2.7 s  (was 3.4 s)
+jobs=2   14.9 s   peak 3,890,249,728 B (3.62 GiB)
+jobs=3   13.6 s   peak 4,506,238,976 B
+jobs=4   13.9 s   peak 5,048,844,288 B
 ```
 
-Peak is now dominated by the concurrently materialised part results:
-each 1M-row part holds roughly 430 MB of rows, so 10 workers alone
-account for >4 GiB before the merge starts. The bucket table itself is
-small (Q31 writes 490 MB of records; the largest bucket is 7.7 MB).
+Q31 alone:
 
-The target is therefore not reached: jobs=2 is still 4.5 GiB and 17 s,
-while jobs=4 is 5.7 GiB and 13.9 s. Streaming part results into the
-buckets as they are produced is the next required step, followed by an
-on-disk spill path for 100M.
+```text
+jobs=2   3.3 s    peak 2.39 GiB
+jobs=4   2.65 s   peak 3.58 GiB
+```
 
+Peak is now below 4 GiB at jobs=2, down from 7.0 GiB. Hot is still
+14.9 s at that memory budget, about 3.7x the Rayforce target; jobs=4 is
+slightly faster but crosses 4 GiB.
+
+The sink accumulates about 490 MB of records for 10M, so 100M projects
+to roughly 5 GB of bucket records. Together with two concurrent part
+results this should fit 30 GiB, but the query time still scales with
+the full 100M scan and merge. An on-disk spill path is not implemented
+yet; the sink is memory-only.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
