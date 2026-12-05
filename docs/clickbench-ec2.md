@@ -436,6 +436,25 @@ Umbra            32.64 s   1.825 s      6.89 GB   1.82 GB
 zhdb now leads disk (1.06 GB) and peak (2.42 GB), beats Rayforce on
 load, and is second on hot. DuckDB still leads load.
 
+## 10M wire: SMP engine allocator
+
+Serving with `ZHDB_SMP_ENGINE=1` switches the engine allocator from the
+mutex allocator to the SMP allocator. On the LZ4 snapshot:
+
+```text
+                mutex engine   SMP engine
+pass 1             5.02 s        4.47 s
+pass 2             2.12 s        1.64 s
+pass 3             1.73 s        1.68 s
+best-of-3          0.793 s       0.687 s
+server RSS         2.42 GB       3.06 GB
+```
+
+Hot improves to 0.687 s (Rayforce 0.540 s) while peak stays just under
+Rayforce's 3.11 GB. The default remains the mutex allocator; the SMP mode
+is opt-in for the benchmark.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

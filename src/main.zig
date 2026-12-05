@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
     };
     var load_mm: ?*mmap_alloc.MmapAlloc = null;
     defer if (load_mm) |m| m.deinit();
-    var engine = engine_mod.Engine.init(engine_gpa);
+    var engine = engine_mod.Engine.init(if (std.c.getenv("ZHDB_SMP_ENGINE") != null) gpa else engine_gpa);
     engine.io = io;
     defer engine.deinit();
     if (std.mem.eql(u8, cmd, "serve")) {
