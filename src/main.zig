@@ -176,9 +176,15 @@ pub fn main(init: std.process.Init) !void {
         const n = t.nrows;
         const keys = try gpa.alloc(u64, n);
         defer gpa.free(keys);
-        for (0..n) |i| keys[i] = @bitCast(t.data[ci].intAt(i));
+        for (0..n) |i| {
+            var v = t.data[ci].intAt(i);
+            v ^= v >> 33;
+            v *%= @as(i64, @bitCast(@as(u64, 0xff51afd7ed558ccd)));
+            v ^= v >> 33;
+            keys[i] = @bitCast(v);
+        }
         const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
-        try columnar_mod.radixSortU64(gpa, keys, 64);
+        try columnar_mod.radixSortU64Parallel(gpa, keys, 8);
         const ms = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t0)) / 1e6;
         var sorted = true;
         for (1..n) |i| if (keys[i] < keys[i - 1]) {

@@ -968,7 +968,52 @@ return switch (s) { .null => .null, .int => |i| .{ .int = i }, .float => |f| .{ 
 fn orderLess(ctx: SortCtx, a: u32, b: u32) bool { for (ctx.sel.order_by) |item| { const av = orderValue(ctx.t, ctx.sel, item.expr, a); const bv = orderValue(ctx.t, ctx.sel, item.expr, b);
 const ord = Value.order(av, bv); if (ord == .eq) continue; const less = ord == .lt; return if (item.desc) !less else less; } return false; } fn orderValue(t: *Table, sel: *sql.Select, e: *sql.Expr, ri: u32) Value {
 switch (e.*) { .column => |name| { if (t.find(name)) |ci| return cellValue(t, ci, ri); for (sel.items, 0..) |it, oi| { if (it.alias) |al| { if (std.ascii.eqlIgnoreCase(al, name)) return toValue(evalScalar(t, sel.items[oi].expr, ri));
-} } return .null; }, else => return toValue(evalScalar(t, e, ri)), } } pub fn radixSortU64(alloc: std.mem.Allocator, keys: []u64, bits: usize) !void { if (keys.len < 2 or bits == 0) return;
+} } return .null; }, else => return toValue(evalScalar(t, e, ri)), } } pub fn radixSortU64Parallel(alloc: std.mem.Allocator, keys: []u64, nthreads: usize) !void {
+    const n = keys.len;
+    if (n < 2) return;
+    const nb: usize = @min(@max(nthreads, 1), 8);
+    if (nb != 8) return radixSortU64(alloc, keys, 64);
+    var counts: [8]usize = @splat(0);
+    for (keys) |k| counts[@intCast(k >> 61)] += 1;
+    var offs: [9]usize = @splat(0);
+    for (0..8) |i| offs[i + 1] = offs[i] + counts[i];
+    const tmp = try alloc.alloc(u64, n);
+    defer alloc.free(tmp);
+    var cur = offs;
+    for (keys) |k| {
+        const b: usize = @intCast(k >> 61);
+        tmp[cur[b]] = k;
+        cur[b] += 1;
+    }
+    const W = struct {
+        alloc: std.mem.Allocator,
+        keys: []u64,
+        start: usize,
+        end: usize,
+        err: ?anyerror = null,
+        fn run(w: *@This()) void {
+            radixSortU64(w.alloc, w.keys[w.start..w.end], 64) catch |e| {
+                w.err = e;
+            };
+        }
+    };
+    const ws = try alloc.alloc(W, nb);
+    defer alloc.free(ws);
+    const ths = try alloc.alloc(?std.Thread, nb);
+    defer alloc.free(ths);
+    for (0..nb) |ti| {
+        const b0 = ti * (8 / nb);
+        const b1 = if (ti + 1 == nb) 8 else (ti + 1) * (8 / nb);
+        ws[ti] = .{ .alloc = alloc, .keys = tmp[offs[b0]..offs[b1]], .start = 0, .end = offs[b1] - offs[b0] };
+        ths[ti] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, W.run, .{&ws[ti]}) catch null;
+        if (ths[ti] == null) ws[ti].run();
+    }
+    for (ths) |maybe| if (maybe) |th| th.join();
+    for (ws) |w| if (w.err) |e| return e;
+    @memcpy(keys, tmp);
+}
+
+pub fn radixSortU64(alloc: std.mem.Allocator, keys: []u64, bits: usize) !void { if (keys.len < 2 or bits == 0) return;
 const rb: usize = 11; const R: usize = 1 << rb; const mask: u64 = R - 1; const tmp = try alloc.alloc(u64, keys.len); defer alloc.free(tmp); var src: []u64 = keys; var dst: []u64 = tmp;
 var counts: [R]usize = @splat(0); var shift: usize = 0; while (shift < bits and shift < 64) : (shift += rb) { for (&counts) |*c| c.* = 0; for (src) |k| counts[@intCast((k >> @intCast(shift)) & mask)] += 1;
 var sum: usize = 0; for (&counts) |*c| { const t = c.*; c.* = sum; sum += t; } for (src) |k| { const b: usize = @intCast((k >> @intCast(shift)) & mask); dst[counts[b]] = k; counts[b] += 1;
