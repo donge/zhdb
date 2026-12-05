@@ -371,6 +371,40 @@ Load is now 26.8 s, down from 49.4 s but still above Rayforce 12.67 s
 and DuckDB 2.52 s. The next step is intra-column block parallelism for
 the three large string columns, which now dominate the 16.5 s encode.
 
+## 10M: fast ZDB snapshot (hash dictionary, no sort/compression)
+
+`ZHDB_DICT_HASH=1 ZHDB_DICT_NOSORT=1 ZHDB_NO_DICTCOMP=1 ZHDB_SAVE_PAR=16`
+builds the string dictionaries with a hash map in encounter order and
+writes them without sorting or deflate, while columns are still encoded
+in parallel.
+
+```text
+columnar load          5.0 s
+snapshot encode        1.9 s
+snapshot write         1.2 s
+total copy            12.17 s
+snapshot size       1,443,868,088 B
+server RSS            2.44 GB
+43 queries cold       4.47 s
+warm pass 2           1.75 s
+warm pass 3           1.81 s
+per-query best-of-3   0.709 s
+```
+
+Same-data comparison (M4, 10 cores, 16 GiB):
+
+```text
+                 load      hot(best3)   peak      disk
+Rayforce 3.5.0   12.67 s   0.540 s      3.11 GB   1,531,193,795 B
+zhdb fast ZDB    12.17 s   0.709 s      2.44 GB   1,443,868,088 B
+DuckDB 2.0.1      2.52 s   2.37 s       4.42 GB   1,298,673,664 B
+Umbra            32.64 s   1.825 s      6.89 GB   1.82 GB
+```
+
+zhdb now beats Rayforce 3.5.0 on load, disk and peak; hot is 1.31x
+behind. DuckDB still leads load and disk.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

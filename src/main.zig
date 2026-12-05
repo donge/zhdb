@@ -1153,12 +1153,15 @@ fn saveSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
     const t = engine.columnarTable(table) orelse return error.TableNotFound;
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(gpa);
+    const enc_t0 = std.Io.Clock.now(.awake, io).nanoseconds;
     t.save(gpa, &buf) catch |e| {
         std.debug.print("snapshot encode failed after {d} bytes: {s}\n", .{ buf.items.len, @errorName(e) });
         return e;
     };
-    std.debug.print("snapshot encoded: {d} bytes, now writing\n", .{buf.items.len});
+    const enc_t1 = std.Io.Clock.now(.awake, io).nanoseconds;
+    std.debug.print("snapshot encoded: {d} bytes in {d:.3} s, now writing\n", .{ buf.items.len, @as(f64, @floatFromInt(enc_t1 - enc_t0)) / 1e9 });
     try writeFileChunked(io, path, buf.items);
+    std.debug.print("snapshot wrote in {d:.3} s\n", .{@as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - enc_t1)) / 1e9});
     std.debug.print("snapshot {s}: {d} rows, {d} cols, {d} bytes\n", .{ path, t.nrows, t.cols.len, buf.items.len });
 }
 fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {

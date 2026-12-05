@@ -264,13 +264,125 @@ try out.appendSlice(alloc, std.mem.asBytes(v)); } pub fn save(self: *Table, allo
 @bitCast(costs.scan_row_ns), @bitCast(costs.str_raw_ns), @bitCast(costs.str_dict_ns), }; for (vals, 0..) |v, i| std.mem.writeInt(u64, out[4 + i * 8 ..][0..8], v, .little); } fn appendVarintLen(out: *std.ArrayList(u8), alloc: std.mem.Allocator, v0: usize) !void {
 var v = v0; while (true) { var b: u8 = @intCast(v & 0x7f); v >>= 7; if (v != 0) b |= 0x80; try out.append(alloc, b); if (v == 0) break; } } fn readVarintLen(buf: []const u8, p: *usize) !usize {
 var v: u64 = 0; var shift: u6 = 0; while (true) { if (p.* >= buf.len) return error.BadSnapshot; const b = buf[p.*]; p.* += 1; v |= @as(u64, b & 0x7f) << shift; if (b < 0x80) break;
-if (shift > 56) return error.BadSnapshot; shift += 7; } return @intCast(v); } fn deflateAlloc(alloc: std.mem.Allocator, data: []const u8) !?[]u8 { if (data.len == 0) return null; var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 4096);
+if (shift > 56) return error.BadSnapshot; shift += 7; } return @intCast(v); } fn deflateAlloc(alloc: std.mem.Allocator, data: []const u8) !?[]u8 { if (std.c.getenv("ZHDB_NO_DICTCOMP") != null) return null; if (data.len == 0) return null; var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 4096);
 errdefer aw.deinit(); var win: [std.compress.flate.max_window_len]u8 = undefined; var c = try std.compress.flate.Compress.init(&aw.writer, &win, .raw, if (std.c.getenv("ZHDB_FAST_SAVE") != null) .level_1 else .level_6); try c.writer.writeAll(data);
 try c.finish(); return try aw.toOwnedSlice(); } fn inflateAlloc(alloc: std.mem.Allocator, comp: []const u8, ulen: usize) ![]u8 { const out = try alloc.alloc(u8, ulen); errdefer alloc.free(out);
 var in = std.Io.Reader.fixed(comp); var win: [std.compress.flate.max_window_len]u8 = undefined; var d = std.compress.flate.Decompress.init(&in, .raw, &win); try d.reader.readSliceAll(out);
-return out; } pub fn saveStringColumn(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), ci: usize) !void { const sd = self.data[ci].strs; const nrows = self.nrows; const order = try alloc.alloc(u32, nrows);
+return out; } pub fn saveStringColumnHash(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), ci: usize) !void {
+    const sd = self.data[ci].strs;
+    const nrows = self.nrows;
+    const ids = try alloc.alloc(u32, nrows);
+    defer alloc.free(ids);
+    var map = std.StringHashMap(u32).init(alloc);
+    defer map.deinit();
+    var entries = std.ArrayList([]const u8).empty;
+    defer entries.deinit(alloc);
+    for (0..nrows) |ri| {
+        const text = sd.at(ri);
+        const gop = map.getOrPut(text) catch return error.OutOfMemory;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = @intCast(entries.items.len);
+            entries.append(alloc, text) catch return error.OutOfMemory;
+        }
+        ids[ri] = gop.value_ptr.*;
+    }
+    const ndv = entries.items.len;
+    const ord = try alloc.alloc(u32, ndv);
+    defer alloc.free(ord);
+    for (ord, 0..) |*x, i| x.* = @intCast(i);
+    const Ctx = struct {
+        e: []const []const u8,
+        fn less(c: @This(), x: u32, y: u32) bool {
+            return std.mem.order(u8, c.e[x], c.e[y]) == .lt;
+        }
+    };
+    if (std.c.getenv("ZHDB_DICT_NOSORT") == null) std.mem.sort(u32, ord, Ctx{ .e = entries.items }, Ctx.less);
+    const remap = try alloc.alloc(u32, ndv);
+    defer alloc.free(remap);
+    for (ord, 0..) |id, pos| remap[id] = @intCast(pos);
+    for (ids) |*id| id.* = remap[id.*];
+    var dict = std.ArrayList(u8).empty;
+    defer dict.deinit(alloc);
+    var prev: []const u8 = "";
+    for (ord) |id| {
+        const key = entries.items[id];
+        var p2: usize = 0;
+        const lim = @min(prev.len, key.len);
+        while (p2 < lim and prev[p2] == key[p2]) p2 += 1;
+        try appendVarintLen(&dict, alloc, p2);
+        try appendVarintLen(&dict, alloc, key.len - p2);
+        try dict.appendSlice(alloc, key[p2..]);
+        prev = key;
+    }
+    try appendBytes(out, alloc, &@as(u32, @intCast(ndv)));
+    if (try deflateAlloc(alloc, dict.items)) |c2| {
+        defer alloc.free(c2);
+        if (c2.len + 4 < dict.items.len) {
+            const one: u8 = 1;
+            try appendBytes(out, alloc, &one);
+            try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+            try appendBytes(out, alloc, &@as(u32, @intCast(c2.len)));
+            try out.appendSlice(alloc, c2);
+        } else {
+            const zero: u8 = 0;
+            try appendBytes(out, alloc, &zero);
+            try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+            try out.appendSlice(alloc, dict.items);
+        }
+    } else {
+        const zero: u8 = 0;
+        try appendBytes(out, alloc, &zero);
+        try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+        try out.appendSlice(alloc, dict.items);
+    }
+    const nblocks = (nrows + snapshot_block_rows - 1) / snapshot_block_rows;
+    var bi: usize = 0;
+    while (bi < nblocks) : (bi += 1) {
+        const r0 = bi * snapshot_block_rows;
+        const r1 = @min(r0 + snapshot_block_rows, nrows);
+        const w: u8 = if (ndv <= 1) 0 else @intCast(32 - @clz(@as(u32, @intCast(ndv - 1))));
+        var bits = std.ArrayList(u8).empty;
+        defer bits.deinit(alloc);
+        if (w > 0) {
+            var acc: u64 = 0;
+            var nbits: u32 = 0;
+            for (ids[r0..r1]) |id| {
+                acc |= @as(u64, id) << @intCast(nbits);
+                nbits += w;
+                while (nbits >= 8) {
+                    try bits.append(alloc, @truncate(acc));
+                    acc >>= 8;
+                    nbits -= 8;
+                }
+            }
+            if (nbits > 0) try bits.append(alloc, @truncate(acc));
+        }
+        try appendBytes(out, alloc, &@as(u32, @intCast(r1 - r0)));
+        try appendBytes(out, alloc, &w);
+        var used = false;
+        if (try deflateAlloc(alloc, bits.items)) |c3| {
+            defer alloc.free(c3);
+            if (c3.len + 4 < bits.items.len) {
+                const one: u8 = 1;
+                try appendBytes(out, alloc, &one);
+                try appendBytes(out, alloc, &@as(u32, @intCast(c3.len + 4)));
+                try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len)));
+                try out.appendSlice(alloc, c3);
+                used = true;
+            }
+        }
+        if (!used) {
+            const zero: u8 = 0;
+            try appendBytes(out, alloc, &zero);
+            try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len)));
+            try out.appendSlice(alloc, bits.items);
+        }
+    }
+}
+
+pub fn saveStringColumn(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), ci: usize) !void { if (std.c.getenv("ZHDB_DICT_HASH") != null) return self.saveStringColumnHash(alloc, out, ci); const sd = self.data[ci].strs; const nrows = self.nrows; const order = try alloc.alloc(u32, nrows);
 defer alloc.free(order); for (order, 0..) |*o, i| o.* = @intCast(i); const Ctx = struct { sd: StrData, fn lessThan(c: @This(), x: u32, y: u32) bool { return std.mem.order(u8, c.sd.at(x), c.sd.at(y)) == .lt;
-} }; std.mem.sort(u32, order, Ctx{ .sd = sd }, Ctx.lessThan); const ids = try alloc.alloc(u32, nrows); defer alloc.free(ids); var dict = std.ArrayList(u8).empty; defer dict.deinit(alloc);
+} }; if (std.c.getenv("ZHDB_SAVE_NOSORT") == null) std.mem.sort(u32, order, Ctx{ .sd = sd }, Ctx.lessThan); const ids = try alloc.alloc(u32, nrows); defer alloc.free(ids); var dict = std.ArrayList(u8).empty; defer dict.deinit(alloc);
 var ndv: u32 = 0; var prev: []const u8 = ""; for (order) |ri| { const key = sd.at(ri); if (ndv == 0 or !std.mem.eql(u8, key, prev)) { var p2: usize = 0; const lim = @min(prev.len, key.len);
 while (p2 < lim and prev[p2] == key[p2]) p2 += 1; try appendVarintLen(&dict, alloc, p2); try appendVarintLen(&dict, alloc, key.len - p2); try dict.appendSlice(alloc, key[p2..]); prev = key;
 ndv += 1; } ids[ri] = ndv - 1; } try appendBytes(out, alloc, &ndv); if (try deflateAlloc(alloc, dict.items)) |c2| { defer alloc.free(c2); if (c2.len + 4 < dict.items.len) { const one: u8 = 1;
