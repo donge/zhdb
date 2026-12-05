@@ -13,3 +13,6 @@ rollback-update
 rollback-delete
 1
 2
+prepared-ddl
+0
+1

@@ -29,4 +29,15 @@ SELECT COUNT(*) FROM tx_t;
 ROLLBACK;
 SELECT COUNT(*) FROM tx_t;
 
+-- A table created by an in-doubt prepared transaction must not be visible to
+-- find()/information_schema until COMMIT PREPARED (GORM's HasTable check).
+SELECT 'prepared-ddl' AS section;
+BEGIN;
+CREATE TABLE tx_prep (id INT);
+PREPARE TRANSACTION 'zhdb_prep_ddl';
+SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'tx_prep';
+COMMIT PREPARED 'zhdb_prep_ddl';
+SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'tx_prep';
+DROP TABLE tx_prep;
+
 DROP TABLE tx_t;

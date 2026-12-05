@@ -985,11 +985,11 @@ fn runScript(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, src
             engine.beginTxn();
             continue;
         }
-        if (std.ascii.startsWithIgnoreCase(tt, "COMMIT") or std.ascii.startsWithIgnoreCase(tt, "END")) {
+        if ((std.ascii.startsWithIgnoreCase(tt, "COMMIT") and !std.ascii.startsWithIgnoreCase(tt, "COMMIT PREPARED")) or std.ascii.startsWithIgnoreCase(tt, "END")) {
             engine.commitTxn(io) catch {};
             continue;
         }
-        if (std.ascii.startsWithIgnoreCase(tt, "ROLLBACK")) {
+        if (std.ascii.startsWithIgnoreCase(tt, "ROLLBACK") and !std.ascii.startsWithIgnoreCase(tt, "ROLLBACK PREPARED")) {
             engine.rollbackTxn();
             continue;
         }

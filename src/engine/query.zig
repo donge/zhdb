@@ -4354,6 +4354,10 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
             const tt = e.value_ptr.*;
             const base_name = stripSchema(tt.name);
             if (std.mem.startsWith(u8, base_name, "pg_") or std.mem.startsWith(u8, base_name, "__")) continue;
+            // Tables created by an in-doubt prepared transaction are hidden from
+            // find()/SELECT/INSERT; the catalog views must hide them too or GORM's
+            // HasTable() believes the table exists and skips CREATE TABLE.
+            if (tt.created_by != 0 and self.isPreparedTx(tt.created_by)) continue;
             const schema = if (std.mem.lastIndexOfScalar(u8, tt.name, '.')) |d| tt.name[0..d] else "public";
             _ = engine_mod.appendStoredRow(self.gpa, t, &.{
                 .{ .text = schema }, .{ .text = base_name }, .{ .text = "zhdb" }, .{ .text = "" },
@@ -4411,6 +4415,9 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
             const tt = e.value_ptr.*;
             const base_name = stripSchema(tt.name);
             if (std.mem.startsWith(u8, base_name, "pg_") or std.mem.startsWith(u8, base_name, "__")) continue;
+            // See pg_tables above: in-doubt prepared-transaction tables are not
+            // visible to find(), so they must not be listed here either.
+            if (tt.created_by != 0 and self.isPreparedTx(tt.created_by)) continue;
             const schema = if (std.mem.lastIndexOfScalar(u8, tt.name, '.')) |d| tt.name[0..d] else "public";
             if (std.mem.eql(u8, base, "tables")) {
                 _ = engine_mod.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = "BASE TABLE" } }) catch continue;
