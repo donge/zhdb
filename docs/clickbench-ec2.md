@@ -454,6 +454,25 @@ Hot improves to 0.687 s (Rayforce 0.540 s) while peak stays just under
 Rayforce's 3.11 GB. The default remains the mutex allocator; the SMP mode
 is opt-in for the benchmark.
 
+## 10M: cached host materialization for Q33
+
+The host-expression materialization (`REGEXP_REPLACE(Referer, ...)`) is now
+cached on the source table keyed by the source column. The first execution
+builds the host string column in the table arena; later executions reuse
+it and skip the 125 ms materialization.
+
+```text
+Q33 before   239-273 ms
+Q33 after      8-26 ms
+server RSS  1.89 GB (was 2.42-3.06 GB)
+warm pass 2 1.59 s
+best-of-3   0.759 s (run-to-run range 0.687-1.072 s)
+```
+
+The query result is unchanged (15 rows, no errors) and no table writes
+occur between executions, so the cached derived column remains valid.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

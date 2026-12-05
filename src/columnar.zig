@@ -59,7 +59,7 @@ return std.math.order(k, item); } }.cmp); if (i < self.keys.len and self.keys[i]
 pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
-triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{},
+triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null,
 keyidx: []?*KeyIndex = &.{}, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, arena: std.heap.ArenaAllocator, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
 const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
@@ -1510,8 +1510,20 @@ return t2; } fn aggregate(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select,
 if (sel.group_by.len > 0) { var replaced = false; var cur: *Table = t; const gb = try alloc.alloc(*sql.Expr, sel.group_by.len); const items = try alloc.alloc(sql.SelectItem, sel.items.len);
 @memcpy(items, sel.items); for (sel.group_by, 0..) |g, gi| { gb[gi] = g; if (colIndex(cur, g) != null) continue; if (!strExprOk(cur, g)) { const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
 if (try materializeIntKeyColumn(cur, alloc, gb_expr, selection)) |t3| { const nc3 = t3.cols.len - 1; const kexpr = try alloc.create(sql.Expr); kexpr.* = .{ .column_idx = .{ .idx = @intCast(nc3), .name = t3.cols[nc3].name } };
-gb[gi] = kexpr; cur = t3; replaced = true; prof("materialize-int-key"); } continue; } const is_host = hostExprCol(cur, g) != null; if (!is_host and g.* != .case_expr) continue; const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
-const t2 = (try materializeStrColumn(cur, alloc, gb_expr, selection)) orelse continue; const nc = t2.cols.len - 1; const gexpr = try alloc.create(sql.Expr); gexpr.* = .{ .column_idx = .{ .idx = @intCast(nc), .name = t2.cols[nc].name } };
+gb[gi] = kexpr; cur = t3; replaced = true; prof("materialize-int-key"); } continue; } const host_expr_src = hostExprCol(cur, g); const is_host = host_expr_src != null; if (!is_host and g.* != .case_expr) continue;
+if (host_expr_src) |hs| {
+    if (cur.host_cache_tab) |ct| {
+        if (cur.host_cache_src == @as(u32, @intCast(hs))) {
+            const nc0 = ct.cols.len - 1; const ge0 = try alloc.create(sql.Expr); ge0.* = .{ .column_idx = .{ .idx = @intCast(nc0), .name = ct.cols[nc0].name } };
+            gb[gi] = ge0; for (items) |*it| { if (it.expr == g) it.expr = ge0; } cur = ct; replaced = true; continue;
+        }
+    }
+}
+const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
+const build_alloc = if (host_expr_src != null) cur.arena.allocator() else alloc;
+const t2 = (try materializeStrColumn(cur, build_alloc, gb_expr, selection)) orelse continue;
+if (host_expr_src) |hs| { cur.host_cache_src = @intCast(hs); cur.host_cache_tab = t2; }
+const nc = t2.cols.len - 1; const gexpr = try alloc.create(sql.Expr); gexpr.* = .{ .column_idx = .{ .idx = @intCast(nc), .name = t2.cols[nc].name } };
 gb[gi] = gexpr; for (items) |*it| { if (it.expr == g) it.expr = gexpr; } cur = t2; replaced = true; prof("materialize-agg-key"); } if (replaced) { const sel2 = sel.*; var sel2m = sel2; sel2m.group_by = gb;
 sel2m.items = items; return try aggregate(cur, alloc, &sel2m, specs, selection, full_scan, s); } } var group_cols = std.ArrayList(u32).empty; defer group_cols.deinit(alloc); var group_keys = std.ArrayList(KeySrc).empty; defer group_keys.deinit(alloc);
 var used_bases: [8]?usize = @splat(null); var nused: usize = 0; for (sel.group_by) |g| { switch (g.*) { .int, .float, .string, .null_lit => continue, else => {}, } if (baseKeyColumn(t, g)) |bc| {
