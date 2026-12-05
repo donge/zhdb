@@ -302,14 +302,17 @@ Same-data 10M/43 comparison (M4, 10 cores, 16 GiB, 25 columns):
 ```text
 Rayforce 3.5.0   load 12.67 s   hot 0.540 s (cold 0.655)   peak 3.11 GB   disk 1.43-1.53 GB
 Umbra            load 32.64 s   hot 1.825 s (cached)       peak 6.89 GB   disk 1.82 GB
-zhdb             load 15.25 s   hot 2.00 s                 peak 2.82 GB   disk 1.89 GB
+zhdb             load 15.25 s   hot 1.67 s                 peak 2.97 GB   disk 1.89 GB
 DuckDB 2.0.1     load 2.52 s    hot 2.37 s                 peak 4.42 GB   disk 1.30 GB
 ```
 
 Rayforce 3.5.0 is the hot/load reference; the earlier 2.8.0 numbers
 (9.8 s hot) were from the Homebrew stable version and are superseded.
-zhdb currently leads only on peak RSS; hot is 3.7x behind Rayforce,
-load is 1.2x behind, and disk is 1.3x behind.
+zhdb currently leads only on peak RSS; hot is 3.1x behind Rayforce,
+load is 1.2x behind, and disk is 1.3x behind. Enabling integer
+dictionary encodings for 10M-row tables cut Q9 113->47 ms, Q10
+128->53 ms, Q14 150->59 ms, and the 43-query total 2.00->1.67 s, at a
+0.15 GB peak increase (2.82->2.97 GB).
 
 ## Verdict
 ## Verdict

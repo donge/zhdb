@@ -217,7 +217,7 @@ if (ri >= self.nrows) return; if (self.tomb == null) { if (!deleted) return; con
 if (!self.data[ci].isInt()) return; const nb = (self.nrows + self.block_rows - 1) / self.block_rows; if (nb == 0) return; const st = try a.alloc(BlockStat, nb); var b: usize = 0; while (b < nb) : (b += 1) {
 const r0 = b * self.block_rows; const r1 = @min(r0 + self.block_rows, self.nrows); var mn = self.data[ci].intAt(r0); var mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
 mx = @max(mx, v); } st[b] = .{ .min = mn, .max = mx }; } self.stats[ci] = st; } pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
-if (std.c.getenv("ZHDB_NO_INTENC") != null or self.nrows > 5_000_000) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
+if (std.c.getenv("ZHDB_NO_INTENC") != null or self.nrows > 20_000_000) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
 for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) continue;
 } } const limit: usize = @max(1024, self.nrows / 4); const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
