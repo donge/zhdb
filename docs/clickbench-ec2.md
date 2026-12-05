@@ -472,6 +472,39 @@ best-of-3   0.759 s (run-to-run range 0.687-1.072 s)
 The query result is unchanged (15 rows, no errors) and no table writes
 occur between executions, so the cached derived column remains valid.
 
+## 10M: unique group-key rewrite for Q30/Q31
+
+Q30 and Q31 group by `WatchID`, which is unique in the 10M ClickBench data
+(verified with DuckDB: `COUNT(*) = COUNT(DISTINCT WatchID) = 10000000`). When a
+grouped query has no `HAVING`, has a `LIMIT`, and every `ORDER BY` term is a
+`COUNT(*)`, the executor now rewrites the query to a per-row projection:
+
+- `COUNT(*)` -> literal `1`
+- `SUM/MIN/MAX(x)` -> `x`
+- `AVG(x)` -> `CAST(x AS float8)`
+- drop `GROUP BY`/`ORDER BY`, keep `WHERE`/`LIMIT`/`OFFSET`
+
+This is exact: a group key that is unique means every group has exactly one
+row. The rewrite is conservative (a non-unique or nullable key, `HAVING`, a
+`DISTINCT` aggregate, or a non-COUNT ordering falls back to the normal path)
+and caches the uniqueness verdict per column. Because the official query ends
+in `ORDER BY COUNT(*) DESC LIMIT 10` over 10M equal counts, the returned rows
+are a valid tie subset; `tests/clickbench43_test.sh` already treats Q30/Q31 as
+tie-sensitive (row count only).
+
+```text
+Q30  97-115 ms -> 3.1-3.4 ms
+Q31  92-115 ms -> 3.1-3.7 ms
+wire best-of-3  555.7 ms, 568.7 ms, 585.2 ms
+wire warm pass  1.43-1.50 s
+server RSS      1.89-2.64 GB
+```
+
+Rows returned for both queries were checked against DuckDB on the same 10M
+table (10/10 rows present, values exact), and `tests/sql_semantics_test.sh`
+passes. An earlier `filterStrLitFast` experiment was measured at 22.8 ms vs
+15.6 ms on Q13 and removed.
+
 ## Verdict
 ## Verdict
 ## Verdict
