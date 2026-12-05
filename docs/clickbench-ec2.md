@@ -297,17 +297,19 @@ pass 1 3.24 s, pass 2 2.09 s, pass 3 2.04 s
 peak RSS 2.86 GB
 ```
 
-Same-data 10M/43 comparison (M4, 10 cores, 16 GiB):
+Same-data 10M/43 comparison (M4, 10 cores, 16 GiB, 25 columns):
 
 ```text
-Umbra warm (result cache)   1.825 s
-zhdb warm                   1.983 s
-DuckDB 2.0.1                2.370 s
-Rayforce 2.8.0              9.818 s
-
-Umbra cold                  4.508 s
-zhdb cold                   3.241 s
+Rayforce 3.5.0   load 12.67 s   hot 0.540 s (cold 0.655)   peak 3.11 GB   disk 1.43-1.53 GB
+Umbra            load 32.64 s   hot 1.825 s (cached)       peak 6.89 GB   disk 1.82 GB
+zhdb             load 15.25 s   hot 2.00 s                 peak 2.82 GB   disk 1.89 GB
+DuckDB 2.0.1     load 2.52 s    hot 2.37 s                 peak 4.42 GB   disk 1.30 GB
 ```
+
+Rayforce 3.5.0 is the hot/load reference; the earlier 2.8.0 numbers
+(9.8 s hot) were from the Homebrew stable version and are superseded.
+zhdb currently leads only on peak RSS; hot is 3.7x behind Rayforce,
+load is 1.2x behind, and disk is 1.3x behind.
 
 ## Verdict
 ## Verdict
