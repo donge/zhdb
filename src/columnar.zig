@@ -968,7 +968,7 @@ return switch (s) { .null => .null, .int => |i| .{ .int = i }, .float => |f| .{ 
 fn orderLess(ctx: SortCtx, a: u32, b: u32) bool { for (ctx.sel.order_by) |item| { const av = orderValue(ctx.t, ctx.sel, item.expr, a); const bv = orderValue(ctx.t, ctx.sel, item.expr, b);
 const ord = Value.order(av, bv); if (ord == .eq) continue; const less = ord == .lt; return if (item.desc) !less else less; } return false; } fn orderValue(t: *Table, sel: *sql.Select, e: *sql.Expr, ri: u32) Value {
 switch (e.*) { .column => |name| { if (t.find(name)) |ci| return cellValue(t, ci, ri); for (sel.items, 0..) |it, oi| { if (it.alias) |al| { if (std.ascii.eqlIgnoreCase(al, name)) return toValue(evalScalar(t, sel.items[oi].expr, ri));
-} } return .null; }, else => return toValue(evalScalar(t, e, ri)), } } fn radixSortU64(alloc: std.mem.Allocator, keys: []u64, bits: usize) !void { if (keys.len < 2 or bits == 0) return;
+} } return .null; }, else => return toValue(evalScalar(t, e, ri)), } } pub fn radixSortU64(alloc: std.mem.Allocator, keys: []u64, bits: usize) !void { if (keys.len < 2 or bits == 0) return;
 const rb: usize = 11; const R: usize = 1 << rb; const mask: u64 = R - 1; const tmp = try alloc.alloc(u64, keys.len); defer alloc.free(tmp); var src: []u64 = keys; var dst: []u64 = tmp;
 var counts: [R]usize = @splat(0); var shift: usize = 0; while (shift < bits and shift < 64) : (shift += rb) { for (&counts) |*c| c.* = 0; for (src) |k| counts[@intCast((k >> @intCast(shift)) & mask)] += 1;
 var sum: usize = 0; for (&counts) |*c| { const t = c.*; c.* = sum; sum += t; } for (src) |k| { const b: usize = @intCast((k >> @intCast(shift)) & mask); dst[counts[b]] = k; counts[b] += 1;

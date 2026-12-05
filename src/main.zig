@@ -161,6 +161,30 @@ pub fn main(init: std.process.Init) !void {
             try loadFile(&engine, io, gpa, src);
         }
         try saveSnapshot(&engine, io, load_gpa, "hits", dst);
+    } else if (std.mem.eql(u8, cmd, "radixbench")) {
+        var db_path: ?[]const u8 = null;
+        while (args.next()) |a| {
+            if (std.mem.startsWith(u8, a, "--db=")) db_path = a["--db=".len..];
+        }
+        const path = db_path orelse return error.MissingDb;
+        var eng = engine_mod.Engine.init(engine_gpa);
+        eng.io = io;
+        defer eng.deinit();
+        try loadSnapshot(&eng, io, gpa, path);
+        const t = eng.columnarTable("hits") orelse return error.TableNotFound;
+        const ci = t.find("WatchID") orelse return error.UnknownColumn;
+        const n = t.nrows;
+        const keys = try gpa.alloc(u64, n);
+        defer gpa.free(keys);
+        for (0..n) |i| keys[i] = @bitCast(t.data[ci].intAt(i));
+        const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
+        try columnar_mod.radixSortU64(gpa, keys, 64);
+        const ms = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t0)) / 1e6;
+        var sorted = true;
+        for (1..n) |i| if (keys[i] < keys[i - 1]) {
+            sorted = false;
+        };
+        std.debug.print("radixbench: n={d} ms={d:.1} sorted={}\n", .{ n, ms, sorted });
     } else if (std.mem.eql(u8, cmd, "partload")) {
         const src = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
