@@ -314,6 +314,27 @@ dictionary encodings for 10M-row tables cut Q9 113->47 ms, Q10
 128->53 ms, Q14 150->59 ms, and the 43-query total 2.00->1.67 s, at a
 0.15 GB peak increase (2.82->2.97 GB).
 
+## 10M PostgreSQL wire protocol
+
+A 10M/25-column ZDB snapshot was built from the same TSV and served:
+
+```text
+zhdb copy (columnar load + snapshot)   49.43 s
+snapshot size                          741.6 MB
+server RSS after 43 queries            1.50 GB
+43 queries, cold pass                  7.26 s
+43 queries, warm pass 2                2.41 s
+43 queries, warm pass 3                2.49 s
+per-query best-of-3 total              0.880 s
+```
+
+The wire path is faster than `benchglobal` (1.67 s) because the ZDB
+snapshot carries full encodings and statistics; it reaches 0.88 s hot
+against Rayforce 3.5.0's 0.54 s, while using 742 MB on disk and 1.5 GB
+RSS. Its load (49 s) is still far behind the partloadraw+partglobal path
+(15-21 s) and Rayforce (12.67 s).
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
