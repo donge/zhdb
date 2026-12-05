@@ -265,7 +265,7 @@ try out.appendSlice(alloc, std.mem.asBytes(v)); } pub fn save(self: *Table, allo
 var v = v0; while (true) { var b: u8 = @intCast(v & 0x7f); v >>= 7; if (v != 0) b |= 0x80; try out.append(alloc, b); if (v == 0) break; } } fn readVarintLen(buf: []const u8, p: *usize) !usize {
 var v: u64 = 0; var shift: u6 = 0; while (true) { if (p.* >= buf.len) return error.BadSnapshot; const b = buf[p.*]; p.* += 1; v |= @as(u64, b & 0x7f) << shift; if (b < 0x80) break;
 if (shift > 56) return error.BadSnapshot; shift += 7; } return @intCast(v); } fn deflateAlloc(alloc: std.mem.Allocator, data: []const u8) !?[]u8 { if (data.len == 0) return null; var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 4096);
-errdefer aw.deinit(); var win: [std.compress.flate.max_window_len]u8 = undefined; var c = try std.compress.flate.Compress.init(&aw.writer, &win, .raw, .level_6); try c.writer.writeAll(data);
+errdefer aw.deinit(); var win: [std.compress.flate.max_window_len]u8 = undefined; var c = try std.compress.flate.Compress.init(&aw.writer, &win, .raw, if (std.c.getenv("ZHDB_FAST_SAVE") != null) .level_1 else .level_6); try c.writer.writeAll(data);
 try c.finish(); return try aw.toOwnedSlice(); } fn inflateAlloc(alloc: std.mem.Allocator, comp: []const u8, ulen: usize) ![]u8 { const out = try alloc.alloc(u8, ulen); errdefer alloc.free(out);
 var in = std.Io.Reader.fixed(comp); var win: [std.compress.flate.max_window_len]u8 = undefined; var d = std.compress.flate.Decompress.init(&in, .raw, &win); try d.reader.readSliceAll(out);
 return out; } pub fn saveStringColumn(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), ci: usize) !void { const sd = self.data[ci].strs; const nrows = self.nrows; const order = try alloc.alloc(u32, nrows);

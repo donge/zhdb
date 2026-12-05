@@ -334,6 +334,22 @@ against Rayforce 3.5.0's 0.54 s, while using 742 MB on disk and 1.5 GB
 RSS. Its load (49 s) is still far behind the partloadraw+partglobal path
 (15-21 s) and Rayforce (12.67 s).
 
+## 10M ZDB save cost
+
+The wire path's 49 s `zhdb copy` is dominated by snapshot encoding, not
+the 6 s columnar load. Skipping the string sort made the snapshot larger
+(1.07 GB) without reducing time. Deflate level 1 via
+`ZHDB_FAST_SAVE=1` gives:
+
+```text
+load + save   41.73 s   (level 6: 49.43 s)
+snapshot      823,424,113 B (level 6: 741,609,000 B)
+```
+
+The remaining 35 s is in the single-threaded snapshot encoder; a parallel
+column/block encoder is required to approach the 12.67 s target.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
