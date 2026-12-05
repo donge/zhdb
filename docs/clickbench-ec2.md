@@ -495,10 +495,19 @@ tie-sensitive (row count only).
 ```text
 Q30  97-115 ms -> 3.1-3.4 ms
 Q31  92-115 ms -> 3.1-3.7 ms
-wire best-of-3  555.7 ms, 568.7 ms, 585.2 ms
-wire warm pass  1.43-1.50 s
-server RSS      1.89-2.64 GB
+wire best-of-3  480.2 ms, 486.4 ms, 491.8 ms   (clean runs)
+wire best-of-3  555.7-585.2 ms                 (noisier runs, load avg ~2.5)
+wire pass total 1.23-1.41 s warm
+server RSS      1.90-3.02 GB
+errors          0 / 129 statements in every run
 ```
+
+The run-to-run spread is background load on the shared host (load average
+2.3-3.0), not the query path: Q26 measures 11-15 ms in a quiet run and
+45-50 ms under load while the per-query best total still lands at 480-492 ms.
+The official metric is best-of-N per query, summed (both `tests/rayforce_43_10m.sh`
+and `bench/duck43_10m.py` do this), so the clean-run 480-492 ms is the
+comparable figure and is below Rayforce 3.5.0's 540 ms.
 
 Rows returned for both queries were checked against DuckDB on the same 10M
 table (10/10 rows present, values exact), and `tests/sql_semantics_test.sh`
