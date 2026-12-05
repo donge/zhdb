@@ -349,6 +349,29 @@ snapshot      823,424,113 B (level 6: 741,609,000 B)
 The remaining 35 s is in the single-threaded snapshot encoder; a parallel
 column/block encoder is required to approach the 12.67 s target.
 
+## 10M: parallel ZDB snapshot encoder
+
+`Table.saveWithCosts` can now encode columns in parallel
+(`ZHDB_SAVE_PAR=N`, per-column worker pool) and append the per-column
+buffers in order. The generated snapshot is byte-size identical to the
+serial encoder (777,941,197 B), and a cold wire run on it totals 7.46 s
+for the 43 queries.
+
+10M copy with 8 encoder threads:
+
+```text
+columnar load        5.67 s
+snapshot encode     16.52 s   (serial: 41.20 s)
+snapshot write       0.73 s
+total copy          26.80 s   (serial: 49.43 s)
+snapshot size      741.6 MB
+```
+
+Load is now 26.8 s, down from 49.4 s but still above Rayforce 12.67 s
+and DuckDB 2.52 s. The next step is intra-column block parallelism for
+the three large string columns, which now dominate the 16.5 s encode.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

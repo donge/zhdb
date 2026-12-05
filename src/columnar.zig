@@ -282,7 +282,78 @@ var bits = std.ArrayList(u8).empty; defer bits.deinit(alloc); if (w > 0) { var a
 while (nbits >= 8) { try bits.append(alloc, @truncate(acc)); acc >>= 8; nbits -= 8; } } if (nbits > 0) try bits.append(alloc, @truncate(acc)); } try appendBytes(out, alloc, &@as(u32, @intCast(rows)));
 try appendBytes(out, alloc, &w); var used = false; if (try deflateAlloc(alloc, bits.items)) |c3| { defer alloc.free(c3); if (c3.len + 4 < bits.items.len) { const one: u8 = 1; try appendBytes(out, alloc, &one);
 try appendBytes(out, alloc, &@as(u32, @intCast(c3.len + 4))); try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len))); try out.appendSlice(alloc, c3); used = true; } } if (!used) {
-const zero: u8 = 0; try appendBytes(out, alloc, &zero); try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len))); try out.appendSlice(alloc, bits.items); } } } pub fn saveWithCosts(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), costs: ?WbCosts) !void {
+const zero: u8 = 0; try appendBytes(out, alloc, &zero); try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len))); try out.appendSlice(alloc, bits.items); } } } 
+fn encodeColumnBuf(self: *Table, alloc: std.mem.Allocator, ci: usize, out: *std.ArrayList(u8)) !void {
+ const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows; try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
+if (self.cols[ci].kind == .str) { const one: u8 = 1; try appendBytes(out, alloc, &one); try self.saveStringColumn(alloc, out, ci); return; } var b: usize = 0; while (b < nblocks) : (b += 1) {
+const r0 = b * snapshot_block_rows; const r1 = @min(r0 + snapshot_block_rows, self.nrows); const rows = r1 - r0; var mn: i64 = 0; var mx: i64 = 0; var data = std.ArrayList(u8).empty; defer data.deinit(alloc);
+var enc: u8 = 0; switch (self.data[ci]) { .ints, .ints8, .ints16, .ints32 => { mn = self.data[ci].intAt(r0); mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
+mx = @max(mx, v); } const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn)); const w: u8 = if (du == 0) 0 else @intCast(64 - @clz(du)); if (w <= 32) { enc = if (w == 0) 64 else w;
+if (w > 0) { var acc: u64 = 0; var nbits: u32 = 0; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); const d: u64 = @as(u64, @bitCast(v)) -% @as(u64, @bitCast(mn)); acc |= d << @intCast(nbits); nbits += w;
+while (nbits >= 8) { try data.append(alloc, @truncate(acc)); acc >>= 8; nbits -= 8; } } if (nbits > 0) try data.append(alloc, @truncate(acc)); } } else { enc = 0; const tmp = try alloc.alloc(i64, r1 - r0);
+defer alloc.free(tmp); for (r0..r1, 0..) |ri2, k2| tmp[k2] = self.data[ci].intAt(ri2); try data.appendSlice(alloc, std.mem.sliceAsBytes(tmp)); } }, .floats => |a| { try data.appendSlice(alloc, std.mem.sliceAsBytes(a[r0..r1]));
+}, .strs => |sd| { var block = std.ArrayList(u8).empty; defer block.deinit(alloc); try appendBytes(&data, alloc, &@as(u32, 0)); var i: usize = r0; while (i < r1) : (i += 1) { try block.appendSlice(alloc, sd.at(i));
+try appendBytes(&data, alloc, &@as(u32, @intCast(block.items.len))); } try data.appendSlice(alloc, block.items); if (std.c.getenv("ZHDB_NO_BLKCOMP") == null) { if (lz4.compress(alloc, data.items)) |comp| {
+defer alloc.free(comp); var roundtrip_ok = false; if (alloc.alloc(u8, data.items.len)) |chk| { defer alloc.free(chk); if (lz4.decompress(chk, comp)) |_| { roundtrip_ok = std.mem.eql(u8, chk, data.items);
+if (!roundtrip_ok) std.debug.print("[blkcomp] mismatch (raw={d} comp={d})\n", .{ data.items.len, comp.len }); } else |e| { std.debug.print("[blkcomp] decode failed: {s} (raw={d} comp={d})\n", .{ @errorName(e), data.items.len, comp.len });
+} } else |_| {} if (roundtrip_ok and comp.len + 4 < data.items.len) { var payload = try alloc.alloc(u8, comp.len + 4); defer alloc.free(payload); std.mem.writeInt(u32, payload[0..4], @intCast(data.items.len), .little);
+@memcpy(payload[4..], comp); data.clearRetainingCapacity(); try data.appendSlice(alloc, payload); enc = 200; } } else |_| {} } }, } try appendBytes(out, alloc, &@as(u32, @intCast(rows)));
+try appendBytes(out, alloc, &mn); try appendBytes(out, alloc, &mx); try appendBytes(out, alloc, &enc); try appendBytes(out, alloc, &@as(u32, @intCast(data.items.len))); try out.appendSlice(alloc, data.items);
+}
+}
+
+pub fn saveParallel(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), costs: ?WbCosts, threads: usize) !void {
+
+try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 9)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
+for (self.cols, 0..) |c, ci| { try appendBytes(out, alloc, &@as(u16, @intCast(c.name.len))); try out.appendSlice(alloc, c.name); const k: u8 = switch (c.kind) { .int => 0, .float => 1,
+.str => 2, }; try appendBytes(out, alloc, &k); const has_nulls: u8 = if (ci_has_nulls(self, ci)) 1 else 0; try appendBytes(out, alloc, &has_nulls); } for (0..self.cols.len) |ci| {
+if (!ci_has_nulls(self, ci)) continue; const words = (self.nrows + 7) / 8; const buf = try alloc.alloc(u8, words); defer alloc.free(buf); const flags = self.valid[ci].?; @memcpy(buf, flags[0..words]);
+try out.appendSlice(alloc, buf); }     const bufs = try alloc.alloc(std.ArrayList(u8), self.cols.len);
+    for (bufs) |*bf| bf.* = .empty;
+    defer {
+        for (bufs) |*bf| bf.deinit(alloc);
+        alloc.free(bufs);
+    }
+    var err_code = std.atomic.Value(usize).init(0);
+    const W = struct {
+        t: *Table,
+        alloc: std.mem.Allocator,
+        bufs: []std.ArrayList(u8),
+        start: usize,
+        stride: usize,
+        err: *std.atomic.Value(usize),
+        fn run(w: *@This()) void {
+            var ci = w.start;
+            while (ci < w.bufs.len) : (ci += w.stride) {
+                encodeColumnBuf(w.t, w.alloc, ci, &w.bufs[ci]) catch |e| {
+                    _ = w.err.cmpxchgStrong(0, @intFromError(e), .seq_cst, .seq_cst);
+                    return;
+                };
+            }
+        }
+    };
+    const nt = @min(@max(threads, 1), self.cols.len);
+    const ws = try alloc.alloc(W, nt);
+    defer alloc.free(ws);
+    const ths = try alloc.alloc(?std.Thread, nt);
+    defer alloc.free(ths);
+    for (0..nt) |ti| {
+        ws[ti] = .{ .t = self, .alloc = alloc, .bufs = bufs, .start = ti, .stride = nt, .err = &err_code };
+        ths[ti] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, W.run, .{&ws[ti]}) catch null;
+        if (ths[ti] == null) ws[ti].run();
+    }
+    for (ths) |maybe| if (maybe) |th| th.join();
+    const ec = err_code.load(.seq_cst);
+    if (ec != 0) return @errorFromInt(@as(u16, @intCast(ec)));
+    for (bufs) |bf| try out.appendSlice(alloc, bf.items);
+if (self.tomb) |tb| { try appendBytes(out, alloc, &@as(u8, 1)); const words = (self.nrows + 7) / 8; try appendBytes(out, alloc, &@as(u32, @intCast(words))); try out.appendSlice(alloc, tb[0..words]);
+} else { try appendBytes(out, alloc, &@as(u8, 0)); } var nidx: u32 = 0; if (self.keyidx.len == self.cols.len) { for (self.keyidx) |k| { if (k != null) nidx += 1; } } try appendBytes(out, alloc, &nidx);
+if (nidx > 0) { for (self.keyidx, 0..) |maybe, ci2| { const idx = maybe orelse continue; try appendBytes(out, alloc, &@as(u32, @intCast(ci2))); if (idx.tree) |*tr| { var tb = std.ArrayList(u8).empty; defer tb.deinit(alloc);
+try tr.serialize(alloc, &tb); try out.appendSlice(alloc, tb.items); } else { return error.BadIndex; } } } if (costs) |c| { var tr: [trailer_len_v3]u8 = undefined; Table.encodeWbTrailer(c, &tr);
+try out.appendSlice(alloc, &tr); } 
+}
+pub fn saveWithCosts(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), costs: ?WbCosts) !void {
+if (std.c.getenv("ZHDB_SAVE_PAR") != null) { const n = std.fmt.parseInt(usize, std.mem.span(std.c.getenv("ZHDB_SAVE_PAR").?), 10) catch 8; return self.saveParallel(alloc, out, costs, n); }
 try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 9)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
 for (self.cols, 0..) |c, ci| { try appendBytes(out, alloc, &@as(u16, @intCast(c.name.len))); try out.appendSlice(alloc, c.name); const k: u8 = switch (c.kind) { .int => 0, .float => 1,
 .str => 2, }; try appendBytes(out, alloc, &k); const has_nulls: u8 = if (ci_has_nulls(self, ci)) 1 else 0; try appendBytes(out, alloc, &has_nulls); } for (0..self.cols.len) |ci| {
