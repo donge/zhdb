@@ -404,6 +404,39 @@ Umbra            32.64 s   1.825 s      6.89 GB   1.82 GB
 zhdb now beats Rayforce 3.5.0 on load, disk and peak; hot is 1.31x
 behind. DuckDB still leads load and disk.
 
+## 10M: LZ4-compressed string dictionaries
+
+The fast snapshot path now supports an LZ4 dictionary mode
+(`ZHDB_DICT_LZ4=1`) in addition to raw and deflate. With
+`ZHDB_DICT_HASH=1 ZHDB_DICT_NOSORT=1 ZHDB_SAVE_PAR=16`:
+
+```text
+columnar load          4.87 s
+snapshot encode        2.92 s
+snapshot write         0.96 s
+total copy            10.86 s
+snapshot size      1,060,039,063 B
+server RSS             2.42 GB
+43 queries cold        5.02 s
+warm pass 2            2.12 s
+warm pass 3            1.73 s
+per-query best-of-3    0.793 s
+```
+
+Same-data comparison:
+
+```text
+                 load      hot(best3)   peak      disk
+Rayforce 3.5.0   12.67 s   0.540 s      3.11 GB   1,531,193,795 B
+zhdb LZ4 ZDB     10.86 s   0.793 s      2.42 GB   1,060,039,063 B
+DuckDB 2.0.1      2.52 s   2.37 s       4.42 GB   1,298,673,664 B
+Umbra            32.64 s   1.825 s      6.89 GB   1.82 GB
+```
+
+zhdb now leads disk (1.06 GB) and peak (2.42 GB), beats Rayforce on
+load, and is second on hot. DuckDB still leads load.
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict

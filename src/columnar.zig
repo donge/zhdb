@@ -315,6 +315,62 @@ return out; } pub fn saveStringColumnHash(self: *Table, alloc: std.mem.Allocator
         prev = key;
     }
     try appendBytes(out, alloc, &@as(u32, @intCast(ndv)));
+    if (std.c.getenv("ZHDB_DICT_LZ4") != null) {
+        if (lz4.compress(alloc, dict.items)) |comp| {
+            defer alloc.free(comp);
+            if (comp.len + 4 < dict.items.len) {
+                const two: u8 = 2;
+                try appendBytes(out, alloc, &two);
+                try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+                try appendBytes(out, alloc, &@as(u32, @intCast(comp.len)));
+                try out.appendSlice(alloc, comp);
+                const nblocks0 = (nrows + snapshot_block_rows - 1) / snapshot_block_rows;
+                var bi0: usize = 0;
+                while (bi0 < nblocks0) : (bi0 += 1) {
+                    const r0 = bi0 * snapshot_block_rows;
+                    const r1 = @min(r0 + snapshot_block_rows, nrows);
+                    const w: u8 = if (ndv <= 1) 0 else @intCast(32 - @clz(@as(u32, @intCast(ndv - 1))));
+                    var bits = std.ArrayList(u8).empty;
+                    defer bits.deinit(alloc);
+                    if (w > 0) {
+                        var acc: u64 = 0;
+                        var nbits: u32 = 0;
+                        for (ids[r0..r1]) |id| {
+                            acc |= @as(u64, id) << @intCast(nbits);
+                            nbits += w;
+                            while (nbits >= 8) {
+                                try bits.append(alloc, @truncate(acc));
+                                acc >>= 8;
+                                nbits -= 8;
+                            }
+                        }
+                        if (nbits > 0) try bits.append(alloc, @truncate(acc));
+                    }
+                    try appendBytes(out, alloc, &@as(u32, @intCast(r1 - r0)));
+                    try appendBytes(out, alloc, &w);
+                    var used = false;
+                    if (try deflateAlloc(alloc, bits.items)) |c3| {
+                        defer alloc.free(c3);
+                        if (c3.len + 4 < bits.items.len) {
+                            const one: u8 = 1;
+                            try appendBytes(out, alloc, &one);
+                            try appendBytes(out, alloc, &@as(u32, @intCast(c3.len + 4)));
+                            try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len)));
+                            try out.appendSlice(alloc, c3);
+                            used = true;
+                        }
+                    }
+                    if (!used) {
+                        const zero: u8 = 0;
+                        try appendBytes(out, alloc, &zero);
+                        try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len)));
+                        try out.appendSlice(alloc, bits.items);
+                    }
+                }
+                return;
+            }
+        } else |_| {}
+    }
     if (try deflateAlloc(alloc, dict.items)) |c2| {
         defer alloc.free(c2);
         if (c2.len + 4 < dict.items.len) {
@@ -513,7 +569,9 @@ if (pos >= bytes.len) return error.BadSnapshot; pos += 1; } const dlen: usize = 
 pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => { var mode: u8 = 0; if (version >= 9) { if (pos >= bytes.len) return error.BadSnapshot; mode = bytes[pos]; pos += 1;
 } if (mode == 1) { const ndv: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos >= bytes.len) return error.BadSnapshot; const dcomp = bytes[pos]; pos += 1; const ulen: usize = @intCast(try rd.u32at(bytes, &pos));
 var coded: []const u8 = undefined; var owned_dict: ?[]u8 = null; if (dcomp == 1) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
-owned_dict = try inflateAlloc(gpa, bytes[pos .. pos + clen], ulen); coded = owned_dict.?; pos += clen; } else { if (pos + ulen > bytes.len) return error.BadSnapshot; coded = bytes[pos .. pos + ulen]; pos += ulen;
+owned_dict = try inflateAlloc(gpa, bytes[pos .. pos + clen], ulen); coded = owned_dict.?; pos += clen; } else if (dcomp == 2) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
+owned_dict = try gpa.alloc(u8, ulen); if (lz4.decompress(owned_dict.?, bytes[pos .. pos + clen])) |_| { coded = owned_dict.?; } else |_| { gpa.free(owned_dict.?); owned_dict = null; coded = &.{}; }
+pos += clen; } else { if (pos + ulen > bytes.len) return error.BadSnapshot; coded = bytes[pos .. pos + ulen]; pos += ulen;
 } defer if (owned_dict) |od| gpa.free(od); const offsets = try a.alloc(u32, ndv + 1); var dict_bytes = std.ArrayList(u8).empty; var prev = std.ArrayList(u8).empty; defer prev.deinit(gpa);
 var dp: usize = 0; for (0..ndv) |g| { const plen = try readVarintLen(coded, &dp); const slen = try readVarintLen(coded, &dp); if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
 prev.shrinkRetainingCapacity(plen); try prev.appendSlice(gpa, coded[dp .. dp + slen]); dp += slen; offsets[g] = @intCast(dict_bytes.items.len); try dict_bytes.appendSlice(a, prev.items);
