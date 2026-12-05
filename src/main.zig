@@ -3674,7 +3674,13 @@ fn loadRawSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocato
                 if (counts[id] == 0) first[id] = @intCast(ri);
                 counts[id] += 1;
             }
-            t.enc[ci] = .{ .ids = ids, .first = first, .counts = counts };
+            var srank: []u32 = &.{};
+            var sbyrank: []u32 = &.{};
+            if (try buildStrRank(a, t.data[ci].strs, first)) |r| {
+                srank = r.rank;
+                sbyrank = r.byrank;
+            }
+            t.enc[ci] = .{ .ids = ids, .first = first, .counts = counts, .rank = srank, .byrank = sbyrank };
         } else if (m.kind == .int) {
             const cp = try std.fmt.allocPrint(gpa, "{s}/part_{d:0>3}.c{d:0>2}.bin", .{ dir, idx, ci });
             defer gpa.free(cp);
@@ -4212,6 +4218,26 @@ fn partGlobal(io: std.Io, gpa: std.mem.Allocator, raw_dir: []const u8, out_dir: 
     }
 }
 
+
+const StrRank = struct { rank: []u32, byrank: []u32 };
+
+fn buildStrRank(a: std.mem.Allocator, sd: columnar_mod.StrData, first: []const u32) !?StrRank {
+    const ndv = first.len;
+    if (ndv < 2 or ndv > 100_000) return null;
+    const byrank = try a.alloc(u32, ndv);
+    for (byrank, 0..) |*x, i| x.* = @intCast(i);
+    const Ctx = struct {
+        sd: columnar_mod.StrData,
+        first: []const u32,
+        fn less(self: @This(), x: u32, y: u32) bool {
+            return std.mem.order(u8, self.sd.at(self.first[x]), self.sd.at(self.first[y])) == .lt;
+        }
+    };
+    std.mem.sort(u32, byrank, Ctx{ .sd = sd, .first = first }, Ctx.less);
+    const rank = try a.alloc(u32, ndv);
+    for (byrank, 0..) |id, pos| rank[id] = @intCast(pos);
+    return .{ .rank = rank, .byrank = byrank };
+}
 fn benchGlobal(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, queries_path: []const u8, repeat: usize) !void {
     const mp = try std.fmt.allocPrint(gpa, "{s}/meta", .{dir});
     defer gpa.free(mp);
@@ -4270,9 +4296,19 @@ fn benchGlobal(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, queries_path
                     counts[id] += 1;
                 }
             }
-            t.enc[ci] = .{ .ids = ids, .first = first, .counts = counts };
+            var srank: []u32 = &.{};
+            var sbyrank: []u32 = &.{};
+            if (try buildStrRank(a, t.data[ci].strs, first)) |r| {
+                srank = r.rank;
+                sbyrank = r.byrank;
+            }
+            t.enc[ci] = .{ .ids = ids, .first = first, .counts = counts, .rank = srank, .byrank = sbyrank };
         }
     }
+    for (t.cols, 0..) |c, ci| {
+        if (c.kind == .int) t.computeStats(a, ci) catch {};
+    }
+    t.buildEncodings(a) catch {};
     var eng = engine_mod.Engine.init(gpa);
     eng.io = io;
     defer eng.deinit();

@@ -281,6 +281,35 @@ from 17.8 s to 9.7 s on the same 10M data.
 The 100M load still has to be rerun with this build; no 100M result is
 claimed.
 
+## 10M single-image hot: string rank encoding
+
+The global image kept string dictionaries in insertion order and did not
+build `Encoding.rank`/`byrank`, so range predicates such as
+`EventDate >= '2013-07-01'` fell back to per-row string comparison.
+Building rank/byrank for dictionaries with at most 100k values made the
+EventDate scan use dictionary ranks.
+
+Q37 filter-only 218 ms -> 15.7 ms; the full 43-query best-of-3 total went
+from 3.61 s to **1.98 s** on the same 10M global image:
+
+```text
+pass 1 3.24 s, pass 2 2.09 s, pass 3 2.04 s
+peak RSS 2.86 GB
+```
+
+Same-data 10M/43 comparison (M4, 10 cores, 16 GiB):
+
+```text
+Umbra warm (result cache)   1.825 s
+zhdb warm                   1.983 s
+DuckDB 2.0.1                2.370 s
+Rayforce 2.8.0              9.818 s
+
+Umbra cold                  4.508 s
+zhdb cold                   3.241 s
+```
+
+## Verdict
 ## Verdict
 ## Verdict
 ## Verdict
