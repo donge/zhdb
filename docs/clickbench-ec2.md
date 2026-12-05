@@ -514,6 +514,32 @@ table (10/10 rows present, values exact), and `tests/sql_semantics_test.sh`
 passes. An earlier `filterStrLitFast` experiment was measured at 22.8 ms vs
 15.6 ms on Q13 and removed.
 
+## 10M: shard-parallel loader prototype (rejected)
+
+A shard-parallel loader was implemented behind `ZHDB_PAR_LOAD`: the prescan's
+byte ranges are parsed by 8 threads into per-shard tables (each with its own
+string dictionary), then merged by column copy with a global dictionary dedup.
+
+Correctness on the 1M slice: all 43 query result sets matched the serial
+loader exactly (43/43, 0 mismatches).
+
+On 10M it is a regression:
+
+```text
+parallel parse+merge   6.37 s   (serial parse 4.70 s)
+snapshot encode        6.13 s   (serial 2.71 s)
+peak RSS               7.93 GB  (serial 3.4-4.2 GB)
+wall time              913 s    (host already had ~6 GB swap in use)
+snapshot size          1,060,039,063 B (unchanged)
+```
+
+Two live copies of the data (all shards plus the merged table) and the
+per-shard dictionaries push a 16 GiB host into swap; encoding then also slows.
+The path was reverted and the default loader is unchanged. A viable parallel
+loader must write into the final column arrays in place (single copy) and must
+not build a second full-size table, or it loses the peak-memory metric it is
+trying to improve.
+
 ## Verdict
 ## Verdict
 ## Verdict
