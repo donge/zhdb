@@ -714,6 +714,23 @@ but load, hot and peak are not yet first; the next steps are a fused
 parse->encode loader (no 41.5 GiB intermediate table) and the high-cardinality
 group/distinct kernels (Q11/Q12/Q40/Q26).
 
+## Local 50M scale tests from the 10M slice
+
+ZHDB_LOAD_REPEAT=N re-reads the same TSV N times during import (serial loader;
+optional file-backed table via ZHDB_MMAP_LOAD). It builds a larger table
+without materializing an N-times TSV on disk.
+
+    50M repeat load: 66.6 s parse, 9.29 s encode, 3.63 s write, 89.7 s total,
+                     peak 7.00 GB, snapshot 3,196,244,970 B
+    50M repeat serve: decode 111.4 s, 43x3 0 errors, best-of-3 4.414 s,
+                     peak 7.24 GB
+    top: q11 1311 ms, q18 499, q39 366, q25 281, q34 253, q20 225
+
+The repeated rows keep the 10M string dictionaries and duplicate
+WatchID/UserID, so the unique-key rewrite and distinct cardinalities differ
+from a real 50M. Use it to validate the loader/mmap/lazy paths locally, not
+for final query numbers.
+
 ## Verdict
 ## Verdict
 ## Verdict

@@ -1806,14 +1806,18 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     defer if (tstats.part_starts.len > 0) gpa.free(tstats.part_starts);
     defer if (tstats.part_rows.len > 0) gpa.free(tstats.part_rows);
     defer if (tstats.part_caps.len > 0) gpa.free(tstats.part_caps);
-    if (std.c.getenv("ZHDB_COL_ROWS") == null) cap = tstats.rows + 1;
+    const rep: usize = blk: {
+        const v = std.c.getenv("ZHDB_LOAD_REPEAT") orelse break :blk 1;
+        break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+    };
+    if (std.c.getenv("ZHDB_COL_ROWS") == null) cap = tstats.rows * rep + 1;
     const str_caps = tstats.caps;
     defer gpa.free(tstats.isint);
     defer gpa.free(tstats.imin);
     defer gpa.free(tstats.imax);
     const kinds = try a.alloc(@TypeOf(engine_mod.mapType("int")), defs.len);
     for (defs, 0..) |d, i| kinds[i] = engine_mod.mapType(d.type_name);
-    const use_par = if (std.c.getenv("ZHDB_NO_PAR_LOAD") != null) false else (std.c.getenv("ZHDB_PAR_LOAD") != null or tstats.rows >= 2_000_000);
+    const use_par = if (rep > 1 or std.c.getenv("ZHDB_NO_PAR_LOAD") != null) false else (std.c.getenv("ZHDB_PAR_LOAD") != null or tstats.rows >= 2_000_000);
     if (use_par and tstats.nparts > 1) {
         const pstart = std.Io.Clock.now(.awake, io).nanoseconds;
         const pct = try loadFileColumnarSharded(io, gpa, path, tstats, cols, kinds);
@@ -1829,35 +1833,44 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     const vals = try a.alloc(engine_mod.Value, defs.len);
     const start = std.Io.Clock.now(.awake, io).nanoseconds;
     var n: usize = 0;
-    while (true) {
-        const line = rd.takeDelimiterInclusive('\n') catch break;
-        if (line.len == 0) break;
-        const trimmed = std.mem.trimEnd(u8, line, "\r\n");
-        if (trimmed.len == 0) continue;
-        if (n >= cap) return error.OutOfMemory;
-        var it = std.mem.splitScalar(u8, trimmed, '\t');
-        var ci: usize = 0;
-        while (it.next()) |cell| : (ci += 1) {
-            if (ci >= defs.len) break;
-            if (cell.len == 2 and cell[0] == '\\' and cell[1] == 'N') {
-                vals[ci] = .null;
-                continue;
+    var pass: usize = 0;
+    while (pass < rep) : (pass += 1) {
+        const pf = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer pf.close(io);
+        var pbuf: [1 << 20]u8 = undefined;
+        var pr = pf.reader(io, &pbuf);
+        const prd = &pr.interface;
+        _ = prd.takeDelimiterInclusive('\n') catch return error.BadHeader;
+        while (true) {
+            const line = prd.takeDelimiterInclusive('\n') catch break;
+            if (line.len == 0) break;
+            const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+            if (trimmed.len == 0) continue;
+            if (n >= cap) return error.OutOfMemory;
+            var it = std.mem.splitScalar(u8, trimmed, '\t');
+            var ci: usize = 0;
+            while (it.next()) |cell| : (ci += 1) {
+                if (ci >= defs.len) break;
+                if (cell.len == 2 and cell[0] == '\\' and cell[1] == 'N') {
+                    vals[ci] = .null;
+                    continue;
+                }
+                if (cell.len == 4 and std.ascii.eqlIgnoreCase(cell, "NULL")) {
+                    vals[ci] = .null;
+                    continue;
+                }
+                const ty = kinds[ci];
+                if (ty == .timestamp) {
+                    vals[ci] = if (cell.len == 0) .null else .{ .int = datetime.parseTimestampLoose(cell) orelse 0 };
+                } else if (ty == .text or ty == .date) {
+                    vals[ci] = .{ .text = cell };
+                } else {
+                    vals[ci] = .{ .int = parseIntFast(cell) };
+                }
             }
-            if (cell.len == 4 and std.ascii.eqlIgnoreCase(cell, "NULL")) {
-                vals[ci] = .null;
-                continue;
-            }
-            const ty = kinds[ci];
-            if (ty == .timestamp) {
-                vals[ci] = if (cell.len == 0) .null else .{ .int = datetime.parseTimestampLoose(cell) orelse 0 };
-            } else if (ty == .text or ty == .date) {
-                vals[ci] = .{ .text = cell };
-            } else {
-                vals[ci] = .{ .int = parseIntFast(cell) };
-            }
+            if (!ct.appendRow(ct.arena.allocator(), vals[0..defs.len])) return error.OutOfMemory;
+            n += 1;
         }
-        if (!ct.appendRow(ct.arena.allocator(), vals[0..defs.len])) return error.OutOfMemory;
-        n += 1;
     }
     const elapsed_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
     const secs = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
