@@ -572,6 +572,25 @@ Beating DuckDB's 6.40 s file-DB load needs a vectorized parser that emits
 dictionary ids without a separate dedup pass and an encoder overlapped with
 ingest; neither is a contained change.
 
+## 10M: snapshot encoder reuses the loader dictionary
+
+`saveStringColumnHash` previously rebuilt a `StringHashMap` over all 10M rows
+even though the serial loader already built the same dictionary while
+parsing. It now reuses the in-memory dictionary when `strs.dict_ids` is
+present: `entries` come from the existing dict offsets/bytes and `ids` is the
+existing row-id array. The row-based fallback is unchanged.
+
+```text
+snapshot encode   2.71 s -> 2.20-2.23 s
+load real         9.66-9.99 s -> 9.28-9.55 s (best 9.28 s)
+peak              3.47-3.79 GB
+snapshot          1,060,039,063 B (unchanged)
+43 queries        43/43 identical result sets vs the previous snapshot
+```
+
+The duplicate hashing is gone; what remains is tokenization/string interning
+(4.65 s) and bit-packing/LZ4 (2.2 s).
+
 ## Verdict
 ## Verdict
 ## Verdict

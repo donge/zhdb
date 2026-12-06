@@ -273,18 +273,27 @@ return out; } pub fn saveStringColumnHash(self: *Table, alloc: std.mem.Allocator
     const nrows = self.nrows;
     const ids = try alloc.alloc(u32, nrows);
     defer alloc.free(ids);
-    var map = std.StringHashMap(u32).init(alloc);
-    defer map.deinit();
     var entries = std.ArrayList([]const u8).empty;
     defer entries.deinit(alloc);
-    for (0..nrows) |ri| {
-        const text = sd.at(ri);
-        const gop = map.getOrPut(text) catch return error.OutOfMemory;
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(entries.items.len);
-            entries.append(alloc, text) catch return error.OutOfMemory;
+    if (sd.dict_ids.len >= nrows and sd.offsets.len > 0) {
+        const ndv0 = sd.offsets.len - 1;
+        @memcpy(ids, sd.dict_ids[0..nrows]);
+        try entries.ensureTotalCapacity(alloc, ndv0);
+        for (0..ndv0) |id| {
+            try entries.append(alloc, sd.bytes[sd.offsets[id]..sd.offsets[id + 1]]);
         }
-        ids[ri] = gop.value_ptr.*;
+    } else {
+        var map = std.StringHashMap(u32).init(alloc);
+        defer map.deinit();
+        for (0..nrows) |ri| {
+            const text = sd.at(ri);
+            const gop = map.getOrPut(text) catch return error.OutOfMemory;
+            if (!gop.found_existing) {
+                gop.value_ptr.* = @intCast(entries.items.len);
+                entries.append(alloc, text) catch return error.OutOfMemory;
+            }
+            ids[ri] = gop.value_ptr.*;
+        }
     }
     const ndv = entries.items.len;
     const ord = try alloc.alloc(u32, ndv);
