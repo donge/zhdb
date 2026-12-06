@@ -654,6 +654,32 @@ path to avoid parallel overhead); `ZHDB_NO_PAR_LOAD=1` disables it and
 `ZHDB_PAR_LOAD=1` forces it. This is the first load change that reduces the
 parse phase itself rather than moving work between phases.
 
+## 100M: skip Value-row materialization for large columnar tables
+
+Profiling the 100M wire suite (perf + ZHDB_PROF) showed the first query
+dominated by pg.materializeReferenced -> engine.ddl.ensureRowsMaterialized:
+20% of samples in ensureRowsMaterialized, 10% in columnar.cellValue, 9% in
+memcpy. The wire path rebuilt the whole table as [][]Value before running
+the query.
+
+    100M first query (Q5)        72.8 s
+    100M server peak (VmHWM)     171.6 GB
+    perf top: ensureRowsMaterialized 20%, cellValue 10%, memcpy 9%
+
+materializeReferenced now skips materialization for columnar tables with
+more than 20M rows; those are executed through the columnar path directly.
+Tables with <=20M rows keep the row path, so the 10M peak and hot numbers are
+unchanged.
+
+    10M after: 43/43 row counts match bench --db, 0 errors
+               best-of-3 546.7 ms, RSS 2.43 GB (baseline 498-547 ms, 2.4-2.7 GB)
+    100M:     expected to remove the 72.8 s / 171 GB cold materialization;
+              to be re-measured from the S3 dataset on the next 100M instance.
+
+The remaining 100M hotspots are jitGroupAgg DECLINED for COUNT DISTINCT
+(Q11/Q12, cd:scatter 529 ms + cd:dedupe 294 ms) and materialize-dict
+319 ms for Q40's CASE group key, plus the loader's parse 50.5 s + encode 26.4 s.
+
 ## Verdict
 ## Verdict
 ## Verdict

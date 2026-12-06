@@ -907,7 +907,16 @@ fn materializeReferenced(server: *Server, io: std.Io, stmt: sql.Stmt) void {
     server.mutex.lockUncancelable(io);
     if (any_catalog) server.engine.refreshCatalogIfNeeded();
     if (any_lazy) {
-        for (0..n) |i| server.engine.materialize(names[i]);
+        for (0..n) |i| {
+            if (server.engine.findColumnar(names[i])) |ct| {
+                // Small tables keep the row path (lower peak, faster for the 10M suite).
+                // Large lazy columnar tables skip the 100M-row Value materialization
+                // and are executed by the columnar path directly.
+                if (ct.nrows <= 20_000_000) server.engine.materialize(names[i]);
+            } else {
+                server.engine.materialize(names[i]);
+            }
+        }
     }
     server.mutex.unlock(io);
 }
