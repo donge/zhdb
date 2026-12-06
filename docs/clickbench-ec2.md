@@ -591,6 +591,38 @@ snapshot          1,060,039,063 B (unchanged)
 The duplicate hashing is gone; what remains is tokenization/string interning
 (4.65 s) and bit-packing/LZ4 (2.2 s).
 
+## 10M: SIMD tokenizer / SWAR integer parse (rejected)
+
+Two ingest micro-kernels were implemented and measured:
+
+1. `@Vector(16,u8)` scan for the next tab/newline per cell.
+2. SWAR 8-digit integer parser (`parse8Digits`) with digit validation and
+   fallback to `std.fmt.parseInt`.
+
+Measured against the scalar loader:
+
+```text
+1M parse    scalar 0.337 s   vector scan + SWAR 0.368 s   SWAR only 0.369 s
+10M parse   scalar 4.65 s    vector scan + SWAR 4.80-4.85 s  SWAR only 4.70 s
+10M encode  2.20-2.29 s -> 2.08-2.22 s (noise)
+```
+
+Neither kernel is a win: the loader is not bound by delimiter or digit
+scanning, but by per-row materialization (`Value` + `appendRow`) and string
+interning. Both changes were reverted.
+
+Consequence for the "SIMD/JIT across ingest" direction: apply it where the
+time actually is, not to the tokenizer:
+
+- parallel range parse that writes int/float cells directly into final arrays
+  (no `Value`, no second pass);
+- a global string dictionary sharded by hash so interning runs in parallel
+  (one shard per thread, no cross-shard lock), with ids written directly;
+- the snapshot encoder reusing that dictionary (already implemented), so the
+  string hash is done once;
+- SIMD only for the outer loop (tab/newline bitmap) and bit-packing/FSST in
+  the encoder, where the arithmetic is wide enough to pay for it.
+
 ## Verdict
 ## Verdict
 ## Verdict
