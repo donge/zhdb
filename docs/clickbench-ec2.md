@@ -540,6 +540,38 @@ loader must write into the final column arrays in place (single copy) and must
 not build a second full-size table, or it loses the peak-memory metric it is
 trying to improve.
 
+## 10M: in-place parallel direct-column loader (rejected)
+
+A second prototype wrote parsed cells directly into the final table: 8 threads
+fill int slots and per-range string offsets/bytes, with per-thread null
+bitmaps and no shard table or merge. Correctness on the 1M slice: all 43 query
+result sets matched the serial loader (43/43, 0 mismatches); snapshot size was
+unchanged at 1,060,039,063 B.
+
+```text
+full finalize (string encoding in memory)
+  inplace-loaded 4.38 s  encode 2.55 s  write 0.57 s  real 9.62 s  peak 4.78 GB
+save-only finalize (skip in-memory string enc; encoder rebuilds dict)
+  inplace-loaded 3.12 s  encode 3.77 s  write 0.93 s  real 10.41 s peak 4.97 GB
+serial reference
+  parse 4.69 s + finalize 0.93 s + encode 2.71 s + write 0.39 s
+  real 9.66-9.99 s, peak 3.4-4.2 GB
+```
+
+The parallel parse saves ~1.2 s, but that cost reappears in single-threaded
+string dedup/encoding (`buildEncodings`/`dictEncodeStrings`) or in the snapshot
+encoder, and the parallel page-fault overhead raises wall time. No net win, so
+the path was reverted.
+
+Disabling `ZHDB_DICT_LZ4` was also measured: the snapshot shrank to
+843,942,342 B but encoding rose to 8.3 s and real time to 15.8-17.3 s. Rejected.
+
+Conclusion: on this 16 GiB host the loader is bounded by string
+deduplication/encoding and snapshot compression, not by tokenization alone.
+Beating DuckDB's 6.40 s file-DB load needs a vectorized parser that emits
+dictionary ids without a separate dedup pass and an encoder overlapped with
+ingest; neither is a contained change.
+
 ## Verdict
 ## Verdict
 ## Verdict
