@@ -45,6 +45,8 @@ pub fn main(init: std.process.Init) !void {
     };
     var load_mm: ?*mmap_alloc.MmapAlloc = null;
     defer if (load_mm) |m| m.deinit();
+    var serve_mm: ?*mmap_alloc.MmapAlloc = null;
+    defer if (serve_mm) |m| m.deinit();
     var engine = engine_mod.Engine.init(if (std.c.getenv("ZHDB_SMP_ENGINE") != null) gpa else engine_gpa);
     engine.io = io;
     defer engine.deinit();
@@ -76,7 +78,14 @@ pub fn main(init: std.process.Init) !void {
             const f0 = try std.Io.Dir.cwd().openFile(io, dp, .{});
             const fsize = (try f0.stat(io)).size;
             f0.close(io);
-            if (fsize > mem_budget) {
+            if (std.c.getenv("ZHDB_MMAP_SERVE") != null) {
+                const sz_text = std.mem.span(std.c.getenv("ZHDB_MMAP_SERVE").?);
+                const sz = text_mod.parseSize(sz_text) catch (64 << 30);
+                const mp = try std.fmt.allocPrint(gpa, "{s}.serve-mmap", .{dp});
+                serve_mm = try mmap_alloc.MmapAlloc.init(io, mp, sz);
+                std.debug.print("[serve] mmap-backed table {d} MB at {s}", .{ sz / (1024 * 1024), mp });
+                try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp);
+            } else if (fsize > mem_budget) {
                 const f1 = try std.Io.Dir.cwd().openFile(io, dp, .{});
                 lazy = try storage.Db.open(gpa, io, f1, fsize, 64);
                 std.debug.print("[plan] lazy mode: {s} is {d} MB > budget {d} MB -> streaming aggregates\n", .{
@@ -160,7 +169,7 @@ pub fn main(init: std.process.Init) !void {
         } else {
             try loadFile(&engine, io, gpa, src);
         }
-        try saveSnapshot(&engine, io, load_gpa, "hits", dst);
+        try saveSnapshot(&engine, io, gpa, "hits", dst);
     } else if (std.mem.eql(u8, cmd, "radixbench")) {
         var db_path: ?[]const u8 = null;
         while (args.next()) |a| {

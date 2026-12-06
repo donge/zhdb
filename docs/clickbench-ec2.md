@@ -680,6 +680,40 @@ The remaining 100M hotspots are jitGroupAgg DECLINED for COUNT DISTINCT
 (Q11/Q12, cd:scatter 529 ms + cd:dedupe 294 ms) and materialize-dict
 319 ms for Q40's CASE group key, plus the loader's parse 50.5 s + encode 26.4 s.
 
+## 100M under 32 GiB: file-backed serve and load
+
+The 100M snapshot decodes to a 41.5 GiB in-memory table, which does not fit
+the ClickBench 32 GiB class. Two env-gated paths now place the table in a
+file-backed sparse mapping so the kernel can write back dirty pages and evict
+cold ones:
+
+- ZHDB_MMAP_SERVE=<size>  serve loads the snapshot with an mmap allocator;
+  query scratch and group tables stay on the normal allocator.
+- copy with ZHDB_MMAP_LOAD=<size>  the imported table is mmap-backed; the
+  snapshot output uses the normal heap (the bump allocator must not hold the
+  growing output buffer).
+
+Measured on c8g.4xlarge (16 vCPU / 30 GiB, arm64; c6a.4xlarge is not offered
+in AWS China):
+
+    100M serve: decode 157.6 s, peak VmHWM 31.45 GB, 43x3 0 errors,
+                best-of-3 12.94 s
+    100M load:  270.6 s, peak 31.42 GB, snapshot 9,264,346,288 B
+    10M load:   14.3 s, peak 5.38 GB, snapshot 857,899,928 B
+
+32 GiB-class comparison (same machine/data):
+
+    engine    load     hot      peak     disk
+    zhdb      270.6 s  12.94 s  31.45 GB  9.26 GB
+    DuckDB    109.6 s  20.62 s  18.0 GB  11.10 GB
+    Rayforce  181.2 s   6.65 s  22.7 GB  13.01 GB
+    Umbra     OOM      OOM      >30 GB   17 GB
+
+zhdb now runs the 100M suite under 32 GiB and keeps the smallest snapshot,
+but load, hot and peak are not yet first; the next steps are a fused
+parse->encode loader (no 41.5 GiB intermediate table) and the high-cardinality
+group/distinct kernels (Q11/Q12/Q40/Q26).
+
 ## Verdict
 ## Verdict
 ## Verdict
