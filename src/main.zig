@@ -1258,6 +1258,10 @@ const TextStats = struct {
     isint: []bool,
     imin: []i64,
     imax: []i64,
+    nparts: usize = 0,
+    part_starts: []usize = &.{},
+    part_rows: []usize = &.{},
+    part_caps: []usize = &.{},
 };
 fn textColumnBytes(io: std.Io, path: []const u8, defs: anytype, gpa: std.mem.Allocator) !TextStats {
     const caps = try gpa.alloc(usize, defs.len);
@@ -1389,8 +1393,16 @@ fn textColumnBytes(io: std.Io, path: []const u8, defs: anytype, gpa: std.mem.All
     }
     for (0..T) |i| if (threads[i]) |th| th.join();
     var rows: usize = 0;
+    const part_starts = try gpa.alloc(usize, T + 1);
+    const part_rows = try gpa.alloc(usize, T);
+    const part_caps = try gpa.alloc(usize, T * defs.len);
+    for (0..T + 1) |i| part_starts[i] = bounds[i];
     for (0..T) |i| {
-        for (workers[i].caps, 0..) |v, k| caps[k] += v;
+        part_rows[i] = workers[i].rows;
+        for (workers[i].caps, 0..) |v, k| {
+            caps[k] += v;
+            part_caps[i * defs.len + k] = v;
+        }
         for (workers[i].imin, 0..) |v, k| if (v < imin[k]) {
             imin[k] = v;
         };
@@ -1404,8 +1416,356 @@ fn textColumnBytes(io: std.Io, path: []const u8, defs: anytype, gpa: std.mem.All
         gpa.free(workers[i].imax);
         gpa.free(bufs[i]);
     }
-    return .{ .caps = caps, .rows = rows, .isint = isint, .imin = imin, .imax = imax };
+    return .{ .caps = caps, .rows = rows, .isint = isint, .imin = imin, .imax = imax, .nparts = T, .part_starts = part_starts, .part_rows = part_rows, .part_caps = part_caps };
 }
+const StrShard = struct {
+    dl: engine_mod.columnar.DictLoad,
+    lock: std.Io.Mutex = std.Io.Mutex.init,
+};
+
+const ShardedStr = struct {
+    shards: []StrShard,
+    io: std.Io,
+    const ns: usize = 64;
+    fn init(io: std.Io, gpa: std.mem.Allocator, rows_hint: usize, bytes_hint: usize) !ShardedStr {
+        const shards = try gpa.alloc(StrShard, ns);
+        const cap_hint = rows_hint / ns + 1024;
+        const bh = bytes_hint / ns + 4096;
+        for (shards) |*s| {
+            s.* = .{ .dl = .{ .offs = try gpa.alloc(u32, cap_hint + 1), .bytes = try gpa.alloc(u8, bh), .ids = &.{}, .gpa = gpa } };
+        }
+        return .{ .shards = shards, .io = io };
+    }
+    fn intern(self: *ShardedStr, text: []const u8) !u32 {
+        const h = engine_mod.columnar.DictLoad.hashOf(text);
+        const idx: usize = h % ns;
+        const s = &self.shards[idx];
+        s.lock.lockUncancelable(self.io);
+        defer s.lock.unlock(self.io);
+        const local = try s.dl.intern(text);
+        if (local >= (1 << 24)) return error.TooManySymbols;
+        return (@as(u32, @intCast(idx)) << 24) | local;
+    }
+    const Finished = struct { offsets: []u32, bytes: []u8, cap: usize };
+    fn finish(self: *ShardedStr, gpa: std.mem.Allocator, arena: std.mem.Allocator, nrows: usize, ids: []u32) !Finished {
+        var ndv: usize = 0;
+        var nbytes: usize = 0;
+        for (self.shards) |sh| {
+            ndv += sh.dl.ndv;
+            nbytes += sh.dl.used;
+        }
+        const src_s = try gpa.alloc(u16, ndv);
+        defer gpa.free(src_s);
+        const src_k = try gpa.alloc(u32, ndv);
+        defer gpa.free(src_k);
+        const base = try gpa.alloc(u32, ns);
+        defer gpa.free(base);
+        var oi: usize = 0;
+        for (self.shards, 0..) |*sh, si| {
+            base[si] = @intCast(oi);
+            for (0..sh.dl.ndv) |k| {
+                src_s[oi] = @intCast(si);
+                src_k[oi] = @intCast(k);
+                oi += 1;
+            }
+        }
+        const seen = try gpa.alloc(bool, ndv);
+        defer gpa.free(seen);
+        @memset(seen, false);
+        const map = try gpa.alloc(u32, ndv);
+        defer gpa.free(map);
+        var next: u32 = 0;
+        for (ids[0..nrows]) |*pid| {
+            const si: usize = pid.* >> 24;
+            const local = pid.* & 0xFFFFFF;
+            const old = base[si] + local;
+            pid.* = old;
+            if (!seen[old]) {
+                seen[old] = true;
+                map[old] = next;
+                next += 1;
+            }
+        }
+        const by_new = try gpa.alloc(u32, ndv);
+        defer gpa.free(by_new);
+        for (0..ndv) |old| by_new[map[old]] = @intCast(old);
+        const offs = try arena.alloc(u32, ndv + 1);
+        const bytes = try gpa.alloc(u8, nbytes + 1);
+        offs[0] = 0;
+        var bi: usize = 0;
+        for (0..ndv) |ni| {
+            const old = by_new[ni];
+            const sh = &self.shards[src_s[old]];
+            const k = src_k[old];
+            const str = sh.dl.bytes[sh.dl.offs[k]..sh.dl.offs[k + 1]];
+            @memcpy(bytes[bi .. bi + str.len], str);
+            bi += str.len;
+            offs[ni + 1] = @intCast(bi);
+        }
+        for (ids[0..nrows]) |*pid| pid.* = map[pid.*];
+        return .{ .offsets = offs, .bytes = bytes[0..bi], .cap = nbytes + 1 };
+    }
+    fn deinit(self: *ShardedStr, gpa: std.mem.Allocator) void {
+        for (self.shards) |*s| {
+            if (s.dl.tab.len > 0) gpa.free(s.dl.tab);
+            if (s.dl.offs.len > 0) gpa.free(s.dl.offs);
+            if (s.dl.bytes.len > 0) gpa.free(s.dl.bytes);
+        }
+        gpa.free(self.shards);
+    }
+};
+
+const ShardRange = struct {
+    io: std.Io,
+    file: std.Io.File,
+    gpa: std.mem.Allocator,
+    ct: *engine_mod.columnar.Table,
+    cols: []const engine_mod.columnar.Column,
+    kinds: []const @TypeOf(engine_mod.mapType("int")),
+    strs: []?*ShardedStr,
+    ids: [][]u32,
+    start: usize,
+    end: usize,
+    row_start: usize,
+    part_rows: usize,
+    nulls: []?[]u8 = &.{},
+    err: ?anyerror = null,
+};
+
+fn shardNull(w: *ShardRange, ci: usize, lr: usize) !void {
+    if (w.nulls[ci] == null) {
+        const words = (w.part_rows + 7) / 8;
+        const bits = try w.gpa.alloc(u8, @max(words, 1));
+        @memset(bits, 0);
+        w.nulls[ci] = bits;
+    }
+    w.nulls[ci].?[lr / 8] |= @as(u8, 1) << @intCast(lr % 8);
+}
+
+fn shardLine(w: *ShardRange, line0: []const u8, lr: usize) !void {
+    const line = std.mem.trimEnd(u8, line0, "\r");
+    if (line.len == 0) return;
+    const ri = w.row_start + lr;
+    var it = std.mem.splitScalar(u8, line, '\t');
+    var ci: usize = 0;
+    while (it.next()) |cell| : (ci += 1) {
+        if (ci >= w.cols.len) break;
+        const c = w.cols[ci];
+        const is_null = (cell.len == 2 and cell[0] == '\\' and cell[1] == 'N') or (cell.len == 4 and std.ascii.eqlIgnoreCase(cell, "NULL"));
+        if (c.kind == .str) {
+            const id = try w.strs[ci].?.intern(if (is_null) "" else cell);
+            w.ids[ci][ri] = id;
+            if (is_null) try shardNull(w, ci, lr);
+            continue;
+        }
+        var v: i64 = 0;
+        var f: f64 = 0;
+        var isf = false;
+        if (!is_null) {
+            const ty = w.kinds[ci];
+            if (ty == .timestamp) {
+                v = if (cell.len == 0) 0 else (datetime.parseTimestampLoose(cell) orelse 0);
+            } else if (ty == .float) {
+                f = std.fmt.parseFloat(f64, cell) catch 0;
+                isf = true;
+            } else {
+                v = parseIntFast(cell);
+            }
+        } else try shardNull(w, ci, lr);
+        switch (w.ct.data[ci]) {
+            .ints => |arr| arr[ri] = v,
+            .ints8 => |arr| arr[ri] = @intCast(v),
+            .ints16 => |arr| arr[ri] = @intCast(v),
+            .ints32 => |arr| arr[ri] = @intCast(v),
+            .floats => |arr| arr[ri] = if (isf) f else @floatFromInt(v),
+            .strs => {},
+        }
+    }
+}
+
+fn shardParse(w: *ShardRange) !void {
+    const ncols = w.cols.len;
+    w.nulls = try w.gpa.alloc(?[]u8, ncols);
+    @memset(w.nulls, null);
+    var buf = try w.gpa.alloc(u8, 4 << 20);
+    defer w.gpa.free(buf);
+    var fill: usize = 0;
+    var pos = w.start;
+    var lr: usize = 0;
+    while (true) {
+        if (fill == buf.len) {
+            const nb = try w.gpa.alloc(u8, buf.len * 2);
+            @memcpy(nb[0..fill], buf[0..fill]);
+            w.gpa.free(buf);
+            buf = nb;
+        }
+        const want = @min(buf.len - fill, w.end - pos);
+        if (want > 0) {
+            const got = try w.file.readPositionalAll(w.io, buf[fill .. fill + want], pos);
+            if (got == 0 and fill == 0) break;
+            pos += got;
+            fill += got;
+        }
+        var si: usize = 0;
+        while (true) {
+            const rel = std.mem.indexOfScalar(u8, buf[si..fill], '\n') orelse break;
+            try shardLine(w, buf[si .. si + rel], lr);
+            lr += 1;
+            si += rel + 1;
+        }
+        const rem = fill - si;
+        if (rem > 0) std.mem.copyForwards(u8, buf[0..rem], buf[si..fill]);
+        fill = rem;
+        if (pos >= w.end) {
+            if (fill > 0) {
+                try shardLine(w, buf[0..fill], lr);
+                lr += 1;
+                fill = 0;
+            }
+            break;
+        }
+    }
+}
+
+fn loadFileColumnarSharded(io: std.Io, gpa: std.mem.Allocator, path: []const u8, tstats: TextStats, cols: []const engine_mod.columnar.Column, kinds: []const @TypeOf(engine_mod.mapType("int"))) !*engine_mod.columnar.Table {
+    const T = tstats.nparts;
+    const n = tstats.rows;
+    const ncols = cols.len;
+    if (T == 0) return error.NoParts;
+    const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, n + 1, null, tstats.isint, tstats.imin, tstats.imax);
+    errdefer ct.destroy(gpa);
+    const a = ct.arena.allocator();
+    const strs = try gpa.alloc(?*ShardedStr, ncols);
+    @memset(strs, null);
+    const ids = try gpa.alloc([]u32, ncols);
+    @memset(ids, &.{});
+    var freed = false;
+    defer if (!freed) {
+        for (strs) |sp| if (sp) |sh| {
+            sh.deinit(gpa);
+            gpa.destroy(sh);
+        };
+        gpa.free(strs);
+        gpa.free(ids);
+    };
+    for (cols, 0..) |c, ci| {
+        if (c.kind != .str) continue;
+        const sh = try gpa.create(ShardedStr);
+        sh.* = try ShardedStr.init(io, gpa, n, tstats.caps[ci]);
+        strs[ci] = sh;
+        ids[ci] = try a.alloc(u32, n);
+    }
+    const bases = try gpa.alloc(usize, T);
+    defer gpa.free(bases);
+    var acc: usize = 0;
+    for (0..T) |r| {
+        bases[r] = acc;
+        acc += tstats.part_rows[r];
+    }
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const ws = try gpa.alloc(ShardRange, T);
+    defer gpa.free(ws);
+    const ths = try gpa.alloc(?std.Thread, T);
+    defer gpa.free(ths);
+    for (0..T) |r| {
+        ws[r] = .{ .io = io, .file = file, .gpa = gpa, .ct = ct, .cols = cols, .kinds = kinds, .strs = strs, .ids = ids, .start = tstats.part_starts[r], .end = tstats.part_starts[r + 1], .row_start = bases[r], .part_rows = tstats.part_rows[r] };
+        ths[r] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, struct {
+            fn run(w: *ShardRange) void {
+                shardParse(w) catch |e| {
+                    w.err = e;
+                };
+            }
+        }.run, .{&ws[r]}) catch null;
+        if (ths[r] == null) shardParse(&ws[r]) catch |e| {
+            ws[r].err = e;
+        };
+    }
+    for (0..T) |r| if (ths[r]) |th| th.join();
+    var ferr: ?anyerror = null;
+    for (ws) |w| if (w.err) |e| {
+        ferr = e;
+    };
+    if (ferr) |e| {
+        for (ws) |*w| if (w.nulls.len > 0) {
+            for (w.nulls) |m| if (m) |b| gpa.free(b);
+            gpa.free(w.nulls);
+        };
+        return e;
+    }
+    ct.nrows = n;
+    ct.row_cap = n + 1;
+    for (cols, 0..) |c, ci| {
+        if (c.kind != .str) continue;
+        const sh = strs[ci].?;
+        const f = try sh.finish(gpa, a, n, ids[ci]);
+        ct.data[ci] = .{ .strs = .{ .offsets = f.offsets, .bytes = f.bytes, .dict_ids = ids[ci], .bytes_owner = gpa, .bytes_cap = f.cap } };
+        const ndv = f.offsets.len - 1;
+        const first = try a.alloc(u32, ndv);
+        @memset(first, std.math.maxInt(u32));
+        const counts = try a.alloc(u32, ndv);
+        @memset(counts, 0);
+        for (ids[ci], 0..) |id, ri| {
+            if (first[id] == std.math.maxInt(u32)) first[id] = @intCast(ri);
+            counts[id] += 1;
+        }
+        var rank: []u32 = &.{};
+        var byrank: []u32 = &.{};
+        if (ndv > 1 and ndv <= 100_000) {
+            const ord = try a.alloc(u32, ndv);
+            const rk = try a.alloc(u32, ndv);
+            for (ord, 0..) |*o, i| o.* = @intCast(i);
+            const Ctx = struct {
+                offs: []const u32,
+                bytes: []const u8,
+                fn less(ctx: @This(), x: u32, y: u32) bool {
+                    return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt;
+                }
+            };
+            std.mem.sort(u32, ord, Ctx{ .offs = f.offsets, .bytes = f.bytes }, Ctx.less);
+            for (ord, 0..) |id, pos| rk[id] = @intCast(pos);
+            rank = rk;
+            byrank = ord;
+        }
+        ct.enc[ci] = .{ .ids = ids[ci], .first = first, .counts = counts, .rank = rank, .byrank = byrank };
+        sh.deinit(gpa);
+        gpa.destroy(sh);
+        strs[ci] = null;
+    }
+    freed = true;
+    gpa.free(strs);
+    gpa.free(ids);
+    for (0..ncols) |ci| {
+        var any = false;
+        for (ws) |w| if (w.nulls.len > ci and w.nulls[ci] != null) {
+            any = true;
+            break;
+        };
+        if (!any) continue;
+        const bits = try a.alloc(u8, (n + 7) / 8);
+        @memset(bits, 0xff);
+        for (ws) |w| {
+            if (w.nulls.len <= ci or w.nulls[ci] == null) continue;
+            const lb = w.nulls[ci].?;
+            for (0..w.part_rows) |i| {
+                if (((lb[i / 8] >> @intCast(i % 8)) & 1) != 0) {
+                    const ri = w.row_start + i;
+                    bits[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8));
+                }
+            }
+        }
+        ct.valid[ci] = bits;
+    }
+    for (ws) |*w| {
+        if (w.nulls.len > 0) {
+            for (w.nulls) |m| if (m) |b| gpa.free(b);
+            gpa.free(w.nulls);
+        }
+    }
+    try ct.finalizeLoad();
+    return ct;
+}
+
 fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -1434,14 +1794,29 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     }
     const tstats = try textColumnBytes(io, path, defs, gpa);
     defer gpa.free(tstats.caps);
+    defer if (tstats.part_starts.len > 0) gpa.free(tstats.part_starts);
+    defer if (tstats.part_rows.len > 0) gpa.free(tstats.part_rows);
+    defer if (tstats.part_caps.len > 0) gpa.free(tstats.part_caps);
     if (std.c.getenv("ZHDB_COL_ROWS") == null) cap = tstats.rows + 1;
     const str_caps = tstats.caps;
     defer gpa.free(tstats.isint);
     defer gpa.free(tstats.imin);
     defer gpa.free(tstats.imax);
-    const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, cap, str_caps, tstats.isint, tstats.imin, tstats.imax);
     const kinds = try a.alloc(@TypeOf(engine_mod.mapType("int")), defs.len);
     for (defs, 0..) |d, i| kinds[i] = engine_mod.mapType(d.type_name);
+    const use_par = if (std.c.getenv("ZHDB_NO_PAR_LOAD") != null) false else (std.c.getenv("ZHDB_PAR_LOAD") != null or tstats.rows >= 2_000_000);
+    if (use_par and tstats.nparts > 1) {
+        const pstart = std.Io.Clock.now(.awake, io).nanoseconds;
+        const pct = try loadFileColumnarSharded(io, gpa, path, tstats, cols, kinds);
+        const psecs = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - pstart)) / 1e9;
+        std.debug.print("sharded-loaded {d} rows in {d:.3} s\n", .{ tstats.rows, psecs });
+        try pct.narrowIntColumns();
+        if (comptime builtin.os.tag == .macos) _ = malloc_zone_pressure_relief(null, 0);
+        try engine.installColumnarForLoad("hits", pct);
+        if (std.c.getenv("ZHDB_DUMMY_ROWS") != null) engine.fillDummyRowsForBench("hits", tstats.rows);
+        return;
+    }
+    const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, cap, str_caps, tstats.isint, tstats.imin, tstats.imax);
     const vals = try a.alloc(engine_mod.Value, defs.len);
     const start = std.Io.Clock.now(.awake, io).nanoseconds;
     var n: usize = 0;

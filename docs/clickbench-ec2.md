@@ -623,6 +623,37 @@ time actually is, not to the tokenizer:
 - SIMD only for the outer loop (tab/newline bitmap) and bit-packing/FSST in
   the encoder, where the arithmetic is wide enough to pay for it.
 
+## 10M: hash-sharded parallel intern loader (default for >=2M rows)
+
+The loader now parses byte ranges in parallel and writes directly into the
+final table:
+
+- 8 range threads write int/float cells straight into the final column arrays;
+  no `Value`, no `appendRow`, no per-shard table and no merge.
+- Strings are interned into 64 dictionaries sharded by hash (`dictHash % 64`),
+  one mutex per shard, so interning runs in parallel with high locality.
+- Shards are disjoint by hash, so after the join they are concatenated without
+  cross-shard dedup; ids are then normalized to first-occurrence order, which
+  reproduces the serial dictionary id order exactly.
+- The snapshot encoder reuses that dictionary (no re-hash).
+
+Measured on the same 10M TSV:
+
+```text
+sharded parse+finalize   3.76-3.85 s   (serial parse 4.65 + finalize 0.93)
+snapshot encode          2.18-2.26 s
+load real (best)         8.19-8.39 s   (serial 9.28-9.99)
+peak                     3.74-4.07 GB  (serial 3.47-3.79)
+snapshot                 1,060,039,063 B (identical)
+1M correctness           43/43 result sets match serial
+wire best-of-3           498.2 ms, 0 errors, RSS 3.24 GB
+```
+
+Enabled by default when `rows >= 2_000_000` (small inputs keep the serial
+path to avoid parallel overhead); `ZHDB_NO_PAR_LOAD=1` disables it and
+`ZHDB_PAR_LOAD=1` forces it. This is the first load change that reduces the
+parse phase itself rather than moving work between phases.
+
 ## Verdict
 ## Verdict
 ## Verdict

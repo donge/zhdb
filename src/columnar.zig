@@ -22,12 +22,12 @@ self.row_ref = rr; self.row_len = rl; self.refs_owner = null; } const off = self
 const buf_alloc = a; const nb = buf_alloc.alloc(u8, newcap) catch return false; if (off > 0) @memcpy(nb[0..off], self.patched); if (self.patched_owner) |o| { if (self.patched_cap > 0) o.free(self.patched.ptr[0..self.patched_cap]);
 } self.patched = nb[0..off]; self.patched_cap = newcap; self.patched_owner = null; } if (text.len > 0) @memcpy(self.patched.ptr[off..need], text); self.patched = self.patched.ptr[0..need]; self.row_ref.?[ri] = @intCast(off);
 self.row_len.?[ri] = @intCast(text.len); return true; } }; pub const DictLoad = struct { tab: []u32 = &.{}, mask: usize = 0, offs: []u32, bytes: []u8, ids: []u32, used: usize = 0,
-ndv: usize = 0, gpa: std.mem.Allocator, fn hashOf(text: []const u8) u32 { const len = text.len; var a: u64 = @as(u64, len) *% 0x9E3779B97F4A7C15; if (len >= 8) { a ^= std.mem.readInt(u64, text[0..8], .little);
+ndv: usize = 0, gpa: std.mem.Allocator, pub fn hashOf(text: []const u8) u32 { const len = text.len; var a: u64 = @as(u64, len) *% 0x9E3779B97F4A7C15; if (len >= 8) { a ^= std.mem.readInt(u64, text[0..8], .little);
 a ^= std.mem.readInt(u64, text[len - 8 ..][0..8], .little) *% 0xC2B2AE3D27D4EB4F; if (len >= 32) { const mid = (len / 2) - 4; a ^= std.mem.readInt(u64, text[mid..][0..8], .little) *% 0x165667B19E3779F9;
 } } else if (len > 0) { var v: u64 = 0; for (text, 0..) |b, i| v |= @as(u64, b) << @intCast(8 * i); a ^= v; } a ^= a >> 33; a *%= 0xFF51AFD7ED558CCD; a ^= a >> 33; return @as(u32, @truncate(a)) | 1;
 } fn grow(self: *DictLoad) !void { const ncap: usize = if (self.tab.len == 0) 1 << 12 else self.tab.len * 2; const nt = try self.gpa.alloc(u32, ncap); @memset(nt, 0); const nmask = ncap - 1;
 for (0..self.ndv) |id| { const h = hashOf(self.bytes[self.offs[id]..self.offs[id + 1]]); var slot = @as(usize, h) & nmask; while (nt[slot] != 0) slot = (slot + 1) & nmask; nt[slot] = @intCast(id + 1);
-} if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = nt; self.mask = nmask; } fn intern(self: *DictLoad, text: []const u8) !u32 { if (self.tab.len == 0 or (self.ndv + 1) * 10 >= self.tab.len * 8) try self.grow();
+} if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = nt; self.mask = nmask; } pub fn intern(self: *DictLoad, text: []const u8) !u32 { if (self.tab.len == 0 or (self.ndv + 1) * 10 >= self.tab.len * 8) try self.grow();
 const h = hashOf(text); var slot = @as(usize, h) & self.mask; while (true) { const e = self.tab[slot]; if (e == 0) {
 if (self.used + text.len > self.bytes.len) { var ncap: usize = if (self.bytes.len == 0) 4096 else self.bytes.len * 2; while (ncap < self.used + text.len) ncap *= 2;
 const nb = try self.gpa.alloc(u8, ncap); if (self.used > 0) @memcpy(nb[0..self.used], self.bytes[0..self.used]); if (self.bytes.len > 0) self.gpa.free(self.bytes); self.bytes = nb; }
@@ -35,7 +35,7 @@ if (self.ndv + 1 >= self.offs.len) { var n: usize = if (self.offs.len == 0) 4096
 const no = try self.gpa.alloc(u32, n); if (self.ndv > 0) @memcpy(no[0..self.ndv], self.offs[0..self.ndv]); if (self.offs.len > 0) self.gpa.free(self.offs); self.offs = no; }
 const off = self.used; if (text.len > 0) @memcpy(self.bytes[off .. off + text.len], text); self.used += text.len; self.offs[self.ndv] = @intCast(off); self.ndv += 1; self.offs[self.ndv] = @intCast(self.used);
 const id: u32 = @intCast(self.ndv - 1); self.tab[slot] = id + 1; return id; } const id: u32 = e - 1; if (
-std.mem.eql(u8, text, self.bytes[self.offs[id]..self.offs[id + 1]])) return id; slot = (slot + 1) & self.mask; } } fn deinit(self: *DictLoad) void { if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = &.{};
+std.mem.eql(u8, text, self.bytes[self.offs[id]..self.offs[id + 1]])) return id; slot = (slot + 1) & self.mask; } } pub fn deinit(self: *DictLoad) void { if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = &.{};
 } }; pub const Data = union(enum) { ints: []i64, ints8: []i8, ints16: []i16, ints32: []i32, floats: []f64, strs: StrData, pub inline fn isInt(self: Data) bool { return switch (self) {
 .ints, .ints8, .ints16, .ints32 => true, else => false, }; } pub inline fn intAt(self: Data, ri: usize) i64 { return switch (self) { .ints => |a| a[ri], .ints8 => |a| a[ri], .ints16 => |a| a[ri],
 .ints32 => |a| a[ri], else => 0, }; } pub inline fn i64Slice(self: Data) ?[]const i64 { return switch (self) { .ints => |a| a, else => null, }; } }; pub const Encoding = struct { ids: []u32,
