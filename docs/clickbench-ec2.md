@@ -1034,6 +1034,21 @@ mapping the current gaps are the 3-key group-by (1984 ms vs Rayforce q19
 query (1365 ms vs 711 ms), ordered LIMIT (~1.1 s vs ~1.4 ms) and the
 COUNT(DISTINCT) family (~0.9 s vs 0.26-0.38 s).
 
+### Two-key specialization: measured, not kept
+
+A specialized FastAggShard loop for two integer keys precomputed the key
+columns into contiguous u64 arrays (used for hashing and group equality) and
+avoided two KeySrc.at switches per row.  100M, official q31/q32, warm:
+
+    q31  spec 327 ms   base 348 ms   (-6%)
+    q32  spec 391 ms   base 384 ms   ( 0%)
+
+The 2x gap to Rayforce is not key-extraction overhead; it is the random
+access pattern of the per-group hash table and the per-spec updates.  The
+specialization was reverted rather than kept for noise.  Closing q31/q32
+needs an L2-sized partitioned hash (radix on the pair, one table per
+partition) or a vectorized probe, not a faster key accessor.
+
 ## Verdict
 ## Verdict
 ## Verdict
