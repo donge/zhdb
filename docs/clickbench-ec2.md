@@ -1049,6 +1049,24 @@ specialization was reverted rather than kept for noise.  Closing q31/q32
 needs an L2-sized partitioned hash (radix on the pair, one table per
 partition) or a vectorized probe, not a faster key accessor.
 
+### In-shard L2 sub-partitioning: measured, not kept
+
+FastAggShard sub-partitioned each shard's rows into 8-32 sub-buckets and
+processed each with a per-bucket table sized to L2, appending groups in
+discovery order.  100M, warm, official q31/q32/q33:
+
+    q31  spec 358 ms    base 364 ms
+    q32  spec 392 ms    base 393 ms
+    q33  spec 2183 ms   base 1969 ms   (worse)
+
+The extra hash pass, the scatter and the per-bucket table setup cost more
+than the locality gain; the output writes were already append-order.  The
+change was reverted.  Three measured attempts (global shard count, key
+precompute, in-shard sub-partitioning) all fail to move the 100M-group
+queries, so the next attempt must change the algorithm rather than the
+hash-table layout: radix-sort the 64-bit key pair and run-length the runs
+(sequential access), or a vectorized probe with explicit SIMD comparators.
+
 ## Verdict
 ## Verdict
 ## Verdict
