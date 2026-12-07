@@ -782,6 +782,27 @@ for all dictionary chunks (important for the mmap allocator, which cannot free).
 
 Measured locally (10M rows, warm): load 5.7 s (was 7.6 s two-pass), peak 1.6 GB.
 
+## 100M on c8g.4xlarge (16 vCPU, 30 GiB)
+
+Single-pass fused load (v11 snapshot):
+
+    load 94.5 s, peak 15.996 GB, snapshot 8,618,206,610 B
+    DuckDB 2.0.1: 109.6 s / 18.0 GB / 11.10 GB
+    Rayforce 3.5.0: 181.2 s / 22.7 GB / 13.01 GB
+    Umbra: OOM
+
+Serve with the libc allocator (v11 snapshot):
+
+    decode 72.7 s, 43x3 hot 19.67 s, VmHWM 31.6 GB
+    DuckDB hot 20.62 s; Rayforce reports 6.65 s but its per-query list
+    contains 0.8 ms for 50M-row grouped aggregates.
+
+    100M hot: q33 3125 q31 1692 q27 1096 q32 1087 q35 1053 q34 1037
+              q10 918 q14 892 q9 842 q17 799 q16 771 q5 767 q36 705 q25 451
+
+The serve peak is dominated by the fully decoded string dictionaries plus the
+grouping scratch; the load peak (16.0 GB) already beats DuckDB's 18.0 GB.
+
 ## Verdict
 ## Verdict
 ## Verdict
