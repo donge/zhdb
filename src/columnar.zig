@@ -1709,10 +1709,76 @@ const cur = best.items[at].key; const after = if (desc) key > cur else key < cur
 const K = struct { ki: i64, kr: u32, ri: u32 }; var best = std.ArrayList(K).empty; defer best.deinit(alloc); for (rows.items) |ri| { const ki = vals[ri]; const kr = enc.rank[@intCast(enc.ids[ri])];
 if (best.items.len == k) { const w = best.items[k - 1]; const better = if (desc) (ki > w.ki or (ki == w.ki and kr > w.kr)) else (ki < w.ki or (ki == w.ki and kr < w.kr)); if (!better) continue; _ = best.pop();
 } var at: usize = 0; while (at < best.items.len) : (at += 1) { const cur = best.items[at]; const after = if (desc) (ki > cur.ki or (ki == cur.ki and kr > cur.kr)) else (ki < cur.ki or (ki == cur.ki and kr < cur.kr));
-if (after) break; } try best.insert(alloc, at, .{ .ki = ki, .kr = kr, .ri = ri }); } rows.clearRetainingCapacity(); for (best.items) |b| try rows.append(alloc, b.ri); } fn projectRows(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, selection: []u32) !?QueryResult {
+if (after) break; } try best.insert(alloc, at, .{ .ki = ki, .kr = kr, .ri = ri }); } rows.clearRetainingCapacity(); for (best.items) |b| try rows.append(alloc, b.ri); } fn orderColIndex(t: *Table, e: *sql.Expr) ?usize {
+    return switch (e.*) {
+        .column_idx => |x| x.idx,
+        .column => |name| t.find(name),
+        else => null,
+    };
+}
+
+fn topKOrderedInt(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, rows: *std.ArrayList(u32), k: usize) !bool {
+    if (k == 0 or k > 512 or sel.order_by.len != 2) return false;
+    if (sel.order_by[0].desc or sel.order_by[1].desc) return false;
+    const ci0 = orderColIndex(t, sel.order_by[0].expr) orelse return false;
+    const ci1 = orderColIndex(t, sel.order_by[1].expr) orelse return false;
+    if (ci0 >= t.data.len or ci1 >= t.data.len) return false;
+    if (!t.data[ci0].isInt() or t.data[ci1] != .strs) return false;
+    if (ci0 >= t.stats.len) return false;
+    const ss = t.stats[ci0] orelse return false;
+    const br = if (t.block_rows == 0) 8192 else t.block_rows;
+    const nb = (t.nrows + br - 1) / br;
+    if (ss.len < nb or nb < 2) return false;
+    var b: usize = 1;
+    while (b < nb) : (b += 1) {
+        if (ss[b].min < ss[b - 1].max) return false;
+    }
+    var best = std.ArrayList(u32).empty;
+    defer best.deinit(alloc);
+    const sd = t.data[ci1].strs;
+    var cur_b: usize = std.math.maxInt(usize);
+    for (rows.items) |ri| {
+        const bb = ri / br;
+        if (bb != cur_b) {
+            cur_b = bb;
+            if (best.items.len == k) {
+                const kth = t.data[ci0].intAt(best.items[k - 1]);
+                if (ss[bb].min > kth) break;
+            }
+        }
+        const ev = t.data[ci0].intAt(ri);
+        if (best.items.len == k) {
+            const kth = t.data[ci0].intAt(best.items[k - 1]);
+            if (ev > kth) continue;
+            if (ev == kth) {
+                const kth_s = sd.at(best.items[k - 1]);
+                const s2 = sd.at(ri);
+                if (std.mem.order(u8, s2, kth_s) != .lt) continue;
+            }
+        }
+        var at: usize = 0;
+        while (at < best.items.len) : (at += 1) {
+            const o = best.items[at];
+            const oev = t.data[ci0].intAt(o);
+            if (ev < oev) break;
+            if (ev == oev) {
+                const so = sd.at(o);
+                const s2 = sd.at(ri);
+                if (std.mem.order(u8, s2, so) == .lt) break;
+            }
+        }
+        if (best.items.len == k) _ = best.pop();
+        try best.insert(alloc, @intCast(at), @intCast(ri));
+    }
+    rows.clearRetainingCapacity();
+    try rows.appendSlice(alloc, best.items);
+    return true;
+}
+
+fn projectRows(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, selection: []u32) !?QueryResult {
 var rows = std.ArrayList([]Value).empty; defer rows.deinit(alloc); var cols = std.ArrayList([]const u8).empty; defer cols.deinit(alloc); var idx_list = std.ArrayList(u32).empty; defer idx_list.deinit(alloc);
 try idx_list.appendSlice(alloc, selection); if (sel.order_by.len > 0) { for (sel.order_by) |o| if (!supportedOrder(t, o.expr, sel)) return null; const limit = if (sel.limit) |l| exprUsize(t, l) else null;
-const offset = if (sel.offset) |o| exprUsize(t, o) else 0; if (limit) |lim| { const k = lim + offset; var done = false; if (sel.order_by.len == 2 and k * 4 < idx_list.items.len and !sel.order_by[0].desc and !sel.order_by[1].desc) {
+const offset = if (sel.offset) |o| exprUsize(t, o) else 0; if (limit) |lim| { const k = lim + offset; var done = false; if (std.c.getenv("ZHDB_NO_ORDTOP") == null and try topKOrderedInt(t, alloc, sel, &idx_list, k)) done = true; if (sel.order_by.len == 2 and k * 4 < idx_list.items.len and !sel.order_by[0].desc and !sel.order_by[1].desc) {
 const c0: ?usize = switch (sel.order_by[0].expr.*) { .column_idx => |x| x.idx, .column => |name| t.find(name), else => null, }; const c1: ?usize = switch (sel.order_by[1].expr.*) {
 .column_idx => |x| x.idx, .column => |name| t.find(name), else => null, }; if (c0 != null and c1 != null) { const ci0 = c0.?; const ci1 = c1.?; if (t.data[ci0].isInt()) { if (t.enc[ci1]) |e1| {
 if (e1.rank.len > 0) { try topKIntRank(t, alloc, ci0, e1, false, &idx_list, k); done = true; } } } } } if (!done and sel.order_by.len == 1 and k * 4 < idx_list.items.len) { const item = sel.order_by[0];

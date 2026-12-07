@@ -1158,6 +1158,17 @@ Full 129-query suite:
     VmHWM 15.85 GB
     129/129
 
+### Block-monotonic early termination for two-key ordered LIMIT (kept)
+
+q27 (ORDER BY EventTime, SearchPhrase LIMIT 10 over ~13M filtered rows) fell
+back to a bounded top-k over every row because the secondary string column has
+no rank encoding.  When the leading ORDER BY expression is an integer column
+whose block min/max are non-decreasing, the scan now stops as soon as the next
+block's min exceeds the k-th best; ties compare the secondary string.
+
+    10M q27 result set identical to the base path (10 rows)
+    full 129-query suite: 16.2355 s (was 16.7398 s), VmHWM 15.85 GB, 129/129
+
 ## Verdict
 ## Verdict
 ## Verdict
