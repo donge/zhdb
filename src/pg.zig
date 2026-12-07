@@ -53,13 +53,19 @@ fn currentRssMb(io: std.Io) usize {
 
 fn dropTablePages(io: std.Io, server: *Server) void {
     if (server.page_map) |m| {
+        if (std.c.getenv("ZHDB_DEBUG_DROP") != null) std.debug.print("[drop] invoked, map={d} MB\n", .{m.len >> 20});
         const lim: usize = blk: {
-            const v = std.c.getenv("ZHDB_QUERY_DROP_MB") orelse break :blk 14000;
-            break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 14000;
+            const v = std.c.getenv("ZHDB_QUERY_DROP_MB") orelse break :blk 0;
+            break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         };
-        if (lim > 0 and currentRssMb(io) <= lim) return;
+        if (lim == 0) return;
+        const rss = currentRssMb(io);
+        if (std.c.getenv("ZHDB_DEBUG_DROP") != null) std.debug.print("[drop] rss={d} MB limit={d} MB\n", .{ rss, lim });
+        if (rss != 0 and rss <= lim) return;
         const ptr: [*]align(std.heap.page_size_min) u8 = m.ptr;
-        std.posix.madvise(ptr, m.len, std.posix.MADV.DONTNEED) catch {};
+        std.posix.madvise(ptr, m.len, std.posix.MADV.DONTNEED) catch |e| {
+            if (std.c.getenv("ZHDB_DEBUG_DROP") != null) std.debug.print("[drop] madvise failed: {s}\n", .{@errorName(e)});
+        };
     }
 }
 

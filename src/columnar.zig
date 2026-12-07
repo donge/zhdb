@@ -1404,7 +1404,8 @@ if (sel.where) |w| mask |= exprStrMask(t, w); for (sel.group_by) |g| mask |= exp
 const nstr: u32 = @intCast(@popCount(mask)); const dp = if (sel.where) |w| exprDictSafe(t, w) else true; last_query_nstr = nstr; last_query_dict = dp; const nf: f64 = @floatFromInt(nstr);
 cal_query_str = nf * (if (dp) cal_str_dict else cal_str_raw); } if (uniqueGroupSelect(t, alloc, sel)) |sel2| { return tryRunScratch(t, alloc, sel2, s); } var specs = std.ArrayList(AggSpec).empty; defer specs.deinit(alloc); for (sel.items) |it| try collectAggs(t, alloc, it.expr, &specs);
 if (sel.having) |h| try collectAggs(t, alloc, h, &specs); var selection = std.ArrayList(u32).empty; defer selection.deinit(alloc); if (sel.where) |w| try filter(t, alloc, w, &selection);
-const grouped = sel.group_by.len > 0 or specs.items.len > 0 or sel.having != null; if (t.tomb != null) { var w: usize = 0; for (selection.items) |ri| { if (!t.isDeleted(ri)) { selection.items[w] = ri; w += 1;
+const grouped = sel.group_by.len > 0 or specs.items.len > 0 or sel.having != null;
+    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [scratch] grouped={} gb={d} nspec={d} nsel={d}\n", .{ grouped, sel.group_by.len, specs.items.len, selection.items.len }); if (t.tomb != null) { var w: usize = 0; for (selection.items) |ri| { if (!t.isDeleted(ri)) { selection.items[w] = ri; w += 1;
 } } selection.items.len = w; if (sel.where == null) { try selection.ensureTotalCapacity(alloc, t.nrows); var i: usize = 0; while (i < t.nrows) : (i += 1) { if (!t.isDeleted(i)) selection.appendAssumeCapacity(@intCast(i));
 } } } if (!grouped) { if (sel.where == null and t.tomb == null) { try selection.ensureTotalCapacity(alloc, t.nrows); var i: usize = 0; while (i < t.nrows) : (i += 1) selection.appendAssumeCapacity(@intCast(i));
 } return try projectRows(t, alloc, sel, selection.items); } const has_tomb = t.tomb != null; const srows = Sel{ .list = if (sel.where == null and !has_tomb) null else selection.items, .n = t.nrows };
@@ -2486,10 +2487,8 @@ const FastAggShard = struct {
     mm_desc: []const u8,
     nmm: usize,
     rows: []const u32,
-    hs: []const u64,
     sel: Sel,
     alloc: std.mem.Allocator,
-    out_h: []u64 = &.{},
     out_first: []u32 = &.{},
     out_cnt: []u32 = &.{},
     out_sums: []i64 = &.{},
@@ -2531,7 +2530,7 @@ const FastAggShard = struct {
         var ng: usize = 0;
         for (w.rows) |pos| {
             const ri = w.sel.at(pos);
-            const h = w.hs[pos];
+            const h = fastKeyHash(w.keys, w.kc, ri);
             var slot: usize = @intCast(h & mask);
             var g: usize = 0;
             while (true) {
@@ -2617,8 +2616,6 @@ const FastAggShard = struct {
                 rs[g * w.ns + @as(usize, @intCast(qi))] += v + sp.offset;
             }
         }
-        const h2 = try w.alloc.alloc(u64, ng);
-        @memcpy(h2, rh[0..ng]);
         const f2 = try w.alloc.alloc(u32, ng);
         @memcpy(f2, rf[0..ng]);
         const c2 = try w.alloc.alloc(u32, ng);
@@ -2631,7 +2628,6 @@ const FastAggShard = struct {
         @memcpy(mu2[0 .. ng * w.nmm], mu[0 .. ng * w.nmm]);
         const mh2 = try w.alloc.alloc(u8, ng * w.nmm + 1);
         @memcpy(mh2[0 .. ng * w.nmm], mh[0 .. ng * w.nmm]);
-        w.out_h = h2;
         w.out_first = f2;
         w.out_cnt = c2;
         w.out_sums = s2;
@@ -2936,15 +2932,12 @@ fn fastGroupAgg(
     const counts = try alloc.alloc(usize, T + 1);
     defer alloc.free(counts);
     @memset(counts, 0);
-    const hs = try alloc.alloc(u64, n);
-    defer alloc.free(hs);
     {
         const HW = struct {
             keys: []const KeySrc,
             kc: usize,
             sel: Sel,
             counts: []usize,
-            hs: []u64,
             start: usize,
             end: usize,
             fn run(x: *@This()) void {
@@ -2954,7 +2947,6 @@ fn fastGroupAgg(
                 while (i < x.end) : (i += 1) {
                     const ri = x.sel.at(i);
                     const h = fastKeyHash(x.keys, x.kc, ri);
-                    x.hs[i] = h;
                     local[h & mask] += 1;
                 }
                 for (0..mask + 1) |k| x.counts[k] += local[k];
@@ -2966,7 +2958,7 @@ fn fastGroupAgg(
         for (0..T) |ti| {
             const s0 = ti * chunk;
             const e0 = @min(s0 + chunk, n);
-            hw[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .counts = counts[1 .. T + 1], .hs = hs, .start = s0, .end = e0 };
+            hw[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .counts = counts[1 .. T + 1], .start = s0, .end = e0 };
             ht[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, HW.run, .{&hw[ti]}) catch null;
             if (ht[ti] == null and s0 < e0) hw[ti].run();
         }
@@ -2981,7 +2973,7 @@ fn fastGroupAgg(
         @memcpy(cur, counts[0..T]);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const b: usize = @intCast(hs[i] & (T - 1));
+            const b: usize = @intCast(fastKeyHash(group_keys, kc, selection.at(i)) & (T - 1));
             order[cur[b]] = @intCast(i);
             cur[b] += 1;
         }
@@ -2991,7 +2983,7 @@ fn fastGroupAgg(
     for (0..T) |ti| {
         const lo = counts[ti];
         const hi = counts[ti + 1];
-        ws[ti] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .hs = hs, .sel = selection, .alloc = alloc };
+        ws[ti] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = alloc };
         ths[ti] = std.Thread.spawn(.{ .stack_size = 2 << 20 }, FastAggShard.run, .{&ws[ti]}) catch null;
         if (ths[ti] == null) ws[ti].run();
     }
@@ -3029,6 +3021,7 @@ fn fastGroupAgg(
                 }
             }
         }
+        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [orderby] tag={s} call={s} star={} args={d} kind0={s} col0={d}\n", .{ @tagName(oe.*), if (oe.* == .call) oe.call.name else "-", if (oe.* == .call) oe.call.star else false, if (oe.* == .call) oe.call.args.len else 0, if (specs.len > 0) @tagName(specs[0].kind) else "-", if (specs.len > 0) specs[0].col else -9 });
         if (findSpecIndex(specs, t, oe)) |si| {
             const lim = exprUsize(t, sel_q.limit.?);
             const off = if (sel_q.offset) |o| exprUsize(t, o) else 0;
@@ -3040,6 +3033,7 @@ fn fastGroupAgg(
             }
         }
     }
+    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [fastagg] n={d} total={d} T={d} keep_si={?d} keep_k={d} desc={} order_by={d} having={} specs={d}\n", .{ n, total, T, keep_si, keep_k, keep_desc, sel_q.order_by.len, sel_q.having != null, nspec });
     var groups: []Group = &.{};
     var accs: []Acc = &.{};
     if (keep_si) |si| {
@@ -3165,7 +3159,6 @@ fn fastGroupAgg(
         }
     }
     for (ws[0..T]) |*w| {
-        if (w.out_h.len > 0) alloc.free(w.out_h);
         if (w.out_first.len > 0) alloc.free(w.out_first);
         if (w.out_cnt.len > 0) alloc.free(w.out_cnt);
         if (w.out_sums.len > 0) alloc.free(w.out_sums);
@@ -3371,7 +3364,8 @@ const ncols = t.cols.len; const t2 = try alloc.create(Table); t2.* = t.*; const 
 const data = try alloc.alloc(Data, ncols + 1); @memcpy(data[0..ncols], t.data); data[ncols] = .{ .ints = arr }; const enc = try alloc.alloc(?Encoding, ncols + 1); @memcpy(enc[0..ncols], t.enc);
 enc[ncols] = null; const valid = try alloc.alloc(?[]u8, ncols + 1); @memcpy(valid[0..ncols], t.valid); valid[ncols] = null; const keyidx = try alloc.alloc(?*KeyIndex, ncols + 1); @memset(keyidx, null);
 const stats = try alloc.alloc(?[]BlockStat, ncols + 1); @memset(stats, null); t2.cols = cols; t2.data = data; t2.enc = enc; t2.valid = valid; t2.keyidx = keyidx; t2.stats = stats;
-return t2; } fn aggregate(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, specs: []const AggSpec, selection: Sel, full_scan: bool, s: *Scratch) !?QueryResult { s.reset(); profReset();
+return t2; } fn aggregate(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, specs: []const AggSpec, selection: Sel, full_scan: bool, s: *Scratch) !?QueryResult {
+    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [aggregate-entry] gb={d} nspec={d} nsel={d}\n", .{ sel.group_by.len, specs.len, selection.len() }); s.reset(); profReset();
 if (sel.group_by.len > 0) { var replaced = false; var cur: *Table = t; const gb = try alloc.alloc(*sql.Expr, sel.group_by.len); const items = try alloc.alloc(sql.SelectItem, sel.items.len);
 @memcpy(items, sel.items); for (sel.group_by, 0..) |g, gi| { gb[gi] = g; if (colIndex(cur, g) != null) continue; if (!strExprOk(cur, g)) { const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
 if (try materializeIntKeyColumn(cur, alloc, gb_expr, selection)) |t3| { const nc3 = t3.cols.len - 1; const kexpr = try alloc.create(sql.Expr); kexpr.* = .{ .column_idx = .{ .idx = @intCast(nc3), .name = t3.cols[nc3].name } };
