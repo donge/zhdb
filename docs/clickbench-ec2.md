@@ -1131,6 +1131,21 @@ regress and the two-key group-bys improve consistently.  A hash-reuse variant
 (800 MB array) was tried earlier and regressed the suite, so the batch keeps
 the per-row hash only.
 
+### L2 partitioned + batched hash: measured, not kept
+
+Sub-partitioning each shard's two-key rows into 8 buckets with L2-sized tables
+and 8-way batched probing (one extra hash pass plus a scatter), compared with
+the kept batched large-table path at 100M, warm:
+
+    q31   pb 329 ms    batch 315 ms
+    q32   pb 372 ms    batch 351 ms
+    q33   pb 1739 ms   batch 1641 ms
+    VmHWM 11.3 GB      11.1 GB
+
+The extra pass and scatter cost 4-6% more than the L2 locality returns, so the
+change was not taken to the suite and was reverted.  Six variants are now
+measured and rejected; the kept state is the batched prefetch at 16.958 s.
+
 ## Verdict
 ## Verdict
 ## Verdict
