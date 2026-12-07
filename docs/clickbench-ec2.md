@@ -768,6 +768,20 @@ Rayforce reports 0.001 ms for COUNT(*), 0.8 ms for q25/q26/q27 and 0.42 ms for
 a filtered 6.7M-row group-by, so its 3.6 s total is not directly comparable
 without checking whether those plans are cached or incorrect.
 
+## Single-pass fused loader and v11 snapshot (Dec 2026)
+
+The fused loader no longer runs a separate TextStats scan.  It splits the file
+at newline boundaries, estimates rows from a sample of each part, interns
+strings into sharded dictionaries with growable buffers, and writes the
+snapshot after parsing.  String ids are appended per part and concatenated in
+row order; numeric blocks and null bitmaps are built during the same pass.
+
+Snapshot v11 stores the exact decoded dictionary size per string column, so
+the reader reserves it once instead of 2x, and reuses one decompression buffer
+for all dictionary chunks (important for the mmap allocator, which cannot free).
+
+Measured locally (10M rows, warm): load 5.7 s (was 7.6 s two-pass), peak 1.6 GB.
+
 ## Verdict
 ## Verdict
 ## Verdict

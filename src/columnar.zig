@@ -269,7 +269,13 @@ if (shift > 56) return error.BadSnapshot; shift += 7; } return @intCast(v); } fn
 errdefer aw.deinit(); var win: [std.compress.flate.max_window_len]u8 = undefined; var c = try std.compress.flate.Compress.init(&aw.writer, &win, .raw, if (std.c.getenv("ZHDB_FAST_SAVE") != null) .level_1 else .level_6); try c.writer.writeAll(data);
 try c.finish(); return try aw.toOwnedSlice(); } fn inflateAlloc(alloc: std.mem.Allocator, comp: []const u8, ulen: usize) ![]u8 { const out = try alloc.alloc(u8, ulen); errdefer alloc.free(out);
 var in = std.Io.Reader.fixed(comp); var win: [std.compress.flate.max_window_len]u8 = undefined; var d = std.compress.flate.Decompress.init(&in, .raw, &win); try d.reader.readSliceAll(out);
-return out; } pub fn saveStringColumnHash(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), ci: usize) !void {
+return out; }
+fn inflateInto(out: []u8, comp: []const u8) !void {
+    var in = std.Io.Reader.fixed(comp);
+    var win: [std.compress.flate.max_window_len]u8 = undefined;
+    var d = std.compress.flate.Decompress.init(&in, .raw, &win);
+    try d.reader.readSliceAll(out);
+} pub fn saveStringColumnHash(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), ci: usize) !void {
     const sd = self.data[ci].strs;
     const nrows = self.nrows;
     const ids = try alloc.alloc(u32, nrows);
@@ -1044,7 +1050,10 @@ pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => { var mode
     var dict_bytes = std.ArrayList(u8).empty;
     var prev = std.ArrayList(u8).empty;
     defer prev.deinit(gpa);
-    {
+    if (version >= 11) {
+        const raw_len: usize = @intCast(try rd.u64at(bytes, &pos));
+        try dict_bytes.ensureTotalCapacity(a, raw_len + 16);
+    } else {
         var sp = pos;
         var total_ulen: usize = 0;
         for (0..nchunks) |_| {
@@ -1057,6 +1066,8 @@ pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => { var mode
         }
         try dict_bytes.ensureTotalCapacity(a, total_ulen * 2 + 1024);
     }
+    var decomp = std.ArrayList(u8).empty;
+    defer decomp.deinit(gpa);
     var g: usize = 0;
     for (0..nchunks) |_| {
         if (pos >= bytes.len) return error.BadSnapshot;
@@ -1067,22 +1078,19 @@ pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => { var mode
         if (pos + clen > bytes.len) return error.BadSnapshot;
         const src = bytes[pos .. pos + clen];
         pos += clen;
-        var owned: ?[]u8 = null;
         var coded: []const u8 = src;
         if (dcomp == 1) {
-            owned = try inflateAlloc(gpa, src, ulen);
-            coded = owned.?;
+            if (decomp.items.len < ulen) try decomp.resize(gpa, ulen);
+            try inflateInto(decomp.items[0..ulen], src);
+            coded = decomp.items[0..ulen];
         } else if (dcomp == 2) {
-            const ob = try gpa.alloc(u8, ulen);
-            if (lz4.decompress(ob, src)) |_| {
-                owned = ob;
-                coded = ob;
+            if (decomp.items.len < ulen) try decomp.resize(gpa, ulen);
+            if (lz4.decompress(decomp.items[0..ulen], src)) |_| {
+                coded = decomp.items[0..ulen];
             } else |_| {
-                gpa.free(ob);
                 coded = &.{};
             }
         }
-        defer if (owned) |od| gpa.free(od);
         var dp: usize = 0;
         prev.shrinkRetainingCapacity(0);
         while (dp < coded.len and g < ndv) {

@@ -1880,7 +1880,7 @@ const FusedPart = struct {
     cols: []const engine_mod.columnar.Column,
     kinds: []const @TypeOf(engine_mod.mapType("int")),
     strs: []?*ShardedStr,
-    ids: [][]u32,
+    idbufs: []std.ArrayList(u32),
     num_bufs: []std.ArrayList(u8),
     nulls: []?[]u8,
     ncols: usize,
@@ -1888,8 +1888,8 @@ const FusedPart = struct {
     part: usize,
     start: usize,
     end: usize,
-    row_start: usize,
-    part_rows: usize,
+    est_rows: usize,
+    rows: usize = 0,
     err: ?anyerror = null,
 
     fn run(w: *FusedPart) void {
@@ -1954,18 +1954,27 @@ const FusedPart = struct {
             }
         }
         if (blk > 0) try w.flushBlocks(blk, istage, fstage);
-        if (lr != w.part_rows) return error.BadPartRows;
+        w.rows = lr;
     }
 
     fn setNull(w: *FusedPart, ci: usize, lr: usize) !void {
         const slot = ci * w.nparts + w.part;
         if (w.nulls[slot] == null) {
-            const words = (w.part_rows + 7) / 8;
+            const words = (w.est_rows + 1024 + 7) / 8 + 8;
             const b = try w.gpa.alloc(u8, words);
             @memset(b, 0xff);
             w.nulls[slot] = b;
         }
-        w.nulls[slot].?[lr / 8] &= ~(@as(u8, 1) << @intCast(lr % 8));
+        const b = &w.nulls[slot].?;
+        if (lr / 8 >= b.*.len) {
+            const nlen = @max(b.*.len * 2, lr / 8 + 8);
+            const nb = try w.gpa.alloc(u8, nlen);
+            @memset(nb, 0xff);
+            @memcpy(nb[0..b.*.len], b.*);
+            w.gpa.free(b.*);
+            b.* = nb;
+        }
+        b.*[lr / 8] &= ~(@as(u8, 1) << @intCast(lr % 8));
     }
 
     fn line(w: *FusedPart, text0: []const u8, lr: usize, blk: usize, istage: []i64, fstage: []f64) !void {
@@ -1981,7 +1990,7 @@ const FusedPart = struct {
             switch (w.cols[ci].kind) {
                 .str => {
                     const id = try w.strs[ci].?.intern(if (is_null) "" else cell);
-                    w.ids[ci][w.row_start + lr] = id;
+                    try w.idbufs[ci * w.nparts + w.part].append(w.gpa, id);
                 },
                 .int => {
                     var v: i64 = 0;
@@ -2157,19 +2166,63 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     const nl = std.mem.indexOfScalar(u8, hbuf[0..hn], '\n') orelse return error.BadHeader;
     const schema_line = if (std.mem.startsWith(u8, hbuf[0..nl], "#schema:")) hbuf["#schema:".len..nl] else return error.BadHeader;
     const defs = try parseSchemaDefs(a, schema_line);
-    const tstats = try textColumnBytes(io, src, defs, gpa);
-    defer gpa.free(tstats.caps);
-    defer gpa.free(tstats.isint);
-    defer gpa.free(tstats.imin);
-    defer gpa.free(tstats.imax);
-    defer if (tstats.part_starts.len > 0) gpa.free(tstats.part_starts);
-    defer if (tstats.part_rows.len > 0) gpa.free(tstats.part_rows);
-    defer if (tstats.part_caps.len > 0) gpa.free(tstats.part_caps);
+    const hdr_end = nl + 1;
+    const bf = try std.Io.Dir.cwd().openFile(io, src, .{});
+    const fsize: usize = @intCast((try bf.stat(io)).size);
+    const nparts: usize = 16;
+    const starts = try gpa.alloc(usize, nparts + 1);
+    defer gpa.free(starts);
+    starts[0] = hdr_end;
+    starts[nparts] = fsize;
+    if (fsize > hdr_end) {
+        const span = (fsize - hdr_end) / nparts;
+        for (1..nparts) |i| {
+            var b = hdr_end + i * span;
+            var win: [1 << 16]u8 = undefined;
+            while (b < fsize) {
+                const n2 = bf.readPositionalAll(io, &win, b) catch 0;
+                if (n2 == 0) break;
+                if (std.mem.indexOfScalar(u8, win[0..n2], '\n')) |k| {
+                    b += k + 1;
+                    break;
+                }
+                b += n2;
+            }
+            starts[i] = @min(b, fsize);
+        }
+        for (1..nparts + 1) |i| {
+            if (starts[i] < starts[i - 1]) starts[i] = starts[i - 1];
+        }
+    } else {
+        for (1..nparts) |i| starts[i] = hdr_end;
+    }
+    const ests = try gpa.alloc(usize, nparts);
+    defer gpa.free(ests);
+    var est_total: usize = 0;
+    for (0..nparts) |pi| {
+        const s0 = starts[pi];
+        const s1 = starts[pi + 1];
+        const len = s1 - s0;
+        var est = len / 300 + 1024;
+        if (len > 0) {
+            var win: [1 << 16]u8 = undefined;
+            const n2 = bf.readPositionalAll(io, &win, s0) catch 0;
+            var lines: usize = 0;
+            for (win[0..n2]) |b| if (b == '\n') {
+                lines += 1;
+            };
+            if (lines > 0) {
+                const avg = n2 / lines;
+                est = len / @max(avg, 20) + 4096;
+            }
+        }
+        ests[pi] = est;
+        est_total += est;
+    }
+    bf.close(io);
     logRss(io, "fused-after-stats");
 
     const ncols = defs.len;
-    const nrows = tstats.rows;
-    const nparts = tstats.nparts;
     const cols = try a.alloc(engine_mod.columnar.Column, ncols);
     const kinds = try a.alloc(@TypeOf(engine_mod.mapType("int")), ncols);
     for (defs, 0..) |d, ci| {
@@ -2182,14 +2235,19 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     }
     const strs = try a.alloc(?*ShardedStr, ncols);
     @memset(strs, null);
-    const ids = try a.alloc([]u32, ncols);
-    @memset(ids, &.{});
     for (cols, 0..) |c, ci| {
         if (c.kind != .str) continue;
         const sh = try gpa.create(ShardedStr);
-        sh.* = try ShardedStr.init(io, gpa, nrows, tstats.caps[ci]);
+        sh.* = try ShardedStr.init(io, gpa, est_total, 0);
         strs[ci] = sh;
-        ids[ci] = try gpa.alloc(u32, nrows);
+    }
+    const idbufs = try gpa.alloc(std.ArrayList(u32), ncols * nparts);
+    defer gpa.free(idbufs);
+    for (idbufs) |*b| b.* = .empty;
+    for (0..nparts) |pi| {
+        for (cols, 0..) |c, ci| {
+            if (c.kind == .str) try idbufs[ci * nparts + pi].ensureTotalCapacity(gpa, ests[pi] + 1024);
+        }
     }
     const num_bufs = try gpa.alloc(std.ArrayList(u8), ncols * nparts);
     defer gpa.free(num_bufs);
@@ -2197,23 +2255,18 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     for (0..nparts) |pi| {
         for (cols, 0..) |c, ci| {
             if (c.kind == .str) continue;
-            const guess = tstats.part_caps[pi * ncols + ci] + 4096;
-            try num_bufs[ci * nparts + pi].ensureTotalCapacity(gpa, guess);
+            try num_bufs[ci * nparts + pi].ensureTotalCapacity(gpa, ests[pi] * 8 + 4096);
         }
     }
     const nulls = try gpa.alloc(?[]u8, ncols * nparts);
     @memset(nulls, null);
-
+    const part_rows = try gpa.alloc(usize, nparts);
+    defer gpa.free(part_rows);
+    @memset(part_rows, 0);
     const base = try gpa.alloc(usize, nparts);
     defer gpa.free(base);
-    {
-        var acc: usize = 0;
-        for (0..nparts) |pi| {
-            base[pi] = acc;
-            acc += tstats.part_rows[pi];
-        }
-        if (acc != nrows) return error.BadPartRows;
-    }
+    @memset(base, 0);
+
     const file = try std.Io.Dir.cwd().openFile(io, src, .{});
     defer file.close(io);
     const ws = try gpa.alloc(FusedPart, nparts);
@@ -2221,7 +2274,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     const ths = try gpa.alloc(?std.Thread, nparts);
     defer gpa.free(ths);
     for (0..nparts) |pi| {
-        ws[pi] = .{ .io = io, .file = file, .gpa = gpa, .cols = cols, .kinds = kinds, .strs = strs, .ids = ids, .num_bufs = num_bufs, .nulls = nulls, .ncols = ncols, .nparts = nparts, .part = pi, .start = tstats.part_starts[pi], .end = tstats.part_starts[pi + 1], .row_start = base[pi], .part_rows = tstats.part_rows[pi] };
+        ws[pi] = .{ .io = io, .file = file, .gpa = gpa, .cols = cols, .kinds = kinds, .strs = strs, .idbufs = idbufs, .num_bufs = num_bufs, .nulls = nulls, .ncols = ncols, .nparts = nparts, .part = pi, .start = starts[pi], .end = starts[pi + 1], .est_rows = ests[pi] };
         ths[pi] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, FusedPart.run, .{&ws[pi]}) catch null;
         if (ths[pi] == null) ws[pi].run();
     }
@@ -2231,6 +2284,33 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
         ferr = e;
     };
     if (ferr) |e| return e;
+    var nrows: usize = 0;
+    for (0..nparts) |pi| {
+        part_rows[pi] = ws[pi].rows;
+        nrows += part_rows[pi];
+    }
+    {
+        var acc: usize = 0;
+        for (0..nparts) |pi| {
+            base[pi] = acc;
+            acc += part_rows[pi];
+        }
+    }
+    const ids = try a.alloc([]u32, ncols);
+    @memset(ids, &.{});
+    for (cols, 0..) |c, ci| {
+        if (c.kind != .str) continue;
+        ids[ci] = try gpa.alloc(u32, nrows);
+        var off: usize = 0;
+        for (0..nparts) |pi| {
+            const b = &idbufs[ci * nparts + pi];
+            @memcpy(ids[ci][off .. off + b.items.len], b.items);
+            off += b.items.len;
+            b.deinit(gpa);
+            b.* = .empty;
+        }
+        if (off != nrows) return error.BadPartRows;
+    }
     logRss(io, "fused-after-parse");
 
     // Merge null bitmaps.
@@ -2254,7 +2334,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
         @memset(bits, 0xff);
         for (0..nparts) |pi| {
             const nb = nulls[ci * nparts + pi] orelse continue;
-            const pr = tstats.part_rows[pi];
+            const pr = part_rows[pi];
             const rb = base[pi];
             for (0..pr) |i| {
                 if (((nb[i / 8] >> @intCast(i % 8)) & 1) == 0) {
@@ -2290,7 +2370,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     var hdr = std.ArrayList(u8).empty;
     defer hdr.deinit(gpa);
     try hdr.appendSlice(gpa, "ZDB1");
-    try appendBytesMain(&hdr, gpa, &@as(u32, 10));
+    try appendBytesMain(&hdr, gpa, &@as(u32, 11));
     try appendBytesMain(&hdr, gpa, &@as(u64, @intCast(nrows)));
     try appendBytesMain(&hdr, gpa, &@as(u32, @intCast(ncols)));
     for (cols, 0..) |c, ci| {
@@ -2323,6 +2403,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
             try appendBytesMain(&head, gpa, &@as(u32, @intCast(sndv[ci])));
             const nchunks: usize = @min(nt, @max(@as(usize, 1), (sndv[ci] + 499_999) / 500_000));
             try appendBytesMain(&head, gpa, &@as(u32, @intCast(nchunks)));
+            try appendBytesMain(&head, gpa, &@as(u64, @intCast(sbytes[ci].len)));
             try wout.write(head.items);
             const chunks = try gpa.alloc(DictChunk, nchunks);
             defer gpa.free(chunks);
@@ -2382,7 +2463,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
             }
         } else {
             var nb: usize = 0;
-            for (0..nparts) |pi| nb += (tstats.part_rows[pi] + fused_block_rows - 1) / fused_block_rows;
+            for (0..nparts) |pi| nb += (part_rows[pi] + fused_block_rows - 1) / fused_block_rows;
             try appendBytesMain(&head, gpa, &@as(u32, @intCast(nb)));
             try wout.write(head.items);
             for (0..nparts) |pi| {
