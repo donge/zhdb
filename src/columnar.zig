@@ -120,7 +120,7 @@ pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, uniq_state: []u8 = &.{},
-keyidx: []?*KeyIndex = &.{}, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, page_drop_fn: ?*const fn (?*anyopaque) void = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
+keyidx: []?*KeyIndex = &.{}, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
 const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
 t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len); @memset(t.valid, null); for (cols, 0..) |c, ci| {
@@ -3379,7 +3379,7 @@ if (host_expr_src) |hs| {
     }
 }
 const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
-const build_alloc = if (host_expr_src != null) cur.arena.allocator() else alloc;
+const build_alloc = if (host_expr_src != null) (cur.cache_alloc orelse cur.arena.allocator()) else alloc;
 const t2 = (try materializeStrColumn(cur, build_alloc, gb_expr, selection)) orelse continue;
 if (host_expr_src) |hs| { cur.host_cache_src = @intCast(hs); cur.host_cache_tab = t2; }
 const nc = t2.cols.len - 1; const gexpr = try alloc.create(sql.Expr); gexpr.* = .{ .column_idx = .{ .idx = @intCast(nc), .name = t2.cols[nc].name } };

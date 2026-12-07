@@ -1314,6 +1314,9 @@ fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
     file.close(io);
     const t = if (comptime builtin.os.tag == .linux) try columnar_mod.Table.loadBytesDroppingCb(gpa, bytes, page_ctx, if (page_ctx != null) dropMmapPages else null) else try columnar_mod.Table.loadBytes(gpa, bytes);
     t.narrowIntColumns() catch {};
+    const cache_ar = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
+    cache_ar.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    t.cache_alloc = cache_ar.allocator();
     {
         const dpath = try std.fmt.allocPrint(gpa, "{s}.delta", .{path});
         defer gpa.free(dpath);
