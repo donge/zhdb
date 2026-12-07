@@ -23,6 +23,7 @@ pub const Server = struct {
     cancel_lock: SpinLock = .{},
     next_pid: std.atomic.Value(u32) = std.atomic.Value(u32).init(1000),
     mutex: std.Io.RwLock = .init,
+    page_map: ?[]align(std.heap.page_size_min) u8 = null,
 };
 const MSG_AUTH_OK = 'R';
 const MSG_PARAM = 'S';
@@ -34,6 +35,13 @@ const MSG_COMMAND_COMPLETE = 'C';
 const MSG_ERROR = 'E';
 const MSG_NO_DATA = 'n';
 const MSG_CLOSE_COMPLETE = '3';
+fn dropTablePages(server: *Server) void {
+    if (server.page_map) |m| {
+        const ptr: [*]align(std.heap.page_size_min) u8 = m.ptr;
+        std.posix.madvise(ptr, m.len, std.posix.MADV.DONTNEED) catch {};
+    }
+}
+
 pub fn serve(server: *Server, io: std.Io, port: u16) !void {
     engine_mod.setPgFloatStyle(true);
     const addr = try std.Io.net.IpAddress.parse("0.0.0.0", port);
@@ -1289,6 +1297,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         }
         if (shared_global) server.mutex.lockSharedUncancelable(io) else server.mutex.lockUncancelable(io);
         if (in_txn) server.engine.setTxnContext(&conn.txn);
+        dropTablePages(server);
         const res = server.engine.exec(a, stmt) catch |e| {
             conn.last_error = true;
             conn.aborted_txn = in_txn and !std.ascii.startsWithIgnoreCase(t, "PREPARE TRANSACTION");
@@ -1624,6 +1633,7 @@ fn describeQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, writer: 
     };
     if (stmt == .select) {
         server.mutex.lockUncancelable(io);
+        dropTablePages(server);
         const res = server.engine.exec(a, stmt) catch {
             server.mutex.unlock(io);
             try writeMsg(writer, MSG_NO_DATA, "");

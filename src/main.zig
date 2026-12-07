@@ -128,6 +128,7 @@ pub fn main(init: std.process.Init) !void {
             .db_path = db_path,
             .writeback = writeback,
             .gc_interval_ms = gc_ms,
+            .page_map = if (serve_mm) |m| m.map else null,
         };
         engine.background_gc = gc_ms > 0;
         try pg.serve(&server, io, port);
