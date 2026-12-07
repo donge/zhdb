@@ -1146,6 +1146,18 @@ The extra pass and scatter cost 4-6% more than the L2 locality returns, so the
 change was not taken to the suite and was reverted.  Six variants are now
 measured and rejected; the kept state is the batched prefetch at 16.958 s.
 
+### Batched prefetch extended to 3-key groups (kept)
+
+The 8-row batched slot prefetch now applies to kc >= 2 (it was 2-key only),
+covering the 3-key q19 (UserID, minute, SearchPhrase).  10M q19:
+112 ms vs 136 ms (-18%).
+
+Full 129-query suite:
+
+    hot 16.7398 s   (was 16.958 s)
+    VmHWM 15.85 GB
+    129/129
+
 ## Verdict
 ## Verdict
 ## Verdict
