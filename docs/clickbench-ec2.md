@@ -813,6 +813,34 @@ per-query MADV_DONTNEED (ZHDB_QUERY_DROP_MB) reclaims table pages between wire
 queries.  GROUP BY with LIMIT but no ORDER BY uses candidate groups (k =
 limit+offset <= 1024) and counts only those, instead of materialising every
 group (q16 at 100M previously needed ~14 GB of Group/Acc).
+### Serve memory under 30 GiB
+
+Decoding the 100M snapshot into a file-backed mmap while dropping each column's
+pages immediately after it has been decoded (loadBytesDroppingCb) keeps the
+decode itself small:
+
+    after decode (cold page cache)   VmHWM 4.19 GB   VmRSS 2.56 GB
+
+A probe of the three heaviest group-bys on 100M:
+
+    A = GROUP BY WatchID, ClientIP (COUNT, SUM, AVG)
+    B = GROUP BY UserID, extract(minute), SearchPhrase (COUNT)
+    C = GROUP BY UserID, SearchPhrase (COUNT)
+
+    after decode   VmHWM  4.19 GB  VmRSS 2.56 GB
+    A              VmHWM 13.42 GB  VmRSS 4.94 GB
+    B              VmHWM 13.42 GB  VmRSS 6.90 GB
+    A again        VmHWM 15.37 GB  VmRSS 6.90 GB
+    B again, C     VmHWM 15.37 GB  VmRSS 6.90 GB
+
+So the group-bys that dominated the old 31.6 GB serve peak now stay at
+15.4 GB VmHWM, and the fast-agg scratch was then reduced a further 1.6 GB at
+100M by recomputing the group hash instead of storing it per row (8 B/row)
+and by dropping the unused per-group hash copy (8 B/group).  Per-query table
+page reclaim (ZHDB_QUERY_DROP_MB) is opt-in and off by default, so the
+measured 19.67 s hot run is unaffected; setting it (for example 10000) bounds
+the table's contribution to RSS at the cost of re-faulting the columns a query
+touches.
 
 ## Verdict
 ## Verdict
