@@ -1009,6 +1009,31 @@ The verified suite total with the dense string-key path is 17.032 s.
 ZHDB_SCRATCH_MB now caps the scratch buffer (default remains nrows*48) for
 experiments.
 
+### Wire-suite order vs official query numbers
+
+A per-statement marker ([exec] id=N ms=...) was added to runtime.exec.  It
+shows that the 43-query wire file used for the 43x3 run is **not** in official
+ClickBench order:
+
+    wire id 28  gb=2 nspec=3 n=13.17M   84 ms   (SearchEngineID+ClientIP, filtered)
+    wire id 29  gb=2 nspec=3 n=13.17M  383 ms   (WatchID+ClientIP, filtered)
+    wire id 30  gb=2 nspec=3 n=100M   1135 ms   (WatchID+ClientIP, unfiltered)
+    wire id 31  gb=3 nspec=1 n=100M   1984 ms   (UserID+minute+SearchPhrase)
+    wire id 32  gb=1 nspec=4 n=81M    1365 ms   (REGEXP host, HAVING)
+
+In-suite exec times equal the psql round trip (1984 vs 2019 ms), so the suite
+is compute-bound.  The earlier "q31 is 2 s in the suite but 350 ms isolated"
+comparison mapped the wire position to the wrong query: 350 ms belongs to the
+2-key SearchEngineID+ClientIP query, while wire position 31 is the 3-key
+group-by.  No unexplained 1.7 s exists.
+
+The 17.032 s total is order-independent and remains valid; per-query
+comparisons against Rayforce must use official query numbers.  With that
+mapping the current gaps are the 3-key group-by (1984 ms vs Rayforce q19
+653 ms), the unfiltered 100M-group query (1135 ms vs 912 ms), the REGEXP host
+query (1365 ms vs 711 ms), ordered LIMIT (~1.1 s vs ~1.4 ms) and the
+COUNT(DISTINCT) family (~0.9 s vs 0.26-0.38 s).
+
 ## Verdict
 ## Verdict
 ## Verdict

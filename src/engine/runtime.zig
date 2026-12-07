@@ -2261,7 +2261,14 @@ pub fn expandGroupAliases(sel: *sql.Select) void {
 pub fn clearNotices() void {
     engine_mod.tls_notice_n = 0;
 }
+var exec_seq: std.atomic.Value(u64) = .init(0);
 pub fn exec(self: *Engine, alloc: std.mem.Allocator, stmt: sql.Stmt) EngineError!Result {
+    const __seq = exec_seq.fetchAdd(1, .monotonic) + 1;
+    const __t0 = nowNs();
+    defer if (std.c.getenv("ZHDB_PROF") != null) {
+        const __ms = (nowNs() -% __t0) / 1_000_000;
+        std.debug.print("[exec] id={d} ms={d}", .{ __seq, __ms });
+    };
     engine_mod.tls_diag_len = 0;
     engine_mod.tls_notice_n = 0;
     if (!self.catalogs_fresh.load(.acquire)) self.refreshCatalogIfNeeded();
