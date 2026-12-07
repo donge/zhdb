@@ -3383,7 +3383,7 @@ if (host_expr_src) |hs| {
     }
 }
 const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
-const build_alloc = if (host_expr_src != null) cur.arena.allocator() else alloc;
+const build_alloc = alloc;
 const t2 = (try materializeStrColumn(cur, build_alloc, gb_expr, selection)) orelse continue;
 if (host_expr_src) |hs| { cur.host_cache_src = @intCast(hs); cur.host_cache_tab = t2; }
 const nc = t2.cols.len - 1; const gexpr = try alloc.create(sql.Expr); gexpr.* = .{ .column_idx = .{ .idx = @intCast(nc), .name = t2.cols[nc].name } };
