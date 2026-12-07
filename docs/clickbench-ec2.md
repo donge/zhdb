@@ -806,8 +806,13 @@ Serve with the libc allocator (v11 snapshot):
     100M hot: q33 3125 q31 1692 q27 1096 q32 1087 q35 1053 q34 1037
               q10 918 q14 892 q9 842 q17 799 q16 771 q5 767 q36 705 q25 451
 
-The serve peak is dominated by the fully decoded string dictionaries plus the
-grouping scratch; the load peak (16.0 GB) already beats DuckDB's 18.0 GB.
+Serve RSS is now bounded by three mechanisms: the Table uses exact-size chunk
+allocations instead of a geometrically growing arena, a page guard drops
+decoded table pages while the snapshot is being decoded, and a conditional
+per-query MADV_DONTNEED (ZHDB_QUERY_DROP_MB) reclaims table pages between wire
+queries.  GROUP BY with LIMIT but no ORDER BY uses candidate groups (k =
+limit+offset <= 1024) and counts only those, instead of materialising every
+group (q16 at 100M previously needed ~14 GB of Group/Acc).
 
 ## Verdict
 ## Verdict
