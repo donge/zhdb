@@ -74,6 +74,13 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.startsWith(u8, a, "--gc-ms=")) gc_ms = std.fmt.parseInt(u64, a["--gc-ms=".len..], 10) catch 0;
         }
         var lazy: ?storage.Db = null;
+        var guard_obj: PageGuard = undefined;
+        var guard_thread: ?std.Thread = null;
+        var guard_stop = std.atomic.Value(bool).init(false);
+        defer {
+            guard_stop.store(true, .release);
+            if (guard_thread) |th| th.join();
+        }
         if (db_path) |dp| {
             const f0 = try std.Io.Dir.cwd().openFile(io, dp, .{});
             const fsize = (try f0.stat(io)).size;
@@ -84,6 +91,16 @@ pub fn main(init: std.process.Init) !void {
                 const mp = try std.fmt.allocPrint(gpa, "{s}.serve-mmap", .{dp});
                 serve_mm = try mmap_alloc.MmapAlloc.init(io, mp, sz);
                 std.debug.print("[serve] mmap-backed table {d} MB at {s}", .{ sz / (1024 * 1024), mp });
+                {
+                    const lim_mb: usize = blk: {
+                        const v = std.c.getenv("ZHDB_PAGE_GUARD_MB") orelse break :blk 12288;
+                        break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 12288;
+                    };
+                    if (lim_mb > 0) {
+                        guard_obj = .{ .io = io, .map = serve_mm.?.map, .limit = lim_mb << 20, .stop = &guard_stop };
+                        guard_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, PageGuard.run, .{&guard_obj}) catch null;
+                    }
+                }
                 try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp);
             } else if (fsize > mem_budget) {
                 const f1 = try std.Io.Dir.cwd().openFile(io, dp, .{});
@@ -1215,6 +1232,36 @@ fn logRss(io: std.Io, tag: []const u8) void {
     if (std.c.getenv("ZHDB_PROF") == null) return;
     std.debug.print("  [mem] {s}: rss={d} MB hwm={d} MB\n", .{ tag, rssLine(io, "VmRSS:") / 1024, rssLine(io, "VmHWM:") / 1024 });
 }
+const PageGuard = struct {
+    io: std.Io,
+    map: []align(std.heap.page_size_min) u8,
+    limit: usize,
+    stop: *std.atomic.Value(bool),
+    fn run(self: *PageGuard) void {
+        while (!self.stop.load(.acquire)) {
+            std.Io.sleep(self.io, .{ .nanoseconds = 20_000_000 }, .awake) catch {};
+            if (self.stop.load(.acquire)) break;
+            var buf: [4096]u8 = undefined;
+            const f = std.Io.Dir.cwd().openFile(self.io, "/proc/self/statm", .{}) catch continue;
+            var fr = f.reader(self.io, &buf);
+            const n = fr.interface.readSliceShort(&buf) catch {
+                f.close(self.io);
+                continue;
+            };
+            f.close(self.io);
+            var it = std.mem.tokenizeScalar(u8, buf[0..n], ' ');
+            _ = it.next() orelse continue;
+            const pages_txt = it.next() orelse continue;
+            const pages = std.fmt.parseInt(usize, pages_txt, 10) catch continue;
+            const rss = pages * std.heap.page_size_min;
+            if (rss > self.limit) {
+                const ptr: [*]align(std.heap.page_size_min) u8 = self.map.ptr;
+                std.posix.madvise(ptr, self.map.len, std.posix.MADV.DONTNEED) catch {};
+            }
+        }
+    }
+};
+
 fn saveSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, table: []const u8, path: []const u8) !void {
     const t = engine.columnarTable(table) orelse return error.TableNotFound;
     if (std.c.getenv("ZHDB_STREAM_SAVE") != null) {
