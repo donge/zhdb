@@ -4774,7 +4774,7 @@ fn loadRawSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocato
     const ncols: usize = @intCast(try rdU32(mb, &p));
     const t = try gpa.create(columnar_mod.Table);
     errdefer gpa.destroy(t);
-    t.* = .{ .nrows = nrows, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), .heap = gpa };
+    t.* = .{ .nrows = nrows, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = columnar_mod.ChunkArena.init(gpa), .heap = gpa };
     const a = t.arena.allocator();
     t.cols = try a.alloc(columnar_mod.Column, ncols);
     t.data = try a.alloc(columnar_mod.Data, ncols);
@@ -5406,7 +5406,7 @@ fn benchGlobal(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, queries_path
     const total: usize = @intCast(try rdU64(mb, &p));
     const nc: usize = @intCast(try rdU32(mb, &p));
     const t = try gpa.create(columnar_mod.Table);
-    t.* = .{ .nrows = total, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), .heap = gpa };
+    t.* = .{ .nrows = total, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = columnar_mod.ChunkArena.init(gpa), .heap = gpa };
     const a = t.arena.allocator();
     t.cols = try a.alloc(columnar_mod.Column, nc);
     t.data = try a.alloc(columnar_mod.Data, nc);

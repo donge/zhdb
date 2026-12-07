@@ -57,12 +57,71 @@ if (self.tree) |*t| { const mut: *btree.BTree = @constCast(t); return mut.countK
 return std.math.order(key, item); } }.cmp); while (i < self.keys.len and self.keys[i] <= hi) : (i += 1) n += 1; return n; } pub fn lookup(self: *const KeyIndex, key: i64) ?[]const u32 {
 if (self.tree) |*t| { const mut: *btree.BTree = @constCast(t); return mut.lookup(key); } const i = std.sort.lowerBound(i64, self.keys, key, struct { fn cmp(k: i64, item: i64) std.math.Order {
 return std.math.order(k, item); } }.cmp); if (i < self.keys.len and self.keys[i] == key) return self.rows[self.offsets[i]..self.offsets[i + 1]]; return null; } }; pub var disable_jit = false;
+pub const ChunkArena = struct {
+    child: std.mem.Allocator,
+    nodes: ?*Node = null,
+    pub const Node = struct {
+        prev: ?*Node,
+        len: usize,
+    };
+    pub fn init(child: std.mem.Allocator) ChunkArena {
+        return .{ .child = child };
+    }
+    pub fn allocator(self: *ChunkArena) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = a, .resize = r, .remap = m, .free = f } };
+    }
+    fn a(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        _ = ra;
+        const self: *ChunkArena = @ptrCast(@alignCast(ctx));
+        const al = alignment.toByteUnits();
+        const total = @sizeOf(Node) + len + al;
+        const mem = self.child.alloc(u8, total) catch return null;
+        const node: *Node = @ptrCast(@alignCast(mem.ptr));
+        node.* = .{ .prev = self.nodes, .len = total };
+        self.nodes = node;
+        const base = @intFromPtr(mem.ptr) + @sizeOf(Node);
+        const aligned = std.mem.alignForward(usize, base, al);
+        return @ptrFromInt(aligned);
+    }
+    fn r(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        _ = ctx;
+        _ = alignment;
+        _ = ra;
+        return new_len <= memory.len;
+    }
+    fn m(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const p = a(ctx, new_len, alignment, ra) orelse return null;
+        @memcpy(p[0..memory.len], memory);
+        return p;
+    }
+    fn f(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        _ = ctx;
+        _ = memory;
+        _ = alignment;
+        _ = ra;
+    }
+    pub fn reset(self: *ChunkArena, mode: anytype) bool {
+        _ = self;
+        _ = mode;
+        return true;
+    }
+    pub fn deinit(self: *ChunkArena) void {
+        var it = self.nodes;
+        while (it) |n| {
+            it = n.prev;
+            const bytes: [*]u8 = @ptrCast(n);
+            self.child.free(bytes[0..n.len]);
+        }
+        self.nodes = null;
+    }
+};
+
 pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, uniq_state: []u8 = &.{},
-keyidx: []?*KeyIndex = &.{}, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, arena: std.heap.ArenaAllocator, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
-const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), .row_cap = cap,
+keyidx: []?*KeyIndex = &.{}, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
+const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
 t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len); @memset(t.valid, null); for (cols, 0..) |c, ci| {
 switch (c.kind) { .int => { const want = if (int_col != null and ci < int_col.?.len and int_col.?[ci]) blk: { const lo = int_min.?[ci]; const hi = int_max.?[ci]; if (lo > hi) break :blk @as(u8, 0);
@@ -77,7 +136,7 @@ if (str_bytes) |caps| { if (ci < caps.len) { const want = caps[ci] + 4096; const
 return self_build(gpa, cols, rows, null); } pub fn buildForView(gpa: std.mem.Allocator, cols: []const Column, rows: []const []Value) !*Table { return self_build2(gpa, cols, rows, null, true);
 } pub fn buildWithNulls( gpa: std.mem.Allocator, cols: []const Column, rows: []const []Value, nulls: []const ?[]const u8, ) !*Table { return self_build(gpa, cols, rows, nulls); } fn self_build(gpa: std.mem.Allocator, cols: []const Column, rows: []const []Value, nulls: ?[]const ?[]const u8) !*Table {
 return self_build2(gpa, cols, rows, nulls, false); } fn self_build2( gpa: std.mem.Allocator, cols: []const Column, rows: []const []Value, nulls: ?[]const ?[]const u8, skip_enc: bool,
-) !*Table { const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = rows.len, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = std.heap.ArenaAllocator.init(gpa),
+) !*Table { const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = rows.len, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa),
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len);
 @memset(t.valid, null); @memcpy(t.cols, cols); for (cols, 0..) |c, ci| { _ = c; const words = (rows.len + 7) / 8; if (nulls) |nz| { if (ci < nz.len) { if (nz[ci]) |bits| { const flags = try a.alloc(u8, words); @memset(flags, 0xff);
 const n = @min(bits.len, words); @memcpy(flags[0..n], bits[0..n]); t.valid[ci] = flags; continue; } } } var has_null = false; for (rows) |row| { if (row[ci] == .null) { has_null = true; break;
@@ -237,7 +296,7 @@ const nblocks = (self.nrows + br - 1) / br; var order_ok = true; var expect: u32
 expect += 1; } const class = try gpa.alloc(u8, @max(nblocks, 1)); defer gpa.free(class); var copied: usize = 0; var rewritten: usize = 0; var dropped: usize = 0; { var b: usize = 0;
 while (b < nblocks) : (b += 1) { const r0 = b * br; const r1 = @min(r0 + br, self.nrows); var dead: usize = 0; for (map[r0..r1]) |nn| { if (nn == dead_mark) dead += 1; } if (dead == 0 and order_ok) {
 class[b] = 0; copied += 1; } else if (dead == r1 - r0) { class[b] = 2; dropped += 1; } else { class[b] = 1; rewritten += 1; } } } const t = try gpa.create(Table); errdefer gpa.destroy(t);
-t.* = .{ .nrows = survivors, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), }; errdefer t.arena.deinit(); const a = t.arena.allocator(); t.cols = try a.alloc(Column, self.cols.len);
+t.* = .{ .nrows = survivors, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), }; errdefer t.arena.deinit(); const a = t.arena.allocator(); t.cols = try a.alloc(Column, self.cols.len);
 for (self.cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric }; t.data = try a.alloc(Data, self.cols.len); t.enc = try a.alloc(?Encoding, self.cols.len); @memset(t.enc, null);
 t.valid = try a.alloc(?[]u8, self.cols.len); @memset(t.valid, null); t.block_rows = br; t.has_bool = self.has_bool; t.has_int2 = self.has_int2; t.heap = gpa; t.scratch = &.{}; t.stats = try a.alloc(?[]BlockStat, self.cols.len);
 @memset(t.stats, null); var enc_dropped = false; for (self.cols, 0..) |c, ci| { switch (c.kind) { .int => { const out = try a.alloc(i64, survivors); var b: usize = 0; while (b < nblocks) : (b += 1) {
@@ -909,7 +968,7 @@ var pos: usize = 0; if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ZDB1")) 
 pos = 4; const rd = struct { fn u32at(b: []const u8, p: *usize) !u32 { if (p.* + 4 > b.len) return error.BadSnapshot; const v = std.mem.readInt(u32, b[p.*..][0..4], .little); p.* += 4;
 return v; } fn u64at(b: []const u8, p: *usize) !u64 { if (p.* + 8 > b.len) return error.BadSnapshot; const v = std.mem.readInt(u64, b[p.*..][0..8], .little); p.* += 8; return v; }
 }; const version = try rd.u32at(bytes, &pos); const nrows: usize = @intCast(try rd.u64at(bytes, &pos)); const ncols: usize = @intCast(try rd.u32at(bytes, &pos)); const t = try gpa.create(Table); errdefer gpa.destroy(t);
-t.* = .{ .nrows = nrows, .cols = &.{}, .data = &.{}, .enc = &.{}, .stats = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), .heap = gpa, }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, ncols);
+t.* = .{ .nrows = nrows, .cols = &.{}, .data = &.{}, .enc = &.{}, .stats = &.{}, .arena = ChunkArena.init(gpa), .heap = gpa, }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, ncols);
 t.data = try a.alloc(Data, ncols); t.enc = try a.alloc(?Encoding, ncols); t.stats = try a.alloc(?[]BlockStat, ncols); @memset(t.enc, null); @memset(t.stats, null); var has_nulls = try a.alloc(bool, ncols); @memset(has_nulls, false);
 t.valid = try a.alloc(?[]u8, ncols); @memset(t.valid, null); for (0..ncols) |ci| { if (pos + 2 > bytes.len) return error.BadSnapshot; const nlen = std.mem.readInt(u16, bytes[pos..][0..2], .little); pos += 2;
 if (pos + nlen + 1 > bytes.len) return error.BadSnapshot; const name = try a.dupe(u8, bytes[pos .. pos + nlen]); pos += nlen; const k = bytes[pos]; pos += 1; t.cols[ci] = .{ .name = name, .kind = switch (k) {
