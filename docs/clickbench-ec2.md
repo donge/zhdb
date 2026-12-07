@@ -1067,6 +1067,23 @@ queries, so the next attempt must change the algorithm rather than the
 hash-table layout: radix-sort the 64-bit key pair and run-length the runs
 (sequential access), or a vectorized probe with explicit SIMD comparators.
 
+### Sort + run-length prototype: measured, not kept
+
+A two-key sort prototype hashed the pair to u32, LSD radix-sorted (hash,row)
+pairs in four passes, then scanned runs with exact key checks and a top-k.
+100M, warm, official queries:
+
+    q31  sort 1139 ms   base 349 ms   (3.3x slower)
+    q32  sort 1257 ms   base 384 ms   (3.3x slower)
+    q33  sort 8962 ms   base 2002 ms  (4.5x slower)
+
+The radix passes move 8 bytes of keys plus 8 bytes of payload per element per
+pass (8n bytes total), and the run scan re-reads rows; the hash aggregation
+is already better per row.  Reverted.  Four variants (global shard count, key
+precompute, in-shard sub-partitioning, sort+run-length) are now measured and
+rejected; the remaining gap is per-row implementation quality (vectorized
+probing and spec updates) and core count, not a missing algorithm.
+
 ## Verdict
 ## Verdict
 ## Verdict
