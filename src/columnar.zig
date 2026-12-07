@@ -2929,27 +2929,36 @@ fn fastGroupAgg(
     const T0 = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
     var T: usize = 1;
     while (T * 2 <= T0) T *= 2;
-    const counts = try alloc.alloc(usize, T + 1);
+    var SH: usize = T;
+    if (std.c.getenv("ZHDB_AGG_SHARDS")) |v| {
+        const nsh = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (nsh >= T and nsh <= 128 and std.math.isPowerOfTwo(nsh)) SH = nsh;
+    }
+    const counts = try alloc.alloc(usize, SH + 1);
     defer alloc.free(counts);
     @memset(counts, 0);
+    const lcounts = try alloc.alloc(usize, T * SH);
+    defer alloc.free(lcounts);
+    @memset(lcounts, 0);
     {
         const HW = struct {
             keys: []const KeySrc,
             kc: usize,
             sel: Sel,
-            counts: []usize,
+            lc: []usize,
+            sh: usize,
             start: usize,
             end: usize,
             fn run(x: *@This()) void {
-                const mask = x.counts.len - 1;
-                var local: [16]usize = @splat(0);
+                const mask = x.sh - 1;
+                var local: [256]usize = @splat(0);
                 var i = x.start;
                 while (i < x.end) : (i += 1) {
                     const ri = x.sel.at(i);
                     const h = fastKeyHash(x.keys, x.kc, ri);
                     local[h & mask] += 1;
                 }
-                for (0..mask + 1) |k| x.counts[k] += local[k];
+                for (0..x.sh) |k| x.lc[k] = local[k];
             }
         };
         const chunk = (n + T - 1) / T;
@@ -2958,39 +2967,50 @@ fn fastGroupAgg(
         for (0..T) |ti| {
             const s0 = ti * chunk;
             const e0 = @min(s0 + chunk, n);
-            hw[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .counts = counts[1 .. T + 1], .start = s0, .end = e0 };
+            hw[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .lc = lcounts[ti * SH .. (ti + 1) * SH], .sh = SH, .start = s0, .end = e0 };
             ht[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, HW.run, .{&hw[ti]}) catch null;
             if (ht[ti] == null and s0 < e0) hw[ti].run();
         }
         for (0..T) |ti| if (ht[ti]) |th| th.join();
     }
-    for (1..T + 1) |k| counts[k] += counts[k - 1];
+    for (0..SH) |b| {
+        var c: usize = 0;
+        for (0..T) |ti| c += lcounts[ti * SH + b];
+        counts[b + 1] = c;
+    }
+    for (1..SH + 1) |k| counts[k] += counts[k - 1];
     const order = try alloc.alloc(u32, n);
     defer alloc.free(order);
     {
-        const cur = try alloc.alloc(usize, T);
+        const cur = try alloc.alloc(usize, SH);
         defer alloc.free(cur);
-        @memcpy(cur, counts[0..T]);
+        @memcpy(cur, counts[0..SH]);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const b: usize = @intCast(fastKeyHash(group_keys, kc, selection.at(i)) & (T - 1));
+            const b: usize = @intCast(fastKeyHash(group_keys, kc, selection.at(i)) & (SH - 1));
             order[cur[b]] = @intCast(i);
             cur[b] += 1;
         }
     }
-    var ws: [16]FastAggShard = undefined;
-    var ths: [16]?std.Thread = undefined;
-    for (0..T) |ti| {
-        const lo = counts[ti];
-        const hi = counts[ti + 1];
-        ws[ti] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = alloc };
-        ths[ti] = std.Thread.spawn(.{ .stack_size = 2 << 20 }, FastAggShard.run, .{&ws[ti]}) catch null;
-        if (ths[ti] == null) ws[ti].run();
+    var ws: [128]FastAggShard = undefined;
+    {
+        var base: usize = 0;
+        while (base < SH) : (base += T) {
+            const wend = @min(base + T, SH);
+            var ths: [16]?std.Thread = undefined;
+            for (base..wend) |si| {
+                const lo = counts[si];
+                const hi = counts[si + 1];
+                ws[si] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator };
+                ths[si - base] = std.Thread.spawn(.{ .stack_size = 2 << 20 }, FastAggShard.run, .{&ws[si]}) catch null;
+                if (ths[si - base] == null) ws[si].run();
+            }
+            for (0..wend - base) |k| if (ths[k]) |th| th.join();
+        }
     }
-    for (0..T) |ti| if (ths[ti]) |th| th.join();
-    for (ws[0..T]) |w| if (w.err) |e| return e;
+    for (ws[0..SH]) |w| if (w.err) |e| return e;
     var total: usize = 0;
-    for (ws[0..T]) |w| total += w.ng;
+    for (ws[0..SH]) |w| total += w.ng;
     var min_cnt: u64 = 0;
     if (sel_q.having) |h| {
         if (h.* == .binary) {
@@ -3041,7 +3061,7 @@ fn fastGroupAgg(
         var selected = std.ArrayList(Keyed).empty;
         defer selected.deinit(alloc);
         const sp0 = specs[si];
-        for (0..T) |ti| {
+        for (0..SH) |ti| {
             const w = &ws[ti];
             for (0..w.ng) |gi| {
                 const cnt = w.out_cnt[gi];
@@ -3108,7 +3128,7 @@ fn fastGroupAgg(
         var use_total: usize = total;
         if (min_cnt > 0) {
             var sv: usize = 0;
-            for (ws[0..T]) |*w| {
+            for (ws[0..SH]) |*w| {
                 for (0..w.ng) |gi| {
                     if (w.out_cnt[gi] >= min_cnt) sv += 1;
                 }
@@ -3120,7 +3140,7 @@ fn fastGroupAgg(
         accs = try alloc.alloc(Acc, use_total * nspec);
         errdefer alloc.free(accs);
         var pos: usize = 0;
-        for (ws[0..T]) |*w| {
+        for (ws[0..SH]) |*w| {
             for (0..w.ng) |gi| {
                 if (min_cnt > 0 and w.out_cnt[gi] < min_cnt) continue;
                 groups[pos] = .{ .first = w.out_first[gi], .acc_off = pos * nspec };
@@ -3158,13 +3178,13 @@ fn fastGroupAgg(
             }
         }
     }
-    for (ws[0..T]) |*w| {
-        if (w.out_first.len > 0) alloc.free(w.out_first);
-        if (w.out_cnt.len > 0) alloc.free(w.out_cnt);
-        if (w.out_sums.len > 0) alloc.free(w.out_sums);
-        if (w.out_mi.len > 0) alloc.free(w.out_mi);
-        if (w.out_mu.len > 0) alloc.free(w.out_mu);
-        if (w.out_mh.len > 0) alloc.free(w.out_mh);
+    for (ws[0..SH]) |*w| {
+        if (w.out_first.len > 0) std.heap.page_allocator.free(w.out_first);
+        if (w.out_cnt.len > 0) std.heap.page_allocator.free(w.out_cnt);
+        if (w.out_sums.len > 0) std.heap.page_allocator.free(w.out_sums);
+        if (w.out_mi.len > 0) std.heap.page_allocator.free(w.out_mi);
+        if (w.out_mu.len > 0) std.heap.page_allocator.free(w.out_mu);
+        if (w.out_mh.len > 0) std.heap.page_allocator.free(w.out_mh);
     }
     return .{ .groups = groups, .accs = accs };
 }
