@@ -1190,6 +1190,22 @@ an 800 MB i64 key column) was A/B measured at 100M:
 The materialization costs only ~54 ms, and evaluating the expression in every
 hash and equality access offsets the saving.  Reverted.
 
+### Partitioned COUNT(DISTINCT) dedup: measured, not kept
+
+groupedDistinctFast already partitions rows by value hash into one bucket per
+thread.  Raising the partition count to 128 (L3-sized dedupe tables) was A/B
+measured at 100M:
+
+    q9   part 892 ms    base 829 ms
+    q10  part 983 ms    base 932 ms
+    q14  part 889 ms    base 893 ms
+    VmHWM 7.48 GB       7.91 GB
+
+The extra waves and smaller tables do not pay, so the change was reverted.
+Nine variants are now measured and rejected.  The retained improvements are
+the 8-way batched slot prefetch and the ordered-LIMIT early termination
+(19.589 s -> 16.2355 s).
+
 ## Verdict
 ## Verdict
 ## Verdict
