@@ -101,7 +101,12 @@ pub fn main(init: std.process.Init) !void {
                         guard_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, PageGuard.run, .{&guard_obj}) catch null;
                     }
                 }
-                try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp, if (std.c.getenv("ZHDB_SERVE_DROP") != null) serve_mm else null);
+                const serve_drop = blk: {
+                    const v = std.c.getenv("ZHDB_SERVE_DROP") orelse break :blk true;
+                    const sv = std.mem.span(v);
+                    break :blk !(sv.len == 1 and sv[0] == '0');
+                };
+                try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp, if (serve_drop) serve_mm else null);
                 guard_stop.store(true, .release);
                 if (guard_thread) |th| {
                     th.join();

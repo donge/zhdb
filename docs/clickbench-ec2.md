@@ -856,9 +856,9 @@ from the per-statement arena and from the file-backed table mmap).
 materialize-dict takes 3.3 s on the first round, the column is reused for
 rounds 2-3, and the HAVING count>100000 prune leaves 6486 groups.  Keeping
 that cache in the per-statement arena made round 2 read freed memory; keeping
-it in the table mmap made the query grow past 30 GB.  The default fast path
-(no page drops) still peaks at 31.5 GB on the same suite, so the bounded mode
-is the configuration used for the four-metric table below.
+it in the table mmap made the query grow past 30 GB.  This bounded mode is
+now the default (ZHDB_SERVE_DROP=0 and ZHDB_QUERY_DROP_MB=0 disable it); the
+old no-drop path still peaks at 31.5 GB on the same suite.
 
 ## Verdict
 ## Verdict

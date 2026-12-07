@@ -55,8 +55,8 @@ fn dropTablePages(io: std.Io, server: *Server) void {
     if (server.page_map) |m| {
         if (std.c.getenv("ZHDB_DEBUG_DROP") != null) std.debug.print("[drop] invoked, map={d} MB\n", .{m.len >> 20});
         const lim: usize = blk: {
-            const v = std.c.getenv("ZHDB_QUERY_DROP_MB") orelse break :blk 0;
-            break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            const v = std.c.getenv("ZHDB_QUERY_DROP_MB") orelse break :blk 10000;
+            break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 10000;
         };
         if (lim == 0) return;
         const rss = currentRssMb(io);
