@@ -2746,6 +2746,19 @@ fn fastGroupAgg(
     for (ws[0..T]) |w| if (w.err) |e| return e;
     var total: usize = 0;
     for (ws[0..T]) |w| total += w.ng;
+    var min_cnt: u64 = 0;
+    if (sel_q.having) |h| {
+        if (h.* == .binary) {
+            const b = h.binary;
+            const is_gt = b.op == .gt;
+            const is_ge = b.op == .ge;
+            if ((is_gt or is_ge) and b.rhs.* == .int and b.rhs.int >= 0) {
+                if (b.lhs.* == .call and std.ascii.eqlIgnoreCase(b.lhs.call.name, "count")) {
+                    min_cnt = @intCast(b.rhs.int + (if (is_gt) @as(i64, 1) else 0));
+                }
+            }
+        }
+    }
     var keep_si: ?usize = null;
     var keep_desc = false;
     var keep_k: usize = 0;
@@ -2845,13 +2858,24 @@ fn fastGroupAgg(
             }
         }
     } else {
-        groups = try alloc.alloc(Group, total);
+        var use_total: usize = total;
+        if (min_cnt > 0) {
+            var sv: usize = 0;
+            for (ws[0..T]) |*w| {
+                for (0..w.ng) |gi| {
+                    if (w.out_cnt[gi] >= min_cnt) sv += 1;
+                }
+            }
+            use_total = sv;
+        }
+        groups = try alloc.alloc(Group, use_total);
         errdefer alloc.free(groups);
-        accs = try alloc.alloc(Acc, total * nspec);
+        accs = try alloc.alloc(Acc, use_total * nspec);
         errdefer alloc.free(accs);
         var pos: usize = 0;
         for (ws[0..T]) |*w| {
             for (0..w.ng) |gi| {
+                if (min_cnt > 0 and w.out_cnt[gi] < min_cnt) continue;
                 groups[pos] = .{ .first = w.out_first[gi], .acc_off = pos * nspec };
                 for (specs, 0..) |sp, si| {
                     var acc = Acc{};

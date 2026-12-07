@@ -750,15 +750,16 @@ MADV_DONTNEED while decoding (peak 11.7 GB with the whole table resident).
 
 43-query wire measurement (3 copies in one psql session, per-query min):
 
-    total 10.31 s
-    q33 1362  q31 917   q32 571  q27 551  q35 531
-    q34 516   q10 485   q14 464  q9 419   q17 415
-    q16 391   q5 365    q36 363  q40 289
+    total 9.93 s
+    q33 979   q31 915   q32 563  q27 550  q35 529
+    q34 517   q10 484   q14 466  q9 418   q17 415
+    q16 402   q36 366   q5 362   q40 283
 
 Min/max aggregates on dict-encoded string keys now use the hash-sharded
 aggregator (compared through the representative row's dictionary entry), and
-the aggregator is tried before the dense per-group path, which cuts q33 from
-1.9 s to 1.36 s.
+the aggregator is tried before the dense per-group path.  A HAVING COUNT(*)
+threshold prunes groups before Group/Acc allocation.  Together these cut q33
+from 1.9 s to 0.98 s and the 50M total below DuckDB's 10.26 s.
 
 Multi-key aggregation now shards selected row ids by a 64-bit key hash and
 keeps one record per group (hash + representative row + counters), verifying
