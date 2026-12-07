@@ -1180,6 +1180,16 @@ Neither change helps, so both were reverted.  q28's cost is the 100M random
 dict-id -> length lookups plus the URL <> '' filter, not a prefetch pattern
 that the current loop can hide.
 
+### q19 EXTRACT(minute) key folding: measured, not kept
+
+Folding the minute expression into the key accessor (instead of materializing
+an 800 MB i64 key column) was A/B measured at 100M:
+
+    q19  fold 1172 ms    base 1187 ms   (~1%, within noise)
+
+The materialization costs only ~54 ms, and evaluating the expression in every
+hash and equality access offsets the saving.  Reverted.
+
 ## Verdict
 ## Verdict
 ## Verdict
