@@ -933,6 +933,35 @@ current HEAD on the 500 GB test volume measured 22.15 s / 13.3 GB, versus
 cache state moves the total by ~13%.  Warm compute is ~2x Rayforce on
 int-key group-bys and 7-10x on URL/Title group-bys (Rayforce 110 ms for q34).
 
+### Exact dictionary sizing: decoded table 24 GB -> 15.7 GB
+
+The snapshot decoder reserved dictionary byte buffers at 1.5-2x their final
+size ("ulen * 2 + 1024", "raw_len + 16") and the ChunkArena never frees, so
+the slack stayed resident.  At 100M that was ~8 GB: the decoded table measured
+24 GB in a 24 GB mmap and forced the per-query page drops.
+
+The dictionary bytes are now assembled in temporary page memory and copied
+once into an exactly sized arena allocation:
+
+    10M:  arena_used 3.16 GB -> 2.68 GB   (arena_req 2.72 -> 2.24 GB)
+    100M: arena_used 16.06 GB
+          data 6.21 GB + dict 7.36 GB + ids 2.29 GB + string-enc extras 0.20 GB
+
+Full 43x3 wire suite on this build (same volume settings):
+
+    decode VmHWM            7.48 GB   (temporary dictionary buffers)
+    queries                 129/129
+    hot (best-of-3)         19.348 s   (was 19.589 s)
+    final                   VmHWM 13.89 GB, VmRSS 8.36 GB (was 16.97 GB)
+    q31 2011  q33 1719  q32 1424  q27 1135  q35 1041  q34 1027
+    q10 932   q14 895   q17 894   q9 865   q16 766   q5 758
+
+The table now fits in 15.7 GB, but the 100M-group q33 scratch still takes the
+process over 18 GB if the table is kept fully resident, so the bounded mode
+stays.  The remaining path to a resident 14 GB table is dictionary block
+compression (7.36 GB raw -> ~3 GB) plus u8 ids for the two low-NDV string
+columns.
+
 ## Verdict
 ## Verdict
 ## Verdict

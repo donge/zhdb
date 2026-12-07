@@ -107,6 +107,30 @@ pub fn main(init: std.process.Init) !void {
                     break :blk !(sv.len == 1 and sv[0] == '0');
                 };
                 try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp, if (serve_drop) serve_mm else null);
+                if (std.c.getenv("ZHDB_PROF") != null) {
+                    if (engine.columnarTable("hits")) |t| {
+                        var data_b: usize = 0;
+                        var enc_b: usize = 0;
+                        var dict_b: usize = 0;
+                        var ids_b: usize = 0;
+                        for (t.data) |d| switch (d) {
+                            .ints => data_b += t.nrows * 8,
+                            .ints8 => data_b += t.nrows,
+                            .ints16 => data_b += t.nrows * 2,
+                            .ints32 => data_b += t.nrows * 4,
+                            .floats => data_b += t.nrows * 8,
+                            .strs => |sd| {
+                                dict_b += sd.bytes.len;
+                                data_b += sd.offsets.len * 4;
+                                ids_b += sd.dict_ids.len * 4;
+                            },
+                        };
+                        for (t.enc) |oe| if (oe) |e| {
+                            enc_b += e.ids.len * 4 + e.first.len * 4 + e.counts.len * 4 + e.rank.len * 4 + e.byrank.len * 4;
+                        };
+                        std.debug.print("[mem] 100m data={d} MB dict_raw={d} MB ids={d} MB enc={d} MB total={d} MB arena_used={d} MB arena_req={d} MB", .{ data_b >> 20, dict_b >> 20, ids_b >> 20, enc_b >> 20, (data_b + dict_b + ids_b + enc_b) >> 20, serve_mm.?.used >> 20, t.arena.req >> 20 });
+                    }
+                }
                 guard_stop.store(true, .release);
                 if (guard_thread) |th| {
                     th.join();
