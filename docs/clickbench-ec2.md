@@ -860,6 +860,44 @@ it in the table mmap made the query grow past 30 GB.  This bounded mode is
 now the default (ZHDB_SERVE_DROP=0 and ZHDB_QUERY_DROP_MB=0 disable it); the
 old no-drop path still peaks at 31.5 GB on the same suite.
 
+## Rayforce 3.5.0 100M: result validation
+
+The earlier Rayforce log (results/rayforce100m.log) reported 5,836.8 ms
+(best-of-3, 8 cores), 23.3 GiB peak and 13.0 GB on disk.  The same table was
+re-run and every query was checked against zhdb on the same v11 snapshot:
+
+    first (cold) round, 8 cores      14,484.5 ms (sum of 43)
+    best of 3, 8 cores                5,836.8 ms
+    q25 / q27 ORDER BY EventTime      1.41 / 1.89 ms even on the first run
+    q30 (89 sums)                     0.51 ms (first run 1.26 ms)
+
+    q30   89 sums               exact match (all 89 values)
+    q31   top-10 key+count      exact match
+    q9/q10/q13/q14/q17 counts   exact match
+    q32/q33 count multisets     exact match (only tied rows differ)
+
+So the Rayforce total is valid; it is not an artifact of failed queries.  Its
+q25-q27 speed comes from the natural EventTime order (stop after ten matches)
+and q30 from maintained column summary statistics.  Counting and grouping are
+genuinely faster than this engine.
+
+zhdb's 19.589 s (16 cores) is therefore 3.35x behind Rayforce's 5.837 s
+(8 cores).  Standalone warm timings separate compute from page faults:
+
+    COUNT(*) WHERE SearchPhrase <> ''       93 ms (filter is not the bottleneck)
+    q32 GROUP BY WatchID, ClientIP         442 ms warm (1425 ms in the suite)
+    q27 ORDER BY EventTime, SearchPhrase   144 ms warm (1131 ms in the suite)
+    q34 GROUP BY URL                      1075 ms warm (1045 ms in the suite)
+    q33 GROUP BY WatchID, ClientIP        ~1800 ms warm
+
+The suite numbers for q27/q32 are inflated by the bounded-RSS page drops
+re-faulting the table from EBS between queries.  The compute gap remains
+2-10x on the group-bys.  Forcing the JIT group-agg path (ZHDB_NO_FASTAGG=1)
+is slower, not faster (q33 3544 ms, q32 787 ms warm).  The next levers are a
+radix-partitioned, cache-sized group table (each fast-agg shard is ~40 MB and
+misses L3), a sorted-order fast path for EventTime, and a column-summary
+shortcut for the SUM(ResolutionWidth + k) family.
+
 ## Verdict
 ## Verdict
 ## Verdict
