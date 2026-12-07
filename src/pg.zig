@@ -35,8 +35,29 @@ const MSG_COMMAND_COMPLETE = 'C';
 const MSG_ERROR = 'E';
 const MSG_NO_DATA = 'n';
 const MSG_CLOSE_COMPLETE = '3';
-fn dropTablePages(server: *Server) void {
+fn currentRssMb(io: std.Io) usize {
+    var buf: [4096]u8 = undefined;
+    const f = std.Io.Dir.cwd().openFile(io, "/proc/self/statm", .{}) catch return 0;
+    var fr = f.reader(io, &buf);
+    const n = fr.interface.readSliceShort(&buf) catch {
+        f.close(io);
+        return 0;
+    };
+    f.close(io);
+    var it = std.mem.tokenizeScalar(u8, buf[0..n], ' ');
+    _ = it.next() orelse return 0;
+    const pages_txt = it.next() orelse return 0;
+    const pages = std.fmt.parseInt(usize, pages_txt, 10) catch return 0;
+    return (pages * std.heap.page_size_min) >> 20;
+}
+
+fn dropTablePages(io: std.Io, server: *Server) void {
     if (server.page_map) |m| {
+        const lim: usize = blk: {
+            const v = std.c.getenv("ZHDB_QUERY_DROP_MB") orelse break :blk 14000;
+            break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 14000;
+        };
+        if (lim > 0 and currentRssMb(io) <= lim) return;
         const ptr: [*]align(std.heap.page_size_min) u8 = m.ptr;
         std.posix.madvise(ptr, m.len, std.posix.MADV.DONTNEED) catch {};
     }
@@ -1297,7 +1318,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         }
         if (shared_global) server.mutex.lockSharedUncancelable(io) else server.mutex.lockUncancelable(io);
         if (in_txn) server.engine.setTxnContext(&conn.txn);
-        dropTablePages(server);
+        dropTablePages(io, server);
         const res = server.engine.exec(a, stmt) catch |e| {
             conn.last_error = true;
             conn.aborted_txn = in_txn and !std.ascii.startsWithIgnoreCase(t, "PREPARE TRANSACTION");
@@ -1633,7 +1654,7 @@ fn describeQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, writer: 
     };
     if (stmt == .select) {
         server.mutex.lockUncancelable(io);
-        dropTablePages(server);
+        dropTablePages(io, server);
         const res = server.engine.exec(a, stmt) catch {
             server.mutex.unlock(io);
             try writeMsg(writer, MSG_NO_DATA, "");
