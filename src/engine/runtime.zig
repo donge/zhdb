@@ -868,6 +868,16 @@ pub fn recordJoinFeedback(self: *Engine, table: []const u8, est: f64, actual: us
         self.gpa.free(key);
     };
 }
+
+pub fn scratchNeed(nrows: usize) usize {
+    if (std.c.getenv("ZHDB_SCRATCH_MB")) |v| {
+        const mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (mb > 0) return mb << 20;
+        if (mb == 0) return 1 << 20;
+    }
+    return nrows * 48 + (1 << 20);
+}
+
 pub fn borrowScratch(self: *Engine, need: usize) []u8 {
     self.scratch_lock.lock();
     var best: ?usize = null;
@@ -1533,7 +1543,7 @@ pub fn buildDictSemi(self: *Engine, alloc: std.mem.Allocator, ct: *columnar.Tabl
     if (x.sub.from) |sub_from| {
         if (sub_from == .table) {
             if (self.findColumnar(sub_from.table)) |sct| {
-                const need_s = sct.nrows * 48 + (1 << 20);
+                const need_s = scratchNeed(sct.nrows);
                 const sbuf = self.borrowScratch(need_s);
                 var scr = columnar.Scratch{ .buf = sbuf };
                 col_res = columnar.tryRunScratch(sct, alloc, x.sub, &scr) catch null;
@@ -2291,7 +2301,7 @@ pub fn exec(self: *Engine, alloc: std.mem.Allocator, stmt: sql.Stmt) EngineError
                         self.noteScan(f.table);
                         if (view_ct orelse self.findColumnar(f.table)) |ct| {
                             self.calibrateCostsFor(ct);
-                            const need = ct.nrows * 48 + (1 << 20);
+                            const need = scratchNeed(ct.nrows);
                             const sbuf = self.borrowScratch(need);
                             var scr = columnar.Scratch{ .buf = sbuf };
                             defer self.returnScratch(sbuf);

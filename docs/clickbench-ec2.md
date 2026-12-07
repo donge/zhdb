@@ -991,6 +991,24 @@ With the dense path q13/q34/q35 drop out of the hot list; the remaining gap
 to Rayforce (5.837 s) is q31/q32 (2-key groups with SUM/AVG), q33 (100M
 groups), q27 (ordered limit) and the COUNT(DISTINCT) family.
 
+### Suite vs isolated q31/q32
+
+q31 is 348-424 ms when run alone on a fresh server and after the suite, but
+2.0-2.2 s at all three positions inside the 43x3 suite, even though:
+
+    drops off          same 17.25 s suite, q31 2077 ms (peak 23.5 GB)
+    scratch 64 MB      same 17.13 s suite, q31 2029 ms (peak 13.8 GB)
+    q30 then q31       1293 ms then 43.8 ms (isolated connection)
+    fresh connection   q31 424 ms
+
+So the suite cost is not page reclaim, not table residency, not the scratch
+buffer size and not connection age; the trigger is inside the 43-query
+sequence and still needs in-engine profiling (per-query plan/timing markers).
+The verified suite total with the dense string-key path is 17.032 s.
+
+ZHDB_SCRATCH_MB now caps the scratch buffer (default remains nrows*48) for
+experiments.
+
 ## Verdict
 ## Verdict
 ## Verdict
