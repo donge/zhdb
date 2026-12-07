@@ -102,6 +102,11 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp);
+                guard_stop.store(true, .release);
+                if (guard_thread) |th| {
+                    th.join();
+                    guard_thread = null;
+                }
             } else if (fsize > mem_budget) {
                 const f1 = try std.Io.Dir.cwd().openFile(io, dp, .{});
                 lazy = try storage.Db.open(gpa, io, f1, fsize, 64);
