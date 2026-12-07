@@ -836,11 +836,29 @@ A probe of the three heaviest group-bys on 100M:
 So the group-bys that dominated the old 31.6 GB serve peak now stay at
 15.4 GB VmHWM, and the fast-agg scratch was then reduced a further 1.6 GB at
 100M by recomputing the group hash instead of storing it per row (8 B/row)
-and by dropping the unused per-group hash copy (8 B/group).  Per-query table
-page reclaim (ZHDB_QUERY_DROP_MB) is opt-in and off by default, so the
-measured 19.67 s hot run is unaffected; setting it (for example 10000) bounds
-the table's contribution to RSS at the cost of re-faulting the columns a query
-touches.
+and by dropping the unused per-group hash copy (8 B/group).
+
+Full 43x3 wire suite in this mode, measured on a spot c8g.4xlarge (100 GB gp3,
+v11 snapshot) with ZHDB_SERVE_DROP=1 and ZHDB_QUERY_DROP_MB=10000:
+
+    decode                    91.3 s
+    decode peak               VmHWM 4.19 GB   VmRSS 2.56 GB
+    queries                   129/129, 0 errors
+    hot (best-of-3)           19.589 s   (DuckDB 20.62 s)
+    final                     VmHWM 16.97 GB  VmRSS 5.71 GB  (DuckDB peak 18.0 GB)
+    q31 2004  q33 1822  q32 1425  q27 1131  q35 1060  q34 1045
+    q10 941   q14 926   q17 926   q9 853   q5 790   q16 788
+    q36 760   q25 456
+
+The REGEXP_REPLACE(Referer) group-by (q33) materialises its host column once
+into a persistent anonymous arena owned by the table ("cache_alloc", separate
+from the per-statement arena and from the file-backed table mmap).
+materialize-dict takes 3.3 s on the first round, the column is reused for
+rounds 2-3, and the HAVING count>100000 prune leaves 6486 groups.  Keeping
+that cache in the per-statement arena made round 2 read freed memory; keeping
+it in the table mmap made the query grow past 30 GB.  The default fast path
+(no page drops) still peaks at 31.5 GB on the same suite, so the bounded mode
+is the configuration used for the four-metric table below.
 
 ## Verdict
 ## Verdict
