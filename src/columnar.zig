@@ -1,4 +1,5 @@
-const std = @import("std"); const lz4 = @import("lz4"); extern "c" fn memmem(haystack: ?*const anyopaque, haystacklen: usize, needle: ?*const anyopaque, needlelen: usize) ?*anyopaque;
+const std = @import("std");
+const builtin = @import("builtin"); const lz4 = @import("lz4"); extern "c" fn memmem(haystack: ?*const anyopaque, haystacklen: usize, needle: ?*const anyopaque, needlelen: usize) ?*anyopaque;
 fn containsSub(hay: []const u8, needle: []const u8) bool { if (needle.len == 0) return true; if (hay.len < needle.len) return false; const first = needle[0]; const last_start = hay.len - needle.len;
 if (needle.len <= 16 and hay.len >= 32) { const V = @Vector(16, u8); const splat: V = @splat(first); const lastch = needle[needle.len - 1]; const last_v: V = @splat(lastch); if (needle.len >= 2) {
 var i: usize = 0; while (i + 16 + needle.len - 1 <= hay.len) : (i += 16) { const v: V = hay[i..][0..16].*; const w: V = hay[i + needle.len - 1 ..][0..16].*; var mask: u16 = @bitCast((v == splat) & (w == last_v));
@@ -223,7 +224,7 @@ for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } if (ok) { const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
 for (ids, 0..) |id, ri| { if (has_nulls and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } self.enc[ci] = .{ .ids = ids, .first = first.items, .counts = counts }; } }
-for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
+for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 2_000_000) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
 var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); for (0..self.nrows) |ri| { const gop = try map.getOrPut(strs.at(ri)); if (!gop.found_existing) { gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
 for (ids, 0..) |id, ri| { if (has_nulls_s and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } if (first.items.len > 100_000) { self.enc[ci] = .{ .ids = ids, .first = first.items,
@@ -479,6 +480,326 @@ try appendBytes(out, alloc, &mn); try appendBytes(out, alloc, &mx); try appendBy
 }
 }
 
+
+fn encodeIntBlockInto(t: *Table, ci: usize, r0: usize, r1: usize, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    var mn: i64 = 0;
+    var mx: i64 = 0;
+    var data = std.ArrayList(u8).empty;
+    defer data.deinit(alloc);
+    var enc: u8 = 0;
+    switch (t.data[ci]) {
+        .ints, .ints8, .ints16, .ints32 => {
+            mn = t.data[ci].intAt(r0);
+            mx = mn;
+            for (r0..r1) |ri| {
+                const v = t.data[ci].intAt(ri);
+                mn = @min(mn, v);
+                mx = @max(mx, v);
+            }
+            const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn));
+            const w: u8 = if (du == 0) 0 else @intCast(64 - @clz(du));
+            if (w <= 32) {
+                enc = if (w == 0) 64 else w;
+                if (w > 0) {
+                    var acc: u64 = 0;
+                    var nbits: u32 = 0;
+                    for (r0..r1) |ri| {
+                        const v = t.data[ci].intAt(ri);
+                        const d: u64 = @as(u64, @bitCast(v)) -% @as(u64, @bitCast(mn));
+                        acc |= d << @intCast(nbits);
+                        nbits += w;
+                        while (nbits >= 8) {
+                            try data.append(alloc, @truncate(acc));
+                            acc >>= 8;
+                            nbits -= 8;
+                        }
+                    }
+                    if (nbits > 0) try data.append(alloc, @truncate(acc));
+                }
+            } else {
+                enc = 0;
+                const tmp = try alloc.alloc(i64, r1 - r0);
+                defer alloc.free(tmp);
+                for (r0..r1, 0..) |ri, k| tmp[k] = t.data[ci].intAt(ri);
+                try data.appendSlice(alloc, std.mem.sliceAsBytes(tmp));
+            }
+        },
+        .floats => |a| {
+            try data.appendSlice(alloc, std.mem.sliceAsBytes(a[r0..r1]));
+        },
+        .strs => return error.BadSnapshot,
+    }
+    try appendBytes(out, alloc, &@as(u32, @intCast(r1 - r0)));
+    try appendBytes(out, alloc, &mn);
+    try appendBytes(out, alloc, &mx);
+    try appendBytes(out, alloc, &enc);
+    try appendBytes(out, alloc, &@as(u32, @intCast(data.items.len)));
+    try out.appendSlice(alloc, data.items);
+}
+
+fn encodeStrIdBlockInto(ids: []const u32, w: u8, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    var bits = std.ArrayList(u8).empty;
+    defer bits.deinit(alloc);
+    if (w > 0) {
+        var acc: u64 = 0;
+        var nbits: u32 = 0;
+        for (ids) |id| {
+            acc |= @as(u64, id) << @intCast(nbits);
+            nbits += w;
+            while (nbits >= 8) {
+                try bits.append(alloc, @truncate(acc));
+                acc >>= 8;
+                nbits -= 8;
+            }
+        }
+        if (nbits > 0) try bits.append(alloc, @truncate(acc));
+    }
+    try appendBytes(out, alloc, &@as(u32, @intCast(ids.len)));
+    try appendBytes(out, alloc, &w);
+    var used = false;
+    if (std.c.getenv("ZHDB_NO_BLKCOMP") == null) {
+        if (try deflateAlloc(alloc, bits.items)) |c| {
+            defer alloc.free(c);
+            if (c.len + 4 < bits.items.len) {
+                const one: u8 = 1;
+                try appendBytes(out, alloc, &one);
+                try appendBytes(out, alloc, &@as(u32, @intCast(c.len + 4)));
+                try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len)));
+                try out.appendSlice(alloc, c);
+                used = true;
+            }
+        }
+    }
+    if (!used) {
+        const zero: u8 = 0;
+        try appendBytes(out, alloc, &zero);
+        try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len)));
+        try out.appendSlice(alloc, bits.items);
+    }
+}
+
+fn encodeStringDictFast(sd: StrData, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    const ndv = sd.offsets.len - 1;
+    var dict = std.ArrayList(u8).empty;
+    defer dict.deinit(alloc);
+    var prev: []const u8 = "";
+    for (0..ndv) |id| {
+        const key = sd.bytes[sd.offsets[id]..sd.offsets[id + 1]];
+        var p2: usize = 0;
+        const lim = @min(prev.len, key.len);
+        while (p2 < lim and prev[p2] == key[p2]) p2 += 1;
+        try appendVarintLen(&dict, alloc, p2);
+        try appendVarintLen(&dict, alloc, key.len - p2);
+        try dict.appendSlice(alloc, key[p2..]);
+        prev = key;
+    }
+    try appendBytes(out, alloc, &@as(u32, @intCast(ndv)));
+    try tryWriteDict(alloc, out, dict.items);
+}
+
+fn tryWriteDict(alloc: std.mem.Allocator, out: *std.ArrayList(u8), dict: []const u8) !void {
+    if (std.c.getenv("ZHDB_NO_DICTCOMP") != null) {
+        const zero: u8 = 0;
+        try appendBytes(out, alloc, &zero);
+        try appendBytes(out, alloc, &@as(u32, @intCast(dict.len)));
+        try out.appendSlice(alloc, dict);
+        return;
+    }
+    if (std.c.getenv("ZHDB_DICT_LZ4") != null) {
+        if (lz4.compress(alloc, dict)) |comp| {
+            defer alloc.free(comp);
+            if (comp.len + 4 < dict.len) {
+                const two: u8 = 2;
+                try appendBytes(out, alloc, &two);
+                try appendBytes(out, alloc, &@as(u32, @intCast(dict.len)));
+                try appendBytes(out, alloc, &@as(u32, @intCast(comp.len)));
+                try out.appendSlice(alloc, comp);
+                return;
+            }
+        } else |_| {}
+    }
+    if (try deflateAlloc(alloc, dict)) |c| {
+        defer alloc.free(c);
+        if (c.len + 4 < dict.len) {
+            const one: u8 = 1;
+            try appendBytes(out, alloc, &one);
+            try appendBytes(out, alloc, &@as(u32, @intCast(dict.len)));
+            try appendBytes(out, alloc, &@as(u32, @intCast(c.len)));
+            try out.appendSlice(alloc, c);
+            return;
+        }
+    }
+    const zero: u8 = 0;
+    try appendBytes(out, alloc, &zero);
+    try appendBytes(out, alloc, &@as(u32, @intCast(dict.len)));
+    try out.appendSlice(alloc, dict);
+}
+
+const BlockEncW = struct {
+    t: *Table,
+    alloc: std.mem.Allocator,
+    bufs: []std.ArrayList(u8),
+    start: usize,
+    stride: usize,
+    str_ci: ?usize = null,
+    ids: []const u32 = &.{},
+    w: u8 = 0,
+    num_ci: usize = 0,
+    err: *std.atomic.Value(usize),
+    fn run(we: *@This()) void {
+        var bi = we.start;
+        while (bi < we.bufs.len) : (bi += we.stride) {
+            const r0 = bi * snapshot_block_rows;
+            const r1 = @min(r0 + snapshot_block_rows, we.t.nrows);
+            if (we.str_ci) |ci| {
+                _ = ci;
+                encodeStrIdBlockInto(we.ids[r0..r1], we.w, we.alloc, &we.bufs[bi]) catch |e| {
+                    _ = we.err.cmpxchgStrong(0, @intFromError(e), .seq_cst, .seq_cst);
+                    return;
+                };
+            } else {
+                encodeIntBlockInto(we.t, we.num_ci, r0, r1, we.alloc, &we.bufs[bi]) catch |e| {
+                    _ = we.err.cmpxchgStrong(0, @intFromError(e), .seq_cst, .seq_cst);
+                    return;
+                };
+            }
+        }
+    }
+};
+
+pub fn deflateForSave(alloc: std.mem.Allocator, data: []const u8) !?[]u8 {
+    return deflateAlloc(alloc, data);
+}
+
+pub fn compressDictForSave(alloc: std.mem.Allocator, dict: []const u8, out: *std.ArrayList(u8)) !void {
+    try tryWriteDict(alloc, out, dict);
+}
+
+fn writeAllFile(file: std.Io.File, io: std.Io, bytes: []const u8) !void {
+    try file.writeStreamingAll(io, bytes);
+}
+
+pub fn saveToFile(self: *Table, io: std.Io, file: std.Io.File, alloc: std.mem.Allocator, threads: usize) !void {
+    const ncols = self.cols.len;
+    const nrows = self.nrows;
+    const nblocks = (nrows + snapshot_block_rows - 1) / snapshot_block_rows;
+    const nt = @min(@max(threads, 1), @max(nblocks, 1));
+    const bufs = try alloc.alloc(std.ArrayList(u8), @max(nblocks, 1));
+    defer {
+        for (bufs) |*b| b.deinit(alloc);
+        alloc.free(bufs);
+    }
+    for (bufs) |*b| b.* = .empty;
+    const err_code = try alloc.create(std.atomic.Value(usize));
+    defer alloc.destroy(err_code);
+    err_code.* = std.atomic.Value(usize).init(0);
+
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(alloc);
+    try hdr.appendSlice(alloc, "ZDB1");
+    try appendBytes(&hdr, alloc, &@as(u32, 9));
+    try appendBytes(&hdr, alloc, &@as(u64, @intCast(nrows)));
+    try appendBytes(&hdr, alloc, &@as(u32, @intCast(ncols)));
+    for (self.cols, 0..) |c, ci| {
+        try appendBytes(&hdr, alloc, &@as(u16, @intCast(c.name.len)));
+        try hdr.appendSlice(alloc, c.name);
+        const k: u8 = switch (c.kind) {
+            .int => 0,
+            .float => 1,
+            .str => 2,
+        };
+        try appendBytes(&hdr, alloc, &k);
+        const hn: u8 = if (ci_has_nulls(self, ci)) 1 else 0;
+        try appendBytes(&hdr, alloc, &hn);
+    }
+    const words = (nrows + 7) / 8;
+    for (0..ncols) |ci| {
+        if (!ci_has_nulls(self, ci)) continue;
+        try hdr.appendSlice(alloc, self.valid[ci].?[0..words]);
+    }
+    try writeAllFile(file, io, hdr.items);
+
+    for (0..ncols) |ci| {
+        const col_t0 = std.Io.Clock.now(.awake, io).nanoseconds;
+        defer if (std.c.getenv("ZHDB_PROF") != null) {
+            const dt = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - col_t0)) / 1e6;
+            std.debug.print("  [prof] save col {d} {s}: {d:.1} ms\n", .{ ci, self.cols[ci].name, dt });
+        };
+        const is_str = self.cols[ci].kind == .str;
+        var head = std.ArrayList(u8).empty;
+        defer head.deinit(alloc);
+        try appendBytes(&head, alloc, &@as(u32, @intCast(nblocks)));
+        var ids: []const u32 = &.{};
+        var w: u8 = 0;
+        if (is_str) {
+            const one: u8 = 1;
+            try appendBytes(&head, alloc, &one);
+            const sd = self.data[ci].strs;
+            if (sd.dict_ids.len >= nrows and sd.offsets.len > 0) {
+                try encodeStringDictFast(sd, alloc, &head);
+                ids = sd.dict_ids;
+            } else {
+                return error.BadSnapshot;
+            }
+            const ndv = sd.offsets.len - 1;
+            w = if (ndv <= 1) 0 else @intCast(32 - @clz(@as(u32, @intCast(ndv - 1))));
+        }
+        try writeAllFile(file, io, head.items);
+
+        if (nblocks > 0) {
+            const ws = try alloc.alloc(BlockEncW, nt);
+            defer alloc.free(ws);
+            const ths = try alloc.alloc(?std.Thread, nt);
+            defer alloc.free(ths);
+            for (0..nt) |ti| {
+                ws[ti] = .{ .t = self, .alloc = alloc, .bufs = bufs, .start = ti, .stride = nt, .err = err_code, .str_ci = if (is_str) ci else null, .ids = ids, .w = w };
+                ws[ti].num_ci = ci;
+                ths[ti] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, BlockEncW.run, .{&ws[ti]}) catch null;
+                if (ths[ti] == null) ws[ti].run();
+            }
+            for (ths) |mth| if (mth) |th| th.join();
+            const ec = err_code.load(.seq_cst);
+            if (ec != 0) return @errorFromInt(@as(u16, @intCast(ec)));
+            for (bufs[0..nblocks]) |*b| {
+                if (b.items.len > 0) try writeAllFile(file, io, b.items);
+                b.clearRetainingCapacity();
+            }
+        }
+    }
+
+    var tail = std.ArrayList(u8).empty;
+    defer tail.deinit(alloc);
+    if (self.tomb) |tb| {
+        const one: u8 = 1;
+        try appendBytes(&tail, alloc, &one);
+        try appendBytes(&tail, alloc, &@as(u32, @intCast(words)));
+        try tail.appendSlice(alloc, tb[0..words]);
+    } else {
+        const zero: u8 = 0;
+        try appendBytes(&tail, alloc, &zero);
+    }
+    var nidx: u32 = 0;
+    if (self.keyidx.len == self.cols.len) {
+        for (self.keyidx) |k| {
+            if (k != null) nidx += 1;
+        }
+    }
+    try appendBytes(&tail, alloc, &nidx);
+    if (nidx > 0) {
+        for (self.keyidx, 0..) |maybe, ci2| {
+            const idx = maybe orelse continue;
+            try appendBytes(&tail, alloc, &@as(u32, @intCast(ci2)));
+            if (idx.tree) |*tr| {
+                var tb = std.ArrayList(u8).empty;
+                defer tb.deinit(alloc);
+                try tr.serialize(alloc, &tb);
+                try tail.appendSlice(alloc, tb.items);
+            } else return error.BadIndex;
+        }
+    }
+    try writeAllFile(file, io, tail.items);
+}
+
 pub fn saveParallel(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), costs: ?WbCosts, threads: usize) !void {
 
 try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 9)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
@@ -554,34 +875,245 @@ try appendBytes(out, alloc, &mn); try appendBytes(out, alloc, &mx); try appendBy
 } else { try appendBytes(out, alloc, &@as(u8, 0)); } var nidx: u32 = 0; if (self.keyidx.len == self.cols.len) { for (self.keyidx) |k| { if (k != null) nidx += 1; } } try appendBytes(out, alloc, &nidx);
 if (nidx > 0) { for (self.keyidx, 0..) |maybe, ci2| { const idx = maybe orelse continue; try appendBytes(out, alloc, &@as(u32, @intCast(ci2))); if (idx.tree) |*tr| { var tb = std.ArrayList(u8).empty; defer tb.deinit(alloc);
 try tr.serialize(alloc, &tb); try out.appendSlice(alloc, tb.items); } else { return error.BadIndex; } } } if (costs) |c| { var tr: [trailer_len_v3]u8 = undefined; Table.encodeWbTrailer(c, &tr);
-try out.appendSlice(alloc, &tr); } } pub fn loadBytes(gpa: std.mem.Allocator, bytes: []const u8) !*Table { var pos: usize = 0; if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ZDB1")) return error.BadSnapshot;
+try out.appendSlice(alloc, &tr); } } pub fn loadBytes(gpa: std.mem.Allocator, bytes: []const u8) !*Table { return loadBytesEx(gpa, bytes, false); }
+
+pub fn loadBytesDropping(gpa: std.mem.Allocator, bytes: []const u8) !*Table { return loadBytesEx(gpa, bytes, true); }
+
+fn loadBytesEx(gpa: std.mem.Allocator, bytes: []const u8, drop_pages: bool) !*Table {
+const Drop = struct {
+    on: bool,
+    base: []const u8,
+    dropped: usize = 0,
+    fn to(self: *@This(), pos: usize) void {
+        if (!self.on) return;
+        const page = std.heap.page_size_min;
+        var end = pos & ~(page - 1);
+        const start = (self.dropped + page - 1) & ~(page - 1);
+        if (end <= start) return;
+        if (end > self.base.len) end = self.base.len & ~(page - 1);
+        if (end <= start) return;
+        const ptr: [*]align(page) u8 = @alignCast(@constCast(self.base.ptr + start));
+        std.posix.madvise(ptr, end - start, std.posix.MADV.DONTNEED) catch {};
+        self.dropped = end;
+    }
+};
+var dropper = Drop{ .on = drop_pages and comptime builtin.os.tag == .linux, .base = bytes };
+var pos: usize = 0; if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ZDB1")) return error.BadSnapshot;
 pos = 4; const rd = struct { fn u32at(b: []const u8, p: *usize) !u32 { if (p.* + 4 > b.len) return error.BadSnapshot; const v = std.mem.readInt(u32, b[p.*..][0..4], .little); p.* += 4;
 return v; } fn u64at(b: []const u8, p: *usize) !u64 { if (p.* + 8 > b.len) return error.BadSnapshot; const v = std.mem.readInt(u64, b[p.*..][0..8], .little); p.* += 8; return v; }
 }; const version = try rd.u32at(bytes, &pos); const nrows: usize = @intCast(try rd.u64at(bytes, &pos)); const ncols: usize = @intCast(try rd.u32at(bytes, &pos)); const t = try gpa.create(Table); errdefer gpa.destroy(t);
-t.* = .{ .nrows = nrows, .cols = &.{}, .data = &.{}, .enc = &.{}, .stats = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, ncols);
+t.* = .{ .nrows = nrows, .cols = &.{}, .data = &.{}, .enc = &.{}, .stats = &.{}, .arena = std.heap.ArenaAllocator.init(gpa), .heap = gpa, }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, ncols);
 t.data = try a.alloc(Data, ncols); t.enc = try a.alloc(?Encoding, ncols); t.stats = try a.alloc(?[]BlockStat, ncols); @memset(t.enc, null); @memset(t.stats, null); var has_nulls = try a.alloc(bool, ncols); @memset(has_nulls, false);
 t.valid = try a.alloc(?[]u8, ncols); @memset(t.valid, null); for (0..ncols) |ci| { if (pos + 2 > bytes.len) return error.BadSnapshot; const nlen = std.mem.readInt(u16, bytes[pos..][0..2], .little); pos += 2;
 if (pos + nlen + 1 > bytes.len) return error.BadSnapshot; const name = try a.dupe(u8, bytes[pos .. pos + nlen]); pos += nlen; const k = bytes[pos]; pos += 1; t.cols[ci] = .{ .name = name, .kind = switch (k) {
 0 => .int, 1 => .float, else => .str, } }; if (version >= 2) { if (pos >= bytes.len) return error.BadSnapshot; has_nulls[ci] = bytes[pos] != 0; pos += 1; } } for (0..ncols) |ci| {
 if (!has_nulls[ci]) continue; const words = (nrows + 7) / 8; if (pos + words > bytes.len) return error.BadSnapshot; const flags = try a.alloc(u8, words); @memcpy(flags, bytes[pos .. pos + words]); pos += words;
-t.valid[ci] = flags; } for (0..ncols) |ci| { const nblocks: usize = @intCast(try rd.u32at(bytes, &pos)); switch (t.cols[ci].kind) { .int => { const arr = try a.alloc(i64, nrows); const st = try a.alloc(BlockStat, @max(nblocks, 1));
-var r: usize = 0; var dec = std.ArrayList(u8).empty; defer dec.deinit(gpa); for (0..nblocks) |bi| { const rows: usize = @intCast(try rd.u32at(bytes, &pos)); const mn: i64 = @bitCast(try rd.u64at(bytes, &pos));
-const mx: i64 = @bitCast(try rd.u64at(bytes, &pos)); st[bi] = .{ .min = mn, .max = mx }; var enc: u8 = 0; if (version >= 3) { if (pos >= bytes.len) return error.BadSnapshot; enc = bytes[pos]; pos += 1;
-} const dlen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + dlen > bytes.len) return error.BadSnapshot; const src = bytes[pos .. pos + dlen]; pos += dlen; if (enc == 200) {
-if (src.len < 4) return error.BadSnapshot; const ulen: usize = @intCast(std.mem.readInt(u32, src[0..4], .little)); if (dec.items.len < ulen) try dec.resize(gpa, ulen); try lz4.decompress(dec.items[0..ulen], src[4..]);
-if (ulen < rows * 8) return error.BadSnapshot; @memcpy(std.mem.sliceAsBytes(arr[r .. r + rows]), dec.items[0 .. rows * 8]); } else if (enc == 0) { @memcpy(std.mem.sliceAsBytes(arr[r .. r + rows]), src);
-} else if (enc == 64) { for (arr[r .. r + rows]) |*v| v.* = mn; } else { const w: u32 = enc; var bitpos: usize = 0; for (arr[r .. r + rows]) |*v| { var d: u64 = 0; var got: u32 = 0;
-while (got < w) { const byte = src[bitpos / 8]; const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8)); const take = @min(w - got, avail); const chunk: u64 = (byte >> @intCast(bitpos % 8)) & (@as(u64, 1) << @intCast(take)) - 1;
-d |= chunk << @intCast(got); got += take; bitpos += take; } v.* = mn +% @as(i64, @bitCast(d)); } } r += rows; } t.data[ci] = .{ .ints = arr }; }, .float => { const arr = try a.alloc(f64, nrows);
+t.valid[ci] = flags; } for (0..ncols) |ci| { const nblocks: usize = @intCast(try rd.u32at(bytes, &pos)); switch (t.cols[ci].kind) { .int => {
+    const gb = (nrows + 8191) / 8192;
+    const gstats = try a.alloc(BlockStat, @max(gb, 1));
+    for (gstats) |*b| b.* = .{ .min = std.math.maxInt(i64), .max = std.math.minInt(i64) };
+    var scan = pos;
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    for (0..nblocks) |_| {
+        _ = try rd.u32at(bytes, &scan);
+        const smn: i64 = @bitCast(try rd.u64at(bytes, &scan));
+        const smx: i64 = @bitCast(try rd.u64at(bytes, &scan));
+        lo = @min(lo, smn);
+        hi = @max(hi, smx);
+        if (version >= 3) {
+            if (scan >= bytes.len) return error.BadSnapshot;
+            scan += 1;
+        }
+        const sdl: usize = @intCast(try rd.u32at(bytes, &scan));
+        if (scan + sdl > bytes.len) return error.BadSnapshot;
+        scan += sdl;
+    }
+    if (lo > hi) {
+        lo = 0;
+        hi = 0;
+    }
+    var kind: u8 = 0;
+    if (lo >= std.math.minInt(i8) and hi <= std.math.maxInt(i8)) {
+        kind = 1;
+    } else if (lo >= std.math.minInt(i16) and hi <= std.math.maxInt(i16)) {
+        kind = 2;
+    } else if (lo >= std.math.minInt(i32) and hi <= std.math.maxInt(i32)) {
+        kind = 3;
+    }
+    const arr8: ?[]i8 = if (kind == 1) try a.alloc(i8, nrows) else null;
+    const arr16: ?[]i16 = if (kind == 2) try a.alloc(i16, nrows) else null;
+    const arr32: ?[]i32 = if (kind == 3) try a.alloc(i32, nrows) else null;
+    const arr64: ?[]i64 = if (kind == 0) try a.alloc(i64, nrows) else null;
+    var tmp = try gpa.alloc(i64, 8192);
+    defer gpa.free(tmp);
+    var r: usize = 0;
+    var dec = std.ArrayList(u8).empty;
+    defer dec.deinit(gpa);
+    for (0..nblocks) |_| {
+        const rows: usize = @intCast(try rd.u32at(bytes, &pos));
+        const mn: i64 = @bitCast(try rd.u64at(bytes, &pos));
+        const mx: i64 = @bitCast(try rd.u64at(bytes, &pos));
+        if (gb > 0) {
+            const g0 = r / 8192;
+            const g1 = (r + rows - 1) / 8192;
+            var gg = g0;
+            while (gg <= g1 and gg < gb) : (gg += 1) {
+                const e = &gstats[gg];
+                e.min = @min(e.min, mn);
+                e.max = @max(e.max, mx);
+            }
+        }
+        var enc: u8 = 0;
+        if (version >= 3) {
+            if (pos >= bytes.len) return error.BadSnapshot;
+            enc = bytes[pos];
+            pos += 1;
+        }
+        const dlen: usize = @intCast(try rd.u32at(bytes, &pos));
+        if (pos + dlen > bytes.len) return error.BadSnapshot;
+        const src = bytes[pos .. pos + dlen];
+        pos += dlen;
+        if (rows > tmp.len) {
+            gpa.free(tmp);
+            tmp = try gpa.alloc(i64, rows);
+        }
+        const tv = tmp[0..rows];
+        if (enc == 200) {
+            if (src.len < 4) return error.BadSnapshot;
+            const ulen: usize = @intCast(std.mem.readInt(u32, src[0..4], .little));
+            if (dec.items.len < ulen) try dec.resize(gpa, ulen);
+            try lz4.decompress(dec.items[0..ulen], src[4..]);
+            if (ulen < rows * 8) return error.BadSnapshot;
+            @memcpy(std.mem.sliceAsBytes(tv), dec.items[0 .. rows * 8]);
+        } else if (enc == 0) {
+            if (src.len < rows * 8) return error.BadSnapshot;
+            @memcpy(std.mem.sliceAsBytes(tv), src[0 .. rows * 8]);
+        } else if (enc == 64) {
+            for (tv) |*v| v.* = mn;
+        } else {
+            const w: u32 = enc;
+            var bitpos: usize = 0;
+            for (tv) |*v| {
+                var d: u64 = 0;
+                var got: u32 = 0;
+                while (got < w) {
+                    const byte = src[bitpos / 8];
+                    const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8));
+                    const take = @min(w - got, avail);
+                    const chunk: u64 = (byte >> @intCast(bitpos % 8)) & (@as(u64, 1) << @intCast(take)) - 1;
+                    d |= chunk << @intCast(got);
+                    got += take;
+                    bitpos += take;
+                }
+                v.* = mn +% @as(i64, @bitCast(d));
+            }
+        }
+        switch (kind) {
+            1 => for (tv, 0..) |v, k| {
+                arr8.?[r + k] = @intCast(v);
+            },
+            2 => for (tv, 0..) |v, k| {
+                arr16.?[r + k] = @intCast(v);
+            },
+            3 => for (tv, 0..) |v, k| {
+                arr32.?[r + k] = @intCast(v);
+            },
+            else => @memcpy(arr64.?[r .. r + rows], tv),
+        }
+        r += rows;
+    }
+    t.data[ci] = switch (kind) {
+        1 => .{ .ints8 = arr8.? },
+        2 => .{ .ints16 = arr16.? },
+        3 => .{ .ints32 = arr32.? },
+        else => .{ .ints = arr64.? },
+    };
+    for (gstats) |*e| {
+        if (e.min > e.max) e.* = .{ .min = 0, .max = 0 };
+    }
+    t.stats[ci] = gstats;
+}, .float => { const arr = try a.alloc(f64, nrows);
 var r: usize = 0; for (0..nblocks) |_| { const rows: usize = @intCast(try rd.u32at(bytes, &pos)); _ = try rd.u64at(bytes, &pos); _ = try rd.u64at(bytes, &pos); if (version >= 3) {
 if (pos >= bytes.len) return error.BadSnapshot; pos += 1; } const dlen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + dlen > bytes.len) return error.BadSnapshot; @memcpy(std.mem.sliceAsBytes(arr[r .. r + rows]), bytes[pos .. pos + dlen]);
 pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => { var mode: u8 = 0; if (version >= 9) { if (pos >= bytes.len) return error.BadSnapshot; mode = bytes[pos]; pos += 1;
-} if (mode == 1) { const ndv: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos >= bytes.len) return error.BadSnapshot; const dcomp = bytes[pos]; pos += 1; const ulen: usize = @intCast(try rd.u32at(bytes, &pos));
+} if (mode == 1 and version >= 10) {
+    const ndv: usize = @intCast(try rd.u32at(bytes, &pos));
+    const nchunks: usize = @intCast(try rd.u32at(bytes, &pos));
+    const offsets = try a.alloc(u32, ndv + 1);
+    var dict_bytes = std.ArrayList(u8).empty;
+    var prev = std.ArrayList(u8).empty;
+    defer prev.deinit(gpa);
+    {
+        var sp = pos;
+        var total_ulen: usize = 0;
+        for (0..nchunks) |_| {
+            if (sp >= bytes.len) return error.BadSnapshot;
+            sp += 1;
+            total_ulen += try rd.u32at(bytes, &sp);
+            const cl: usize = @intCast(try rd.u32at(bytes, &sp));
+            if (sp + cl > bytes.len) return error.BadSnapshot;
+            sp += cl;
+        }
+        try dict_bytes.ensureTotalCapacity(a, total_ulen * 2 + 1024);
+    }
+    var g: usize = 0;
+    for (0..nchunks) |_| {
+        if (pos >= bytes.len) return error.BadSnapshot;
+        const dcomp = bytes[pos];
+        pos += 1;
+        const ulen: usize = @intCast(try rd.u32at(bytes, &pos));
+        const clen: usize = @intCast(try rd.u32at(bytes, &pos));
+        if (pos + clen > bytes.len) return error.BadSnapshot;
+        const src = bytes[pos .. pos + clen];
+        pos += clen;
+        var owned: ?[]u8 = null;
+        var coded: []const u8 = src;
+        if (dcomp == 1) {
+            owned = try inflateAlloc(gpa, src, ulen);
+            coded = owned.?;
+        } else if (dcomp == 2) {
+            const ob = try gpa.alloc(u8, ulen);
+            if (lz4.decompress(ob, src)) |_| {
+                owned = ob;
+                coded = ob;
+            } else |_| {
+                gpa.free(ob);
+                coded = &.{};
+            }
+        }
+        defer if (owned) |od| gpa.free(od);
+        var dp: usize = 0;
+        prev.shrinkRetainingCapacity(0);
+        while (dp < coded.len and g < ndv) {
+            const plen = try readVarintLen(coded, &dp);
+            const slen = try readVarintLen(coded, &dp);
+            if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
+            prev.shrinkRetainingCapacity(plen);
+            try prev.appendSlice(gpa, coded[dp .. dp + slen]);
+            dp += slen;
+            offsets[g] = @intCast(dict_bytes.items.len);
+            try dict_bytes.appendSlice(a, prev.items);
+            g += 1;
+        }
+        dropper.to(pos);
+    }
+    if (g != ndv) return error.BadSnapshot;
+    offsets[ndv] = @intCast(dict_bytes.items.len);
+    const ids = try a.alloc(u32, nrows); var r: usize = 0; for (0..nblocks) |_| { const rows: usize = @intCast(try rd.u32at(bytes, &pos));
+if (pos + 2 > bytes.len) return error.BadSnapshot; const w = bytes[pos]; pos += 1; const comp = bytes[pos]; pos += 1; const dlen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + dlen > bytes.len) return error.BadSnapshot;
+const src = bytes[pos .. pos + dlen]; pos += dlen; var dec: []const u8 = src; var owned_ids: ?[]u8 = null; if (comp == 1) { if (src.len < 4) return error.BadSnapshot; const ul: usize = @intCast(std.mem.readInt(u32, src[0..4], .little));
+owned_ids = try inflateAlloc(gpa, src[4..], ul); dec = owned_ids.?; } defer if (owned_ids) |od| gpa.free(od); if (w == 0) { @memset(ids[r .. r + rows], 0); } else { var bitpos: usize = 0;
+for (ids[r .. r + rows]) |*v| { var d: u64 = 0; var got: u32 = 0; while (got < w) { if (bitpos / 8 >= dec.len) return error.BadSnapshot; const byte = dec[bitpos / 8]; const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8));
+const take = @min(w - got, avail); const chunk: u64 = (byte >> @intCast(bitpos % 8)) & (@as(u64, 1) << @intCast(take)) - 1; d |= chunk << @intCast(got); got += take; bitpos += take;
+} if (d >= ndv) return error.BadSnapshot; v.* = @intCast(d); } } r += rows; } if (r != nrows) return error.BadSnapshot; t.data[ci] = .{ .strs = .{ .offsets = offsets, .bytes = dict_bytes.items, .dict_ids = ids } };
+} else if (mode == 1) {
+const ndv: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos >= bytes.len) return error.BadSnapshot; const dcomp = bytes[pos]; pos += 1; const ulen: usize = @intCast(try rd.u32at(bytes, &pos));
 var coded: []const u8 = undefined; var owned_dict: ?[]u8 = null; if (dcomp == 1) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
 owned_dict = try inflateAlloc(gpa, bytes[pos .. pos + clen], ulen); coded = owned_dict.?; pos += clen; } else if (dcomp == 2) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
 owned_dict = try gpa.alloc(u8, ulen); if (lz4.decompress(owned_dict.?, bytes[pos .. pos + clen])) |_| { coded = owned_dict.?; } else |_| { gpa.free(owned_dict.?); owned_dict = null; coded = &.{}; }
 pos += clen; } else { if (pos + ulen > bytes.len) return error.BadSnapshot; coded = bytes[pos .. pos + ulen]; pos += ulen;
-} defer if (owned_dict) |od| gpa.free(od); const offsets = try a.alloc(u32, ndv + 1); var dict_bytes = std.ArrayList(u8).empty; var prev = std.ArrayList(u8).empty; defer prev.deinit(gpa);
+} defer if (owned_dict) |od| gpa.free(od); const offsets = try a.alloc(u32, ndv + 1); var dict_bytes = std.ArrayList(u8).empty; var prev = std.ArrayList(u8).empty; defer prev.deinit(gpa); try dict_bytes.ensureTotalCapacity(a, ulen * 2 + 1024);
 var dp: usize = 0; for (0..ndv) |g| { const plen = try readVarintLen(coded, &dp); const slen = try readVarintLen(coded, &dp); if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
 prev.shrinkRetainingCapacity(plen); try prev.appendSlice(gpa, coded[dp .. dp + slen]); dp += slen; offsets[g] = @intCast(dict_bytes.items.len); try dict_bytes.appendSlice(a, prev.items);
 } offsets[ndv] = @intCast(dict_bytes.items.len); const ids = try a.alloc(u32, nrows); var r: usize = 0; for (0..nblocks) |_| { const rows: usize = @intCast(try rd.u32at(bytes, &pos));
@@ -597,7 +1129,7 @@ blk_enc = bytes[pos]; pos += 1; } const dlen: usize = @intCast(try rd.u32at(byte
 const blk: []const u8 = if (blk_enc == 200) blk: { if (raw.len < 4) return error.BadSnapshot; const ulen: usize = @intCast(std.mem.readInt(u32, raw[0..4], .little)); if (dec.items.len < ulen) try dec.resize(gpa, ulen);
 try lz4.decompress(dec.items[0..ulen], raw[4..]); break :blk dec.items[0..ulen]; } else raw; const base: u32 = @intCast(blob.items.len); var i: usize = 0; while (i <= rows) : (i += 1) {
 const off = std.mem.readInt(u32, blk[i * 4 ..][0..4], .little); offsets[r + i] = base + off; } try blob.appendSlice(a, blk[(rows + 1) * 4 ..]); r += rows; } t.data[ci] = .{ .strs = .{ .offsets = offsets, .bytes = blob.items } };
-} }, } } t.heap = gpa; t.scratch = &.{}; t.scratch_used = 0; try t.buildEncodings(a); if (version >= 7) { if (pos >= bytes.len) return error.BadSnapshot; const has_tomb = bytes[pos] != 0; pos += 1;
+} }, } dropper.to(pos); } dropper.to(bytes.len); t.heap = gpa; t.scratch = &.{}; t.scratch_used = 0; try t.buildEncodings(a); if (version >= 7) { if (pos >= bytes.len) return error.BadSnapshot; const has_tomb = bytes[pos] != 0; pos += 1;
 if (has_tomb) { if (pos + 4 > bytes.len) return error.BadSnapshot; const words: usize = @intCast(std.mem.readInt(u32, bytes[pos..][0..4], .little)); pos += 4; if (pos + words > bytes.len) return error.BadSnapshot;
 const bits = try a.alloc(u8, words); @memcpy(bits, bytes[pos .. pos + words]); pos += words; t.tomb = bits; } } if (version >= 6) { if (pos + 4 > bytes.len) return error.BadSnapshot;
 const nidx = std.mem.readInt(u32, bytes[pos..][0..4], .little); pos += 4; if (nidx > 0) { t.keyidx = try a.alloc(?*KeyIndex, ncols); @memset(t.keyidx, null); var k: usize = 0; while (k < nidx) : (k += 1) {
@@ -621,7 +1153,40 @@ const st = if (ci < self.stats.len) self.stats[ci] else null; var lo: i64 = 0; v
 lo = @min(lo, b.min); hi = @max(hi, b.max); } } else continue; const n = self.nrows; if (lo >= std.math.minInt(i8) and hi <= std.math.maxInt(i8)) { const out = try self.arena.allocator().alloc(i8, n);
 for (old[0..n], 0..) |v, i| out[i] = @intCast(v); self.data[ci] = .{ .ints8 = out }; } else if (lo >= std.math.minInt(i16) and hi <= std.math.maxInt(i16)) { const out = try self.arena.allocator().alloc(i16, n);
 for (old[0..n], 0..) |v, i| out[i] = @intCast(v); self.data[ci] = .{ .ints16 = out }; } else if (lo >= std.math.minInt(i32) and hi <= std.math.maxInt(i32)) { const out = try self.arena.allocator().alloc(i32, n);
-for (old[0..n], 0..) |v, i| out[i] = @intCast(v); self.data[ci] = .{ .ints32 = out }; } else continue; self.heap.free(old.ptr[0..old.len]); } } pub fn widenIntColumn(self: *Table, a: std.mem.Allocator, ci: usize) bool {
+for (old[0..n], 0..) |v, i| out[i] = @intCast(v); self.data[ci] = .{ .ints32 = out }; } else continue; self.heap.free(old.ptr[0..old.len]); } } fn narrowOneColumn(self: *Table, ci: usize) !void {
+    if (std.c.getenv("ZHDB_NO_INTNARROW") != null) return;
+    const old = self.data[ci].i64Slice() orelse return;
+    const st = if (ci < self.stats.len) self.stats[ci] else null;
+    var lo: i64 = 0;
+    var hi: i64 = 0;
+    if (st) |ss| {
+        if (ss.len == 0) return;
+        lo = ss[0].min;
+        hi = ss[0].max;
+        for (ss) |b| {
+            lo = @min(lo, b.min);
+            hi = @max(hi, b.max);
+        }
+    } else return;
+    const n = self.nrows;
+    const a = self.arena.allocator();
+    if (lo >= std.math.minInt(i8) and hi <= std.math.maxInt(i8)) {
+        const out = try a.alloc(i8, n);
+        for (old[0..n], 0..) |v, i| out[i] = @intCast(v);
+        self.data[ci] = .{ .ints8 = out };
+    } else if (lo >= std.math.minInt(i16) and hi <= std.math.maxInt(i16)) {
+        const out = try a.alloc(i16, n);
+        for (old[0..n], 0..) |v, i| out[i] = @intCast(v);
+        self.data[ci] = .{ .ints16 = out };
+    } else if (lo >= std.math.minInt(i32) and hi <= std.math.maxInt(i32)) {
+        const out = try a.alloc(i32, n);
+        for (old[0..n], 0..) |v, i| out[i] = @intCast(v);
+        self.data[ci] = .{ .ints32 = out };
+    } else return;
+    self.heap.free(old.ptr[0..old.len]);
+}
+
+pub fn widenIntColumn(self: *Table, a: std.mem.Allocator, ci: usize) bool {
 if (self.data[ci].i64Slice() != null) return true; const n = self.nrows; const out = a.alloc(i64, n) catch return false; for (0..n) |i| out[i] = self.data[ci].intAt(i); self.data[ci] = .{ .ints = out };
 return true; } pub fn intsView(self: *const Table, alloc: std.mem.Allocator, ci: usize) ![]const i64 { if (self.data[ci].i64Slice()) |a| return a; const n = self.nrows; const out = try alloc.alloc(i64, n);
 for (0..n) |i| out[i] = self.data[ci].intAt(i); return out; } pub inline fn keyAt(self: *Table, ci: usize, ri: usize) i64 { if (self.enc[ci]) |e| return e.ids[ri]; return self.data[ci].intAt(ri);
@@ -1189,14 +1754,14 @@ var total: i64 = 0; if (dvals.i64Slice()) |vals| { if (groups > 0) total = f(@pt
 var j: usize = 0; while (j < n) : (j += 1) total += dvals.intAt(j); } out[si] = total; } return out; } fn countDistinctI64(t: *Table, alloc: std.mem.Allocator, col: usize, sel: Sel, s: *Scratch) !i64 {
 if (!t.data[col].isInt()) return 0; if (t.data[col].i64Slice()) |a| return countDistinctInts(t, alloc, a, sel, s); const tmp = try alloc.alloc(i64, t.nrows); defer alloc.free(tmp);
 for (0..t.nrows) |i| tmp[i] = t.data[col].intAt(i); return countDistinctInts(t, alloc, tmp, sel, s); } fn countDistinctDense(alloc: std.mem.Allocator, arr: []const u32, sel: Sel, dcount: usize) !i64 {
-const n = sel.len(); if (n == 0 or dcount == 0) return 0; const words = (dcount + 63) / 64; const T = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); const bits = try alloc.alloc(u64, words * T); defer alloc.free(bits);
+const n = sel.len(); if (n == 0 or dcount == 0) return 0; const words = (dcount + 63) / 64; const T = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); const bits = try alloc.alloc(u64, words * T); defer alloc.free(bits);
 @memset(bits, 0); const W = struct { arr: []const u32, sel: Sel, bits: []u64, start: usize, end: usize, fn run(self: *@This()) void { var i = self.start; while (i < self.end) : (i += 1) {
-const id: u64 = self.arr[self.sel.at(i)]; self.bits[@intCast(id >> 6)] |= @as(u64, 1) << @intCast(id & 63); } } }; var workers = try alloc.alloc(W, T); defer alloc.free(workers); var threads: [8]?std.Thread = undefined;
+const id: u64 = self.arr[self.sel.at(i)]; self.bits[@intCast(id >> 6)] |= @as(u64, 1) << @intCast(id & 63); } } }; var workers = try alloc.alloc(W, T); defer alloc.free(workers); var threads: [16]?std.Thread = undefined;
 const chunk = (n + T - 1) / T; for (0..T) |t| { const s0 = t * chunk; const e0 = @min(s0 + chunk, n); workers[t] = .{ .arr = arr, .sel = sel, .bits = bits[t * words .. (t + 1) * words], .start = s0, .end = e0 };
 threads[t] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[t]}) catch null; if (threads[t] == null) W.run(&workers[t]); if (threads[t] == null) workers[t].run(); }
 for (0..T) |t| if (threads[t]) |th| th.join(); var total: i64 = 0; for (0..words) |w| { var acc: u64 = 0; for (0..T) |t| acc |= bits[t * words + w]; total += @popCount(acc); } return total;
 } inline fn fibHash(bits: u6, v: i64) u64 { const h = @as(u64, @bitCast(v)) *% 0x9E3779B97F4A7C15; return h >> @intCast(64 - @as(u32, bits)); } fn countDistinctInts(t: *Table, alloc: std.mem.Allocator, arr: []const i64, sel: Sel, s: *Scratch) !i64 {
-_ = t; const n = sel.len(); if (n == 0) return 0; const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); profReset(); const buckets = try alloc.alloc(usize, T + 1); defer alloc.free(buckets);
+_ = t; const n = sel.len(); if (n == 0) return 0; const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); profReset(); const buckets = try alloc.alloc(usize, T + 1); defer alloc.free(buckets);
 @memset(buckets, 0); for (0..n) |i| { const b: usize = @intCast(fibHash(3, arr[sel.at(i)]) & (T - 1)); buckets[b + 1] += 1; } for (1..T + 1) |k| buckets[k] += buckets[k - 1]; const part_reuse = s.alloc(i64, n);
 const part = part_reuse orelse try alloc.alloc(i64, n); defer if (part_reuse == null) alloc.free(part); const cur = try alloc.alloc(usize, T); defer alloc.free(cur); @memcpy(cur, buckets[0..T]);
 for (0..n) |i| { const v = arr[sel.at(i)]; const b: usize = @intCast(fibHash(3, v) & (T - 1)); part[cur[b]] = v; cur[b] += 1; } prof("cd:scatter"); const W = struct { vals: []const i64,
@@ -1204,16 +1769,16 @@ out: *i64, alloc: std.mem.Allocator, fn run(self: *@This()) void { const m = sel
 defer self.alloc.free(keys); const occ = self.alloc.alloc(u64, cap2 / 64) catch return; defer self.alloc.free(occ); @memset(keys, 0); @memset(occ, 0); const mask = cap2 - 1; var count: i64 = 0;
 for (self.vals) |v| { const bits: u64 = @bitCast(v); var idx: usize = @intCast(fibHash(32, v) & mask); while (true) { const w = idx >> 6; const bit = @as(u64, 1) << @intCast(idx & 63);
 if (occ[w] & bit == 0) { occ[w] |= bit; keys[idx] = bits; count += 1; break; } if (keys[idx] == bits) break; idx = (idx + 1) & mask; } } self.out.* = count; } }; var counts = try alloc.alloc(i64, T); defer alloc.free(counts);
-@memset(counts, 0); var workers = try alloc.alloc(W, T); defer alloc.free(workers); var threads: [8]?std.Thread = undefined; for (0..T) |i| { workers[i] = .{ .vals = part[buckets[i]..buckets[i + 1]], .out = &counts[i], .alloc = std.heap.page_allocator };
+@memset(counts, 0); var workers = try alloc.alloc(W, T); defer alloc.free(workers); var threads: [16]?std.Thread = undefined; for (0..T) |i| { workers[i] = .{ .vals = part[buckets[i]..buckets[i + 1]], .out = &counts[i], .alloc = std.heap.page_allocator };
 threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[i]}) catch null; if (threads[i] == null) workers[i].run(); } for (0..T) |i| if (threads[i]) |th| th.join(); prof("cd:dedupe");
 var total: i64 = 0; for (counts) |c| total += c; return total; } fn countDistinctStr(t: *Table, alloc: std.mem.Allocator, col: usize, sel: Sel) !?i64 { const n = sel.len(); if (n == 0) return 0;
-const strs = t.data[col].strs; const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); const buckets = try alloc.alloc(usize, nthreads + 1); defer alloc.free(buckets);
+const strs = t.data[col].strs; const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); const buckets = try alloc.alloc(usize, nthreads + 1); defer alloc.free(buckets);
 @memset(buckets, 0); for (0..n) |i| { const s = strs.at(sel.at(i)); const h = std.hash.Wyhash.hash(0, s); buckets[(h & (nthreads - 1)) + 1] += 1; } for (1..nthreads + 1) |i| buckets[i] += buckets[i - 1];
 const part = try alloc.alloc(u32, n); defer alloc.free(part); const cur = try alloc.alloc(usize, nthreads); defer alloc.free(cur); @memcpy(cur, buckets[0..nthreads]); for (0..n) |i| {
 const ri = sel.at(i); const s = strs.at(ri); const b = std.hash.Wyhash.hash(0, s) & (nthreads - 1); part[cur[b]] = ri; cur[b] += 1; } const W = struct { strs: StrData, rows: []const u32,
 out: *i64, alloc: std.mem.Allocator, fn run(self: *@This()) void { var set = std.StringHashMap(void).init(self.alloc); defer set.deinit(); for (self.rows) |ri| set.put(self.strs.at(ri), {}) catch return;
 self.out.* = @intCast(set.count()); } }; var counts = try alloc.alloc(i64, nthreads); defer alloc.free(counts); @memset(counts, 0); var arenas = try alloc.alloc(std.heap.ArenaAllocator, nthreads);
-defer alloc.free(arenas); var workers = try alloc.alloc(W, nthreads); defer alloc.free(workers); var threads: [8]?std.Thread = undefined; for (0..nthreads) |i| { arenas[i] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+defer alloc.free(arenas); var workers = try alloc.alloc(W, nthreads); defer alloc.free(workers); var threads: [16]?std.Thread = undefined; for (0..nthreads) |i| { arenas[i] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 workers[i] = .{ .strs = strs, .rows = part[buckets[i]..buckets[i + 1]], .out = &counts[i], .alloc = arenas[i].allocator() }; threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[i]}) catch null;
 if (threads[i] == null) workers[i].run(); } for (0..nthreads) |i| if (threads[i]) |th| th.join(); var total: i64 = 0; for (counts) |c| total += c; for (arenas) |*a| a.deinit(); return total;
 } fn denseGroupAgg( t: *Table, alloc: std.mem.Allocator, group_col: u32, specs: []const AggSpec, selection: Sel, s: *Scratch, ) !?ShardedGroups { _ = s; if (group_col >= t.enc.len) return null;
@@ -1225,14 +1790,14 @@ if (!t.data[ci].isInt()) return null; kind[si] = 1; src_col[si] = ci; } else if 
 const ci = colIndex(t, c.args[0]) orelse return null; if (ci >= t.data.len or t.data[ci] != .strs) return null; const se = t.enc[ci] orelse return null; if (lens_by_col[ci] == null) {
 const lens = try alloc.alloc(i64, se.first.len); for (se.first, 0..) |row, id| lens[id] = @intCast(t.data[ci].strs.at(row).len); lens_by_col[ci] = lens; } kind[si] = 2; src_col[si] = ci;
 } else return null; }, .count_distinct => return null, .min, .max => return null, } } const per = ng * nspec; var need_sums = false; for (specs) |sp| { if (sp.kind == .sum or sp.kind == .avg) need_sums = true;
-} const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); const bytes_per = per * 4 + (if (need_sums) per * 16 else 0); const nth = if (bytes_per * T <= (96 << 20)) T else 1;
+} const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); const bytes_per = per * 4 + (if (need_sums) per * 16 else 0); const nth = if (bytes_per * T <= (96 << 20)) T else 1;
 const sums_opt: ?[]i128 = if (need_sums) try alloc.alloc(i128, nth * per) else null; defer if (sums_opt) |sl| alloc.free(sl); const sums: []i128 = sums_opt orelse &.{}; const cnts = try alloc.alloc(u32, nth * per); defer alloc.free(cnts);
 if (sums.len > 0) @memset(sums, 0); @memset(cnts, 0); const W = struct { t: *Table, gvals: []const u32, specs: []const AggSpec, kind: []const u8, src_col: []const usize, lens: []const ?[]i64,
 sel: Sel, sums: []i128, cnts: []u32, start: usize, end: usize, fn run(self: *@This()) void { const ns = self.specs.len; var i = self.start; while (i < self.end) : (i += 1) { const ri = self.sel.at(i);
 const gid: usize = self.gvals[ri]; const base = gid * ns; for (self.specs, 0..) |sp, si| { switch (sp.kind) { .count_all => self.cnts[base + si] += 1, .count => { if (sp.col >= 0 and self.t.isNull(@intCast(sp.col), ri)) continue;
 self.cnts[base + si] += 1; }, .sum, .avg => { var v: i64 = 0; switch (self.kind[si]) { 1 => { if (self.t.isNull(self.src_col[si], ri)) continue; v = self.t.data[self.src_col[si]].intAt(ri);
 }, 2 => { const l = self.lens[self.src_col[si]] orelse continue; const ids = self.t.enc[self.src_col[si]].?.ids; v = l[@intCast(ids[ri])]; }, else => return, } if (self.sums.len > 0) self.sums[base + si] += v + sp.offset;
-self.cnts[base + si] += 1; }, .count_distinct, .min, .max => {}, } } } } }; var workers = try alloc.alloc(W, nth); defer alloc.free(workers); var threads: [8]?std.Thread = undefined;
+self.cnts[base + si] += 1; }, .count_distinct, .min, .max => {}, } } } } }; var workers = try alloc.alloc(W, nth); defer alloc.free(workers); var threads: [16]?std.Thread = undefined;
 const chunk = (n + nth - 1) / nth; for (0..nth) |ti| { workers[ti] = .{ .t = t, .gvals = gvals, .specs = specs, .kind = &kind, .src_col = &src_col, .lens = &lens_by_col, .sel = selection,
 .sums = if (sums.len > 0) sums[ti * per .. (ti + 1) * per] else &.{}, .cnts = cnts[ti * per .. (ti + 1) * per], .start = ti * chunk, .end = @min((ti + 1) * chunk, n), }; threads[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[ti]}) catch null;
 if (threads[ti] == null) workers[ti].run(); } for (0..nth) |ti| if (threads[ti]) |th| th.join(); var present: usize = 0; for (0..ng) |g| { var any = false; for (specs, 0..) |_, si| {
@@ -1244,7 +1809,311 @@ var ss: i128 = 0; for (0..nth) |ti| { sn += @as(i64, cnts[ti * per + k]); if (su
 } fn radixSortInto(comptime rb: usize, keys: []u64, tmp: []u64, bits: usize) void { if (keys.len < 2 or bits == 0) return; const R: usize = 1 << rb; const mask: u64 = R - 1; var src: []u64 = keys;
 var dst: []u64 = tmp; var counts: [R]usize = @splat(0); var shift: usize = 0; while (shift < bits and shift < 64) : (shift += rb) { for (&counts) |*c| c.* = 0; for (src) |k| counts[@intCast((k >> @intCast(shift)) & mask)] += 1;
 var sum: usize = 0; for (&counts) |*c| { const t = c.*; c.* = sum; sum += t; } for (src) |k| { const b: usize = @intCast((k >> @intCast(shift)) & mask); dst[counts[b]] = k; counts[b] += 1;
-} const t2 = src; src = dst; dst = t2; } if (src.ptr != keys.ptr) @memcpy(keys, src); } fn sortedGroupedDistinct( t: *Table, alloc: std.mem.Allocator, group_cols: []const u32, specs: []const AggSpec,
+} const t2 = src; src = dst; dst = t2; } if (src.ptr != keys.ptr) @memcpy(keys, src); } 
+const GidSrc = struct {
+    ids: ?[]const u32 = null,
+    vals: ?Data = null,
+    lo: i64 = 0,
+    n: usize = 0,
+    inline fn at(self: GidSrc, ri: usize) u32 {
+        if (self.ids) |s| return s[ri];
+        return @intCast(self.vals.?.intAt(ri) - self.lo);
+    }
+};
+
+fn makeGidSrc(t: *Table, col: u32) ?GidSrc {
+    if (col >= t.cols.len) return null;
+    if (t.valid.len > col and t.valid[col] != null) return null;
+    if (t.enc[col]) |e| {
+        if (e.ids.len < t.nrows or e.first.len == 0) return null;
+        return .{ .ids = e.ids, .n = e.first.len };
+    }
+    if (!t.data[col].isInt()) return null;
+    const st = if (col < t.stats.len) t.stats[col] else null;
+    if (st == null or st.?.len == 0) return null;
+    var lo: i64 = st.?[0].min;
+    var hi: i64 = st.?[0].max;
+    for (st.?) |b| {
+        lo = @min(lo, b.min);
+        hi = @max(hi, b.max);
+    }
+    const span = @as(u64, @bitCast(hi -% lo)) + 1;
+    if (span > (1 << 21)) return null;
+    return .{ .vals = t.data[col], .lo = lo, .n = @intCast(span) };
+}
+
+fn groupedDistinctFast(
+    t: *Table,
+    alloc: std.mem.Allocator,
+    group_cols: []const u32,
+    specs: []const AggSpec,
+    selection: Sel,
+) !?ShardedGroups {
+    if (group_cols.len == 0 or group_cols.len > 2) return null;
+    var src: [2]GidSrc = undefined;
+    var ng: usize = 1;
+    for (group_cols, 0..) |gc, gi| {
+        const gs = makeGidSrc(t, gc) orelse return null;
+        if (gs.n == 0) return null;
+        if (ng * gs.n > (1 << 24)) return null;
+        ng *= gs.n;
+        src[gi] = gs;
+    }
+    const two = group_cols.len == 2;
+    var dsi: ?usize = null;
+    for (specs, 0..) |sp, si| {
+        switch (sp.kind) {
+            .count_distinct => {
+                if (dsi != null or sp.col < 0) return null;
+                dsi = si;
+            },
+            .count_all, .count => {},
+            .sum, .avg => {
+                if (sp.col < 0) return null;
+                if (!t.data[@intCast(sp.col)].isInt()) return null;
+            },
+            .min, .max => return null,
+        }
+    }
+    const si_d = dsi orelse return null;
+    const dcol: usize = @intCast(specs[si_d].col);
+    if (dcol >= t.cols.len or !t.data[dcol].isInt()) return null;
+    if (t.valid.len > dcol and t.valid[dcol] != null) return null;
+    const n = selection.len();
+    if (n < 65_536) return null;
+    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] gdf groups={d} ng={d} n={d}\n", .{ group_cols.len, ng, n });
+    const nspec = specs.len;
+    const per = ng * nspec;
+    const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
+    const cnts = try alloc.alloc(u32, T * per);
+    defer alloc.free(cnts);
+    @memset(cnts, 0);
+    var need_sums = false;
+    for (specs) |sp| {
+        if (sp.kind == .sum or sp.kind == .avg) need_sums = true;
+    }
+    const sums = if (need_sums) try alloc.alloc(i128, T * per) else try alloc.alloc(i128, 0);
+    defer alloc.free(sums);
+    if (sums.len > 0) @memset(sums, 0);
+    const rep = try alloc.alloc(u32, ng);
+    defer alloc.free(rep);
+    @memset(rep, std.math.maxInt(u32));
+
+    const A = struct {
+        t: *Table,
+        src0: GidSrc,
+        src1: GidSrc,
+        two: bool,
+        ng1: usize,
+        specs: []const AggSpec,
+        sel: Sel,
+        start: usize,
+        end: usize,
+        cnts: []u32,
+        sums: []i128,
+        rep: []u32,
+        fn run(a: *@This()) void {
+            var i = a.start;
+            while (i < a.end) : (i += 1) {
+                const ri = a.sel.at(i);
+                const gid: usize = if (a.two) @as(usize, a.src0.at(ri)) * a.ng1 + a.src1.at(ri) else a.src0.at(ri);
+                if (a.rep[gid] == std.math.maxInt(u32)) a.rep[gid] = @intCast(ri);
+                const base = gid * a.specs.len;
+                for (a.specs, 0..) |sp, si| {
+                    switch (sp.kind) {
+                        .count_all => a.cnts[base + si] += 1,
+                        .count => {
+                            if (sp.col >= 0 and a.t.isNull(@intCast(sp.col), ri)) continue;
+                            a.cnts[base + si] += 1;
+                        },
+                        .sum, .avg => {
+                            if (sp.col < 0) continue;
+                            const ci: usize = @intCast(sp.col);
+                            if (a.t.isNull(ci, ri)) continue;
+                            if (a.sums.len > 0) a.sums[base + si] += a.t.data[ci].intAt(ri) + sp.offset;
+                            a.cnts[base + si] += 1;
+                        },
+                        .count_distinct, .min, .max => {},
+                    }
+                }
+            }
+        }
+    };
+    {
+        const ws = try alloc.alloc(A, T);
+        defer alloc.free(ws);
+        const ths = try alloc.alloc(?std.Thread, T);
+        defer alloc.free(ths);
+        const chunk = (n + T - 1) / T;
+        for (0..T) |ti| {
+            ws[ti] = .{ .t = t, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = src[1].n, .specs = specs, .sel = selection, .start = ti * chunk, .end = @min((ti + 1) * chunk, n), .cnts = cnts[ti * per .. (ti + 1) * per], .sums = if (sums.len > 0) sums[ti * per .. (ti + 1) * per] else &.{}, .rep = rep };
+            ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, A.run, .{&ws[ti]}) catch null;
+            if (ths[ti] == null) ws[ti].run();
+        }
+        for (ths) |mth| if (mth) |th| th.join();
+    }
+
+    // Distinct pass: partition rows by hash(value) so each (group,value) pair is
+    // owned by exactly one worker and needs no cross-worker merge.
+    const buckets = try alloc.alloc(usize, T + 1);
+    defer alloc.free(buckets);
+    @memset(buckets, 0);
+    {
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const v = t.data[dcol].intAt(selection.at(i));
+            buckets[(fibHash(32, v) & (T - 1)) + 1] += 1;
+        }
+        for (1..T + 1) |k| buckets[k] += buckets[k - 1];
+    }
+    const part = try alloc.alloc(u32, n);
+    defer alloc.free(part);
+    {
+        const cur = try alloc.alloc(usize, T);
+        defer alloc.free(cur);
+        @memcpy(cur, buckets[0..T]);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const ri = selection.at(i);
+            const v = t.data[dcol].intAt(ri);
+            const b: usize = @intCast(fibHash(32, v) & (T - 1));
+            part[cur[b]] = @intCast(ri);
+            cur[b] += 1;
+        }
+    }
+    const dcnts = try alloc.alloc(u64, T * ng);
+    defer alloc.free(dcnts);
+    @memset(dcnts, 0);
+    const D = struct {
+        t: *Table,
+        dcol: usize,
+        src0: GidSrc,
+        src1: GidSrc,
+        two: bool,
+        ng1: usize,
+        rows: []const u32,
+        out: []u64,
+        alloc: std.mem.Allocator,
+        fn run(d: *@This()) void {
+            const m = d.rows.len;
+            if (m == 0) return;
+            var cap: usize = 16;
+            while (cap < m * 2 + 16) cap <<= 1;
+            const keys = d.alloc.alloc(u64, cap) catch return;
+            defer d.alloc.free(keys);
+            const gids = d.alloc.alloc(u32, cap) catch return;
+            defer d.alloc.free(gids);
+            const occ = d.alloc.alloc(u64, cap / 64) catch return;
+            defer d.alloc.free(occ);
+            @memset(keys, 0);
+            @memset(occ, 0);
+            const mask = cap - 1;
+            for (d.rows) |ri| {
+                const agg = d.t.data[d.dcol];
+                const v = agg.intAt(ri);
+                const gid: u32 = if (d.two) @intCast(@as(usize, d.src0.at(ri)) * d.ng1 + d.src1.at(ri)) else @intCast(d.src0.at(ri));
+                const bits: u64 = @bitCast(v);
+                var idx: usize = @intCast(fibHash(32, v) & mask);
+                while (true) {
+                    const w = idx >> 6;
+                    const bit = @as(u64, 1) << @intCast(idx & 63);
+                    if (occ[w] & bit == 0) {
+                        occ[w] |= bit;
+                        keys[idx] = bits;
+                        gids[idx] = gid;
+                        d.out[gid] += 1;
+                        break;
+                    }
+                    if (keys[idx] == bits and gids[idx] == gid) break;
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+    };
+    {
+        const ws = try alloc.alloc(D, T);
+        defer alloc.free(ws);
+        const ths = try alloc.alloc(?std.Thread, T);
+        defer alloc.free(ths);
+        for (0..T) |ti| {
+            ws[ti] = .{ .t = t, .dcol = dcol, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = src[1].n, .rows = part[buckets[ti]..buckets[ti + 1]], .out = dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
+            ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, D.run, .{&ws[ti]}) catch null;
+            if (ths[ti] == null) ws[ti].run();
+        }
+        for (ths) |mth| if (mth) |th| th.join();
+    }
+
+    var present: usize = 0;
+    for (0..ng) |g| {
+        var any = false;
+        for (specs, 0..) |sp, si| {
+            if (sp.kind == .count_distinct) {
+                var dc: u64 = 0;
+                for (0..T) |ti| dc += dcnts[ti * ng + g];
+                if (dc > 0) any = true;
+            } else {
+                for (0..T) |ti| {
+                    if (cnts[ti * per + g * nspec + si] > 0) any = true;
+                }
+            }
+        }
+        if (any) present += 1;
+    }
+    const groups = try alloc.alloc(Group, present);
+    errdefer alloc.free(groups);
+    const accs = try alloc.alloc(Acc, present * nspec);
+    errdefer alloc.free(accs);
+    var gp: usize = 0;
+    for (0..ng) |g| {
+        var any = false;
+        for (specs, 0..) |sp, si| {
+            if (sp.kind == .count_distinct) {
+                var dc: u64 = 0;
+                for (0..T) |ti| dc += dcnts[ti * ng + g];
+                if (dc > 0) any = true;
+            } else {
+                for (0..T) |ti| {
+                    if (cnts[ti * per + g * nspec + si] > 0) any = true;
+                }
+            }
+        }
+        if (!any) continue;
+        const first_row: u32 = if (rep[g] != std.math.maxInt(u32)) rep[g] else 0;
+        groups[gp] = .{ .first = first_row, .acc_off = gp * nspec };
+        for (specs, 0..) |sp, si| {
+            const k = g * nspec + si;
+            var sn: i64 = 0;
+            var ss: i128 = 0;
+            for (0..T) |ti| {
+                sn += @as(i64, cnts[ti * per + k]);
+                if (sums.len > 0) ss += sums[ti * per + k];
+            }
+            var acc = Acc{};
+            switch (sp.kind) {
+                .count_all, .count => acc.n = sn,
+                .sum => {
+                    acc.isum = ss;
+                    acc.n = 1;
+                },
+                .avg => {
+                    acc.isum = ss;
+                    acc.n = sn;
+                },
+                .count_distinct => {
+                    var dc: u64 = 0;
+                    for (0..T) |ti| dc += dcnts[ti * ng + g];
+                    acc.n = @intCast(dc);
+                },
+                .min, .max => {},
+            }
+            accs[gp * nspec + si] = acc;
+        }
+        gp += 1;
+    }
+    return .{ .groups = groups, .accs = accs };
+}
+
+fn sortedGroupedDistinct( t: *Table, alloc: std.mem.Allocator, group_cols: []const u32, specs: []const AggSpec,
 selection: Sel, s: *Scratch, ) !?ShardedGroups { if (group_cols.len == 0 or group_cols.len > 2) return null; for (group_cols) |gc| { if (t.valid.len > gc and t.valid[gc] != null) return null;
 } const ids_a: []const u32 = t.groupKeyIds(group_cols[0]) orelse return null; const ndv_a = t.enc[group_cols[0]].?.first.len; if (ndv_a == 0) return null; var ids_b: []const u32 = &.{};
 var ng_b: usize = 0; var two = false; if (group_cols.len == 2) { two = true; ids_b = t.groupKeyIds(group_cols[1]) orelse return null; ng_b = t.enc[group_cols[1]].?.first.len; if (ng_b == 0) return null;
@@ -1253,7 +2122,7 @@ switch (sp.kind) { .count_distinct => { if (dsi != null) return null; dsi = si; 
 if (t.valid.len > ci and t.valid[ci] != null) return null; }, .min, .max => return null, } } const dist_si = dsi orelse return null; const dcol: usize = @intCast(specs[dist_si].col);
 if (t.valid.len > dcol and t.valid[dcol] != null) return null; const uids: []const u32 = t.groupKeyIds(dcol) orelse return null; const D = t.enc[dcol].?.first.len; if (D == 0) return null;
 const ib0 = std.math.log2_int_ceil(usize, D); const gb0 = std.math.log2_int_ceil(usize, ng); if (ib0 > 31 or gb0 + ib0 > 63) return null; const n = selection.len(); if (n < 65_536) return null;
-const T0 = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); var T: usize = 1; while (T * 2 <= T0) T *= 2; const ib: u6 = @intCast(ib0); const nspec = specs.len; const keys_scr = s.alloc(u64, n);
+const T0 = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); var T: usize = 1; while (T * 2 <= T0) T *= 2; const ib: u6 = @intCast(ib0); const nspec = specs.len; const keys_scr = s.alloc(u64, n);
 const keys = keys_scr orelse try alloc.alloc(u64, n); defer if (keys_scr == null) alloc.free(keys); const tmp_scr = s.alloc(u64, n); const tmp = tmp_scr orelse (std.heap.page_allocator.alloc(u64, n) catch return null);
 defer if (tmp_scr == null) std.heap.page_allocator.free(tmp); const firsts_t = try alloc.alloc(u32, T * ng); defer alloc.free(firsts_t); @memset(firsts_t, std.math.maxInt(u32)); const cnts = try alloc.alloc(u32, T * ng); defer alloc.free(cnts);
 @memset(cnts, 0); const ns = try alloc.alloc(i64, T * ng * nspec); defer alloc.free(ns); @memset(ns, 0); const sums = try alloc.alloc(i128, T * ng * nspec); defer alloc.free(sums);
@@ -1262,13 +2131,13 @@ sel: Sel, start: usize, end: usize, keys: []u64, firsts: []u32, ns: []i64, sums:
 const gid: usize = if (self.two) @as(usize, self.ids_a[ri]) * self.ng_b + self.ids_b[ri] else self.ids_a[ri]; if (self.firsts[gid] == std.math.maxInt(u32)) self.firsts[gid] = @intCast(ri);
 self.keys[i] = (@as(u64, gid) << self.ib) | @as(u64, self.uids[ri]); for (self.specs, 0..) |sp, si| { switch (sp.kind) { .count_all, .count => self.ns[gid * self.specs.len + si] += 1,
 .sum, .avg => { self.sums[gid * self.specs.len + si] += self.t.data[@intCast(sp.col)].intAt(ri) + sp.offset; self.ns[gid * self.specs.len + si] += 1; }, .count_distinct, .min, .max => {},
-} } } } }; var aw: [8]A = undefined; var at: [8]?std.Thread = undefined; for (0..T) |ti| { const s0 = ti * chunk; const e0 = @min(s0 + chunk, n); aw[ti] = .{ .t = t, .ids_a = ids_a,
+} } } } }; var aw: [16]A = undefined; var at: [16]?std.Thread = undefined; for (0..T) |ti| { const s0 = ti * chunk; const e0 = @min(s0 + chunk, n); aw[ti] = .{ .t = t, .ids_a = ids_a,
 .ids_b = ids_b, .ng_b = ng_b, .two = two, .uids = uids, .ib = ib, .specs = specs, .sel = selection, .start = s0, .end = e0, .keys = keys, .firsts = firsts_t[ti * ng .. (ti + 1) * ng],
 .ns = ns[ti * ng * nspec .. (ti + 1) * ng * nspec], .sums = sums[ti * ng * nspec .. (ti + 1) * ng * nspec], }; at[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, A.run, .{&aw[ti]}) catch null;
 if (at[ti] == null) aw[ti].run(); } for (0..T) |ti| if (at[ti]) |th| th.join(); const B = struct { keys: []u64, tmp: []u64, ib: u6, bits: usize, rs: usize, re: usize, uniq: usize = 0,
 fn run(self: *@This()) void { if (self.re <= self.rs) return; radixSortInto(13, self.keys[self.rs..self.re], self.tmp[self.rs..self.re], self.bits); var w = self.rs; var prev: u64 = 0;
-var i = self.rs; while (i < self.re) : (i += 1) { const k = self.keys[i]; if (i == self.rs or k != prev) { self.keys[w] = k; w += 1; prev = k; } } self.uniq = w - self.rs; } }; var bw: [8]B = undefined;
-var bt: [8]?std.Thread = undefined; for (0..T) |ti| { bw[ti] = .{ .keys = keys, .tmp = tmp, .ib = ib, .bits = gb0 + ib0, .rs = ti * chunk, .re = @min((ti + 1) * chunk, n), }; bt[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, B.run, .{&bw[ti]}) catch null;
+var i = self.rs; while (i < self.re) : (i += 1) { const k = self.keys[i]; if (i == self.rs or k != prev) { self.keys[w] = k; w += 1; prev = k; } } self.uniq = w - self.rs; } }; var bw: [16]B = undefined;
+var bt: [16]?std.Thread = undefined; for (0..T) |ti| { bw[ti] = .{ .keys = keys, .tmp = tmp, .ib = ib, .bits = gb0 + ib0, .rs = ti * chunk, .re = @min((ti + 1) * chunk, n), }; bt[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, B.run, .{&bw[ti]}) catch null;
 if (bt[ti] == null) bw[ti].run(); } for (0..T) |ti| if (bt[ti]) |th| th.join(); var u_total: usize = 0; for (0..T) |ti| { const u = bw[ti].uniq; if (u == 0) continue; const src = bw[ti].rs;
 if (u_total != src) @memmove(keys[u_total .. u_total + u], keys[src .. src + u]); u_total += u; } if (u_total > 0) { radixSortInto(13, keys[0..u_total], tmp[0..u_total], gb0 + ib0);
 var prev: u64 = 0; for (0..u_total) |i| { const k = keys[i]; if (i == 0 or k != prev) { cnts[@intCast(k >> ib)] += 1; prev = k; } } } var present: usize = 0; for (0..ng) |g| { var best: u32 = std.math.maxInt(u32);
@@ -1287,14 +2156,14 @@ if (distinct_col == null) distinct_col = ci; }, .count_all, .count => {}, .sum, 
 const ng: usize = if (two) ndv * ng_b else ndv; var firsts_buf: ?[]u32 = null; defer if (firsts_buf) |b| alloc.free(b); const need_firsts = two or selection.list != null; if (need_firsts) {
 const fb = try alloc.alloc(u32, ng); @memset(fb, std.math.maxInt(u32)); var bi: usize = 0; while (bi < n) : (bi += 1) { const ri = selection.at(bi); const gid: usize = if (two) @as(usize, ids_a[ri]) * ng_b + ids_b[ri]
 else ids_a[ri]; if (fb[gid] == std.math.maxInt(u32)) fb[gid] = @intCast(ri); } firsts_buf = fb; } const firsts: []const u32 = if (need_firsts) firsts_buf.? else gen.first; prof("gd:minmax");
-var i: usize = 0; const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); if (t.enc[dcol]) |e| { const words = (e.first.len + 63) / 64; const budget = 48 << 20; if (words > 0 and ng * words * 8 <= budget) {
+var i: usize = 0; const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); if (t.enc[dcol]) |e| { const words = (e.first.len + 63) / 64; const budget = 48 << 20; if (words > 0 and ng * words * 8 <= budget) {
 const bm = try alloc.alloc(u64, ng * words); defer alloc.free(bm); @memset(bm, 0); const per2 = ng * specs.len; const nsv2 = try alloc.alloc(i64, T * per2); defer alloc.free(nsv2);
 const sums2 = try alloc.alloc(i128, T * per2); defer alloc.free(sums2); @memset(nsv2, 0); @memset(sums2, 0); const BW = struct { t: *Table, ids_a: []const u32, ids_b: []const u32,
 ng_b: usize, two: bool, ids: []const u32, specs: []const AggSpec, words: usize, bm: []u64, ns: []i64, sums: []i128, start: usize, end: usize, sel: Sel, fn run(self: *@This()) void {
 const ns = self.specs.len; var bi = self.start; while (bi < self.end) : (bi += 1) { const ri = self.sel.at(bi); const gid: usize = if (self.two) @as(usize, self.ids_a[ri]) * self.ng_b + self.ids_b[ri]
 else self.ids_a[ri]; for (self.specs, 0..) |sp, si| { switch (sp.kind) { .count_all, .count => self.ns[gid * ns + si] += 1, .sum, .avg => { self.sums[gid * ns + si] += self.t.data[@intCast(sp.col)].intAt(ri) + sp.offset;
 self.ns[gid * ns + si] += 1; }, .count_distinct => { const id: u64 = @intCast(self.ids[ri]); const slot = gid * self.words + @as(usize, @intCast(id >> 6)); _ = @atomicRmw(u64, &self.bm[slot], .Or, @as(u64, 1) << @intCast(id & 63), .monotonic);
-}, .min, .max => {}, } } } } }; var bw: [8]BW = undefined; var bt: [8]?std.Thread = undefined; const chunk2 = (n + T - 1) / T; for (0..T) |ti| { const s0 = ti * chunk2; const e0 = @min(s0 + chunk2, n);
+}, .min, .max => {}, } } } } }; var bw: [16]BW = undefined; var bt: [16]?std.Thread = undefined; const chunk2 = (n + T - 1) / T; for (0..T) |ti| { const s0 = ti * chunk2; const e0 = @min(s0 + chunk2, n);
 bw[ti] = .{ .t = t, .ids_a = ids_a, .ids_b = ids_b, .ng_b = ng_b, .two = two, .ids = e.ids, .specs = specs, .words = words, .bm = bm, .ns = nsv2[ti * per2 .. (ti + 1) * per2], .sums = sums2[ti * per2 .. (ti + 1) * per2], .start = s0, .end = e0, .sel = selection };
 bt[ti] = null; bt[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, BW.run, .{&bw[ti]}) catch null; if (bt[ti] == null and s0 < e0) BW.run(&bw[ti]); if (bt[ti] == null and s0 < e0) bw[ti].run();
 } for (0..T) |ti| if (bt[ti]) |th| th.join(); const groups2 = try alloc.alloc(Group, ng); const accs2 = try alloc.alloc(Acc, ng * specs.len); for (0..ng) |g| { groups2[g] = .{ .first = firsts[g], .acc_off = g  * specs.len };
@@ -1329,11 +2198,11 @@ break; } if (cur == key) break; idx = (idx + 1) & mask; } } }, .min, .max => {},
 self.failed = true; return; }; @memset(np, 0xFFFF_FFFF_FFFF_FFFF); const nmask = ncap - 1; for (pairs) |k| { if (k == 0xFFFF_FFFF_FFFF_FFFF) continue; var j: usize = @intCast(fibHash(32, @intCast(@as(u32, @truncate(k)))) & nmask);
 while (np[j] != 0xFFFF_FFFF_FFFF_FFFF) j = (j + 1) & nmask; np[j] = k; } if (self.pairs_owned) |old| std.heap.page_allocator.free(old); self.pairs_owned = np; pairs = np; mask = nmask;
 } rbi = bend; } } } }; const nspec = specs.len; prof("gd:dedupe"); const per = ng * nspec; const distinct = try alloc.alloc(i64, T * per); defer alloc.free(distinct); const sums = try alloc.alloc(i128, T * per); defer alloc.free(sums);
-const nsv = try alloc.alloc(i64, T * per); defer alloc.free(nsv); @memset(distinct, 0); @memset(sums, 0); @memset(nsv, 0); var per_worker: [8]usize = @splat(0); for (cnt, 0..) |c, b| per_worker[b % T] += c;
-var pair_tables: [8][]u64 = undefined; var pair_owned: [8]bool = .{ false, false, false, false, false, false, false, false }; defer for (0..T) |ti| { if (pair_owned[ti]) alloc.free(pair_tables[ti]);
+const nsv = try alloc.alloc(i64, T * per); defer alloc.free(nsv); @memset(distinct, 0); @memset(sums, 0); @memset(nsv, 0); var per_worker: [16]usize = @splat(0); for (cnt, 0..) |c, b| per_worker[b % T] += c;
+var pair_tables: [16][]u64 = undefined; var pair_owned: [16]bool = @splat(false); defer for (0..T) |ti| { if (pair_owned[ti]) alloc.free(pair_tables[ti]);
 }; for (0..T) |ti| { const m = per_worker[ti]; var cap: usize = 16; while (cap < m + m / 2 + 16) cap <<= 1; if (std.c.getenv("ZHDB_GD_SMALL") != null) { var small: usize = 1024; while (small < cap and small < (1 << 15)) small <<= 1; cap = small;
 } if (s.alloc(u64, cap)) |slice| { pair_tables[ti] = slice; } else { pair_tables[ti] = try alloc.alloc(u64, cap); pair_owned[ti] = true; } } var workers = try alloc.alloc(W, T); defer alloc.free(workers);
-var threads: [8]?std.Thread = undefined; for (0..T) |ti| { workers[ti] = .{ .t = t, .order = order, .capb = capb, .cnt = &cnt, .worker = ti, .nworkers = T, .ids_a = ids_a, .ids_b = ids_b,
+var threads: [16]?std.Thread = undefined; for (0..T) |ti| { workers[ti] = .{ .t = t, .order = order, .capb = capb, .cnt = &cnt, .worker = ti, .nworkers = T, .ids_a = ids_a, .ids_b = ids_b,
 .ng_b = ng_b, .two = two, .dcol = dcol, .dv = dv, .specs = specs, .ng = ng, .distinct = distinct[ti * per .. (ti + 1) * per], .sums = sums[ti * per .. (ti + 1) * per], .ns = nsv[ti * per .. (ti + 1) * per],
 .pairs = pair_tables[ti], }; threads[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[ti]}) catch null; if (threads[ti] == null) workers[ti].run(); } for (0..T) |ti| if (threads[ti]) |th| th.join();
 defer for (0..T) |ti| if (workers[ti].pairs_owned) |buf| std.heap.page_allocator.free(buf); for (0..T) |ti| if (workers[ti].failed) return null; const groups = try alloc.alloc(Group, ng);
@@ -1346,7 +2215,7 @@ if (firsts[g] == std.math.maxInt(u32)) continue; gsel[k] = .{ .first = firsts[g]
 var uniques = std.ArrayList(AggSpec).empty; defer uniques.deinit(alloc); const uid = try alloc.alloc(i32, specs.len); for (specs, 0..) |spec, si| { uid[si] = -1; if ((spec.kind == .sum or spec.kind == .avg) and spec.col >= 0) {
 var found: i32 = -1; for (uniques.items, 0..) |u, ui| { if (u.kind == spec.kind and u.col == spec.col) { found = @intCast(ui); break; } } if (found < 0) { found = @intCast(uniques.items.len);
 try uniques.append(alloc, .{ .kind = spec.kind, .col = spec.col, .offset = 0 }); } uid[si] = found; } else { uid[si] = @intCast(uniques.items.len); try uniques.append(alloc, spec);
-} } const uspecs = uniques.items; const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); const chunk = (selection.len() + nthreads - 1) / nthreads; var arenas = try alloc.alloc(std.heap.ArenaAllocator, nthreads);
+} } const uspecs = uniques.items; const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); const chunk = (selection.len() + nthreads - 1) / nthreads; var arenas = try alloc.alloc(std.heap.ArenaAllocator, nthreads);
 defer alloc.free(arenas); var locals = try alloc.alloc([]Acc, nthreads); defer alloc.free(locals); var threads = try alloc.alloc(?std.Thread, nthreads); defer alloc.free(threads);
 const Worker = struct { t: *Table, specs: []const AggSpec, sel: Sel, start: usize, end: usize, accs: []Acc, alloc: std.mem.Allocator, err: bool = false, pre: ?[]?i64, fn run(self: *@This()) void {
 var ri_i = self.start; while (ri_i < self.end) : (ri_i += 1) { const ri = self.sel.at(ri_i); for (self.specs, 0..) |spec, si| { if (self.pre) |pv| { if (pv[si] != null) continue; }
@@ -1430,7 +2299,7 @@ var has_expr_key = false; for (group_cols) |gc| { if (gc == no_col) has_expr_key
 const keys_owned = try alloc.alloc(KeySrc, group_keys.len); @memcpy(keys_owned, group_keys);
 for (keys_owned) |*kk| { if (kk.ids == null and kk.raw == null) { if (kk.narrow) |nd| { const arr = try alloc.alloc(i64, t.nrows); var ri: usize = 0;
 while (ri < t.nrows) : (ri += 1) arr[ri] = nd.intAt(ri); kk.raw = arr.ptr; } } }
-const lkeys = keys_owned; const T: usize = 8; const k0 = lkeys[0]; if (k0.ids == null and k0.raw == null and k0.narrow == null) return null;
+const lkeys = keys_owned; const T: usize = 16; const k0 = lkeys[0]; if (k0.ids == null and k0.raw == null and k0.narrow == null) return null;
 const k1 = if (kc > 1) lkeys[1] else k0; if (kc > 1 and k1.ids == null and k1.raw == null and k1.narrow == null) return null; const k2 = if (kc > 2) lkeys[2] else k0; if (kc > 2 and k2.ids == null and k2.raw == null and k2.narrow == null) return null;
 const all_raw = k0.raw != null and (kc < 2 or k1.raw != null) and (kc < 3 or k2.raw != null); const all_ids = k0.ids != null and (kc < 2 or k1.ids != null) and (kc < 3 or k2.ids != null);
 const collapse = kc == 2 and all_ids and std.c.getenv("ZHDB_NO_COLLAPSE") == null; const pack_hi_skewed = collapse and maxIdCount(t, group_cols[0]) >= maxIdCount(t, group_cols[1]);
@@ -1455,8 +2324,8 @@ ga_all = sa.?; gb_all = sb.?; gc_all = sc.?; gs_all = sg; for (0..nb) |ti| { off
 defer if (bkt_reuse == null) alloc.free(bkt); { const HW = struct { a: KeySrc, b: KeySrc, c: KeySrc, kc: usize, sel: Sel, counts: []usize, nb: usize, bkt: []u8, start: usize, end: usize,
 fn run(self: *@This()) void { const m = struct { fn mix1(x: i64) u64 { const cc: u64 = 0x9E3779B97F4A7C15; const h = @as(u64, @bitCast(x)) *% cc; return h ^ (h >> 29); } }.mix1; var local: [64]usize = @splat(0);
 const mask = self.nb - 1; var i = self.start; while (i < self.end) : (i += 1) { const ri = self.sel.at(i); var h = m(self.a.at(ri)); if (self.kc > 1) h ^= m(self.b.at(ri)); if (self.kc > 2) h ^= m(self.c.at(ri)); _ = &h;
-const b = @as(usize, @intCast(h & mask)); local[b] += 1; self.bkt[i] = @intCast(b); } for (0..self.nb) |k| self.counts[k] += local[k]; } }; const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8);
-const chunk = (n + nthreads - 1) / nthreads; var hw: [8]HW = undefined; var ht: [8]?std.Thread = undefined; for (0..nthreads) |i| { const s0 = i * chunk; const e0 = @min(s0 + chunk, n);
+const b = @as(usize, @intCast(h & mask)); local[b] += 1; self.bkt[i] = @intCast(b); } for (0..self.nb) |k| self.counts[k] += local[k]; } }; const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
+const chunk = (n + nthreads - 1) / nthreads; var hw: [16]HW = undefined; var ht: [16]?std.Thread = undefined; for (0..nthreads) |i| { const s0 = i * chunk; const e0 = @min(s0 + chunk, n);
 hw[i] = .{ .a = k0, .b = k1, .c = k2, .kc = kc, .sel = rows_sel, .counts = counts[1..], .nb = nb, .bkt = bkt, .start = s0, .end = e0 }; ht[i] = null; if (s0 < e0) ht[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, HW.run, .{&hw[i]}) catch null;
 if (ht[i] == null and s0 < e0) hw[i].run(); } for (0..nthreads) |i| if (ht[i]) |th| th.join(); } for (1..nb + 1) |i| counts[i] += counts[i - 1]; for (0..nb) |ti| { offs[ti] = counts[ti]; sizes[ti] = counts[ti + 1] - counts[ti];
 } order = try alloc.alloc(u32, n); own[0] = true; const ga_reuse = s.alloc(i64, n); ga_all = ga_reuse orelse blk: { own[1] = true; break :blk try alloc.alloc(i64, n); }; if (kc > 1 and !collapse) {
@@ -1507,7 +2376,7 @@ const ri = rows_sel.at(vi); var same = true; for (group_cols) |gc| { const a = c
 } } if (same) tally += 1; } const want = accs[ci].n; std.debug.print("[verify] top group: emitted={d} actual={d} gcols={d}{s}\n", .{ want, tally, group_cols.len, if (tally == want) "" else "  <<< MISMATCH" });
 } } return .{ .groups = g, .accs = accs }; } const ShardedGroups = struct { groups: []Group, accs: []Acc, fn deinit(self: *ShardedGroups, alloc: std.mem.Allocator) void { alloc.free(self.groups); alloc.free(self.accs);
 } }; fn denseShardedAggregate( t: *Table, alloc: std.mem.Allocator, specs: []const AggSpec, ci: u32, selection: Sel, ) !ShardedGroups { const enc = t.enc[ci].?; const ndv = enc.first.len;
-const ids = enc.ids; var nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); while (nthreads > 2 and @as(u64, nthreads) * ndv * 4 > 512 * 1024 * 1024) nthreads -= 1; const n = selection.len();
+const ids = enc.ids; var nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); while (nthreads > 2 and @as(u64, nthreads) * ndv * 4 > 512 * 1024 * 1024) nthreads -= 1; const n = selection.len();
 var counts = try alloc.alloc(usize, nthreads + 1); defer alloc.free(counts); @memset(counts, 0); for (0..n) |i| counts[(ids[selection.at(i)] & @as(u32, @intCast(nthreads - 1))) + 1] += 1;
 var i: usize = 0; while (i < nthreads) : (i += 1) counts[i + 1] += counts[i]; const order = try alloc.alloc(u32, n); defer alloc.free(order); var cursor = try alloc.alloc(usize, nthreads); defer alloc.free(cursor);
 @memcpy(cursor, counts[0..nthreads]); for (0..n) |k| { const ri = selection.at(k); const b = ids[ri] & @as(u32, @intCast(nthreads - 1)); order[cursor[b]] = ri; cursor[b] += 1; } var lens: [16]?[]i64 = @splat(null);
@@ -1529,7 +2398,7 @@ if (w.okay) total_groups += w.groups.items.len; } const groups = try alloc.alloc
 for (workers) |*w| { if (!w.okay) continue; for (w.groups.items) |g| { const newoff = gpos * specs.len; @memcpy(accs[newoff .. newoff + specs.len], w.accs.items[g.acc_off .. g.acc_off + specs.len]);
 groups[gpos] = .{ .first = g.first, .acc_off = newoff }; gpos += 1; } } for (0..nthreads) |ti| { workers[ti].groups.deinit(arenas[ti].allocator()); workers[ti].accs.deinit(arenas[ti].allocator()); arenas[ti].deinit();
 } return .{ .groups = groups, .accs = accs }; } fn shardedAggregate( t: *Table, alloc: std.mem.Allocator, specs: []const AggSpec, group_cols: []const u32, selection: Sel, ) !ShardedGroups {
-const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 8); const hashes = try alloc.alloc(u32, selection.len()); defer alloc.free(hashes); const ht = GroupTable.initEmpty(t, alloc, @constCast(group_cols));
+const nthreads = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); const hashes = try alloc.alloc(u32, selection.len()); defer alloc.free(hashes); const ht = GroupTable.initEmpty(t, alloc, @constCast(group_cols));
 for (0..selection.len()) |i| hashes[i] = @truncate(ht.hashRow(selection.at(i))); var counts = try alloc.alloc(usize, nthreads + 1); defer alloc.free(counts); @memset(counts, 0); for (hashes) |h| counts[(@as(usize, h) & (nthreads - 1)) + 1] += 1;
 var i: usize = 0; while (i < nthreads) : (i += 1) counts[i + 1] += counts[i]; const order = try alloc.alloc(u32, selection.len()); defer alloc.free(order); var cursor = try alloc.alloc(usize, nthreads); defer alloc.free(cursor);
 @memcpy(cursor, counts[0..nthreads]); for (0..selection.len()) |ri_i| { const ri = selection.at(ri_i); const b = @as(usize, hashes[ri_i]) & (nthreads - 1); order[cursor[b]] = ri; cursor[b] += 1;
@@ -1653,7 +2522,7 @@ if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] jit gate: full_
 if (sharded == null and group_cols.items.len >= 1 and sel.order_by.len == 0 and sel.having == null and sel.limit != null and selection.len() >= 65_536) { const k0 = exprUsize(t, sel.limit.?) + (if (sel.offset) |o| exprUsize(t, o) else 0);
 if (try earlyPickGroups(alloc, group_keys.items, specs, selection, k0)) |sg| { sharded = sg; } } if (sharded == null and group_cols.items.len == 1 and group_cols.items[0] != no_col and selection.len() >= 16_384) {
 if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| { sharded = sg; } } var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
-} if (sharded == null and !has_distinct_spec and group_cols.items.len == 1 and group_cols.items[0] < t.enc.len and t.enc[group_cols.items[0]] != null and t.enc[group_cols.items[0]].?.first.len > 0 and selection.len() >= 200_000)
+} if (sharded == null and has_distinct_spec and std.c.getenv("ZHDB_NO_GDF") == null and !has_expr_key and group_cols.items.len >= 1 and group_cols.items.len <= 2 and selection.len() >= 65_536) { if (try groupedDistinctFast(t, alloc, group_cols.items, specs, selection)) |sg| { sharded = sg; } } if (sharded == null and !has_distinct_spec and group_cols.items.len == 1 and group_cols.items[0] < t.enc.len and t.enc[group_cols.items[0]] != null and t.enc[group_cols.items[0]].?.first.len > 0 and selection.len() >= 200_000)
 { sharded = try denseShardedAggregate(t, alloc, specs, group_cols.items[0], selection); } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and
 selection.len() >= 65_536 and specs.len > 0 and std.c.getenv("ZHDB_NO_SORTD") == null) { if (try sortedGroupedDistinct(t, alloc, group_cols.items, specs, selection, s)) |sg| { sharded = sg;
 } } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and selection.len() >= 16_384 and specs.len > 0) { if (try groupedDistinctAgg(t, alloc, group_cols.items, specs, selection, s)) |sg| {

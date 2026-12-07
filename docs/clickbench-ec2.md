@@ -731,6 +731,33 @@ WatchID/UserID, so the unique-key rewrite and distinct cardinalities differ
 from a real 50M. Use it to validate the loader/mmap/lazy paths locally, not
 for final query numbers.
 
+## 50M fused loader and lean serve (Dec 2026)
+
+ZHDB_FUSED_LOAD=1 zhdb copy hits50m.tsv out.zdb parses the TSV once, encodes
+numeric blocks while parsing, interns strings into the sharded dictionary, and
+writes a v10 snapshot with chunked, parallel-deflated dictionaries. It never
+builds a full Table.
+
+Measured on c8g.4xlarge (16 vCPU, 30 GiB), 50M rows / 25 cols, warm page cache:
+
+    load  19.4 s, peak 8.2 GB, snapshot 4,254,882,420 B
+    (DuckDB 29.7 s / 9.39 GB / 5,304,496,128 B)
+    (Rayforce 6.44 GB on disk)
+
+Serve decodes the v10 snapshot into narrow int columns, reuses the string
+dictionary ids for encodings, and drops consumed snapshot pages with
+MADV_DONTNEED while decoding (peak 11.7 GB with the whole table resident).
+
+43-query wire measurement (3 copies in one psql session, per-query min):
+
+    total 16.6 s
+    q31 1916  q32 1794  q29 553  q27 1526
+    q17 924   q33 1915  q16 714  q14 477
+
+Rayforce reports 0.001 ms for COUNT(*), 0.8 ms for q25/q26/q27 and 0.42 ms for
+a filtered 6.7M-row group-by, so its 3.6 s total is not directly comparable
+without checking whether those plans are cached or incorrect.
+
 ## Verdict
 ## Verdict
 ## Verdict
