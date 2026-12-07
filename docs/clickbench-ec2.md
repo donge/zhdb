@@ -750,9 +750,12 @@ MADV_DONTNEED while decoding (peak 11.7 GB with the whole table resident).
 
 43-query wire measurement (3 copies in one psql session, per-query min):
 
-    total 16.6 s
-    q31 1916  q32 1794  q29 553  q27 1526
-    q17 924   q33 1915  q16 714  q14 477
+    total 15.1 s
+    q33 1917  q32 1736  q31 1735  q17 916
+    q16 725   q36 577   q27 556   q14 476
+
+The single-key fast aggregation also fixes a correctness bug in the old
+two-pass group kernel (q27 dropped groups: 5 instead of 12 at 10M rows).
 
 Rayforce reports 0.001 ms for COUNT(*), 0.8 ms for q25/q26/q27 and 0.42 ms for
 a filtered 6.7M-row group-by, so its 3.6 s total is not directly comparable
