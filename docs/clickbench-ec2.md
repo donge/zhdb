@@ -898,6 +898,41 @@ radix-partitioned, cache-sized group table (each fast-agg shard is ~40 MB and
 misses L3), a sorted-order fast path for EventTime, and a column-summary
 shortcut for the SUM(ResolutionWidth + k) family.
 
+### Shard-count experiment and warm-vs-suite split
+
+The counting phase had a data race: all counting threads added their local
+bucket counts into one shared slice.  It is now one counts row per thread,
+combined after the join (commit 36be54e).
+
+A two-level experiment partitioned the global hash space into 128 buckets
+processed in eight waves of 16 threads (hash table covers ~780k rows instead
+of 6.25M), warm at 100M:
+
+    shards  q31     q32     q33     q34     q35
+    16      341 ms  378 ms  1948 ms 1083 ms 685 ms
+    128     363 ms  449 ms  2878 ms 1083 ms 697 ms
+
+Cache-sized sharding does not help: the cost is dominated by random writes
+into the per-group output arrays, not by the slot table, and the extra waves
+add overhead.  The shard count stays one per thread; ZHDB_AGG_SHARDS remains
+as a tuning knob.
+
+The same group-bys are much faster warm than in the 129-query suite:
+
+    q31  341 ms warm   2004 ms in the suite
+    q32  378 ms warm   1425 ms in the suite
+    q33 1948 ms warm   1822 ms in the suite
+    q34 1083 ms warm   1045 ms in the suite
+    q27  144 ms warm   1131 ms in the suite
+
+The filtered queries in the suite pay for re-faulting the file-backed mmap
+after each per-query page drop; the 16 GB writeback is still draining while
+the suite runs, so those faults reach EBS.  A full 129-query run of the
+current HEAD on the 500 GB test volume measured 22.15 s / 13.3 GB, versus
+19.589 s / 16.97 GB on the fresh 100 GB spot volume, so the instance's page
+cache state moves the total by ~13%.  Warm compute is ~2x Rayforce on
+int-key group-bys and 7-10x on URL/Title group-bys (Rayforce 110 ms for q34).
+
 ## Verdict
 ## Verdict
 ## Verdict
