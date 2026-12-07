@@ -101,7 +101,7 @@ pub fn main(init: std.process.Init) !void {
                         guard_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, PageGuard.run, .{&guard_obj}) catch null;
                     }
                 }
-                try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp);
+                try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp, serve_mm);
                 guard_stop.store(true, .release);
                 if (guard_thread) |th| {
                     th.join();
@@ -116,7 +116,7 @@ pub fn main(init: std.process.Init) !void {
                     mem_budget / (1024 * 1024),
                 });
             } else {
-                try loadSnapshot(&engine, io, gpa, dp);
+                try loadSnapshot(&engine, io, gpa, dp, null);
             }
         } else if (load_path) |lp| try loadFile(&engine, io, gpa, lp);
         if (wal_path) |wp| {
@@ -206,7 +206,7 @@ pub fn main(init: std.process.Init) !void {
         var eng = engine_mod.Engine.init(engine_gpa);
         eng.io = io;
         defer eng.deinit();
-        try loadSnapshot(&eng, io, gpa, path);
+        try loadSnapshot(&eng, io, gpa, path, null);
         const t = eng.columnarTable("hits") orelse return error.TableNotFound;
         const ci = t.find("WatchID") orelse return error.UnknownColumn;
         const n = t.nrows;
@@ -380,7 +380,7 @@ pub fn main(init: std.process.Init) !void {
                 try benchFileLazy(&db, io, gpa, path.?, repeat);
                 return;
             }
-            try loadSnapshot(&engine, io, gpa, dp);
+            try loadSnapshot(&engine, io, gpa, dp, null);
         } else if (load_path) |lp| {
             if (std.c.getenv("ZHDB_COL_LOAD") != null) {
                 try loadFileColumnar(&engine, io, gpa, lp);
@@ -825,7 +825,7 @@ pub fn main(init: std.process.Init) !void {
                 var eng = engine_mod.Engine.init(engine_gpa);
                 eng.io = io;
                 defer eng.deinit();
-                try loadSnapshot(&eng, io, gpa, path);
+                try loadSnapshot(&eng, io, gpa, path, null);
                 const res = try eng.exec(a2, stmt);
                 var fmt = std.heap.ArenaAllocator.init(gpa);
                 defer fmt.deinit();
@@ -1300,13 +1300,19 @@ fn saveSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
     std.debug.print("snapshot wrote in {d:.3} s\n", .{@as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - enc_t1)) / 1e9});
     std.debug.print("snapshot {s}: {d} rows, {d} cols, {d} bytes\n", .{ path, t.nrows, t.cols.len, buf.items.len });
 }
-fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+fn dropMmapPages(ctx: ?*anyopaque) void {
+    const m: *mmap_alloc.MmapAlloc = @ptrCast(@alignCast(ctx.?));
+    const ptr: [*]align(std.heap.page_size_min) u8 = m.map.ptr;
+    std.posix.madvise(ptr, m.map.len, std.posix.MADV.DONTNEED) catch {};
+}
+
+fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, page_ctx: ?*anyopaque) !void {
     const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     const fsize: usize = @intCast((try file.stat(io)).size);
     const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     file.close(io);
-    const t = try columnar_mod.Table.loadBytes(gpa, bytes);
+    const t = if (comptime builtin.os.tag == .linux) try columnar_mod.Table.loadBytesDroppingCb(gpa, bytes, page_ctx, if (page_ctx != null) dropMmapPages else null) else try columnar_mod.Table.loadBytes(gpa, bytes);
     t.narrowIntColumns() catch {};
     {
         const dpath = try std.fmt.allocPrint(gpa, "{s}.delta", .{path});
@@ -3066,7 +3072,7 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
         };
         defer if (use_own) own.deinit();
         if (use_own) {
-            loadSnapshot(eng, ctx.io, ctx.gpa, ctx.paths[i]) catch |e| {
+            loadSnapshot(eng, ctx.io, ctx.gpa, ctx.paths[i], null) catch |e| {
                 ctx.fail(e);
                 return;
             };
@@ -3474,7 +3480,7 @@ fn engineLoadWorker(ctx: *EngineLoadCtx) void {
         };
         ep.* = engine_mod.Engine.init(ctx.gpa);
         ep.io = ctx.io;
-        loadSnapshot(ep, ctx.io, ctx.gpa, ctx.paths[i]) catch |e| {
+        loadSnapshot(ep, ctx.io, ctx.gpa, ctx.paths[i], null) catch |e| {
             ep.deinit();
             ctx.gpa.destroy(ep);
             ctx.fail(e);
