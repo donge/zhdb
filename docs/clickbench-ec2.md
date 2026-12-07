@@ -962,6 +962,35 @@ stays.  The remaining path to a resident 14 GB table is dictionary block
 compression (7.36 GB raw -> ~3 GB) plus u8 ids for the two low-NDV string
 columns.
 
+### Dense radix-count grouping for single string keys
+
+Single-column COUNT group-bys with a dictionary key and ORDER BY count LIMIT k
+(q13, q34, q35) previously ran through denseGroupAgg, which keeps a counter per
+dictionary entry and is single-threaded once that array exceeds 96 MB.  They
+now use a radix-partitioned dense counter: ids are partitioned by dictionary
+chunk (65536 entries), each chunk is counted in an L2-sized array, and each
+worker keeps a local top-k that is merged at the end.  100M, warm:
+
+    query   dense     base
+    q13     110 ms    379 ms    (search phrase, filtered)
+    q34      86 ms   1050 ms    (URL)      Rayforce 110 ms
+    q35     106 ms    688 ms    (Title)    Rayforce 108 ms
+
+The scratch buffer (nrows * 48 = 4.8 GB) is also returned to the engine pool
+instead of being freed per statement.
+
+Full 43x3 wire suite with both changes (bounded mode):
+
+    hot (best-of-3)   17.032 s   (was 19.348 s)
+    VmHWM             15.84 GB   (scratch now stays pooled)
+    queries           129/129
+    q31 2040  q33 1720  q32 1442  q27 1146  q10 965  q17 891
+    q14 890   q9 842    q16 759   q36 739
+
+With the dense path q13/q34/q35 drop out of the hot list; the remaining gap
+to Rayforce (5.837 s) is q31/q32 (2-key groups with SUM/AVG), q33 (100M
+groups), q27 (ordered limit) and the COUNT(DISTINCT) family.
+
 ## Verdict
 ## Verdict
 ## Verdict
