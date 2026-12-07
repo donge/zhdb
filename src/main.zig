@@ -93,15 +93,15 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("[serve] mmap-backed table {d} MB at {s}", .{ sz / (1024 * 1024), mp });
                 {
                     const lim_mb: usize = blk: {
-                        const v = std.c.getenv("ZHDB_PAGE_GUARD_MB") orelse break :blk 12288;
-                        break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 12288;
+                        const v = std.c.getenv("ZHDB_PAGE_GUARD_MB") orelse break :blk 0;
+                        break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
                     };
                     if (lim_mb > 0) {
                         guard_obj = .{ .io = io, .map = serve_mm.?.map, .limit = lim_mb << 20, .stop = &guard_stop };
                         guard_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, PageGuard.run, .{&guard_obj}) catch null;
                     }
                 }
-                try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp, serve_mm);
+                try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp, if (std.c.getenv("ZHDB_SERVE_DROP") != null) serve_mm else null);
                 guard_stop.store(true, .release);
                 if (guard_thread) |th| {
                     th.join();
