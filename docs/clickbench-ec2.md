@@ -1169,6 +1169,17 @@ block's min exceeds the k-th best; ties compare the secondary string.
     10M q27 result set identical to the base path (10 rows)
     full 129-query suite: 16.2355 s (was 16.7398 s), VmHWM 15.85 GB, 129/129
 
+### Dictionary length array / lens prefetch for q28: measured, not kept
+
+denseGroupAgg already caches a per-dictionary length array.  Changing it to
+u32 and prefetching the lens lookup eight rows ahead was A/B measured at 100M:
+
+    q28  prefetch 1157 ms    base 1132 ms   (previous build ~1160 ms)
+
+Neither change helps, so both were reverted.  q28's cost is the 100M random
+dict-id -> length lookups plus the URL <> '' filter, not a prefetch pattern
+that the current loop can hide.
+
 ## Verdict
 ## Verdict
 ## Verdict
