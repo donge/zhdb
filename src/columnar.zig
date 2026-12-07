@@ -2419,6 +2419,11 @@ const FastAggShard = struct {
     sum_kind: []const u8,
     sum_col: []const i32,
     ns: usize,
+    mm_idx: []const i8,
+    mm_kind: []const u8,
+    mm_col: []const i32,
+    mm_desc: []const u8,
+    nmm: usize,
     rows: []const u32,
     hs: []const u64,
     sel: Sel,
@@ -2427,6 +2432,9 @@ const FastAggShard = struct {
     out_first: []u32 = &.{},
     out_cnt: []u32 = &.{},
     out_sums: []i64 = &.{},
+    out_mi: []i64 = &.{},
+    out_mu: []u32 = &.{},
+    out_mh: []u8 = &.{},
     ng: usize = 0,
     err: ?anyerror = null,
 
@@ -2452,6 +2460,12 @@ const FastAggShard = struct {
         defer w.alloc.free(rc);
         const rs = try w.alloc.alloc(i64, (m + 1) * w.ns + 1);
         defer w.alloc.free(rs);
+        const mi = try w.alloc.alloc(i64, (m + 1) * w.nmm + 1);
+        defer w.alloc.free(mi);
+        const mu = try w.alloc.alloc(u32, (m + 1) * w.nmm + 1);
+        defer w.alloc.free(mu);
+        const mh = try w.alloc.alloc(u8, (m + 1) * w.nmm + 1);
+        defer w.alloc.free(mh);
         const mask = cap - 1;
         var ng: usize = 0;
         for (w.rows) |pos| {
@@ -2467,6 +2481,20 @@ const FastAggShard = struct {
                     rf[ng] = ri;
                     rc[ng] = 0;
                     for (0..w.ns) |q| rs[ng * w.ns + q] = 0;
+                    for (w.specs, 0..) |_, si| {
+                        const q = w.mm_idx[si];
+                        if (q < 0) continue;
+                        const k = ng * w.nmm + @as(usize, @intCast(q));
+                        mh[k] = 1;
+                        const col: usize = @intCast(w.mm_col[si]);
+                        if (w.mm_kind[si] == 1) {
+                            mi[k] = w.t.data[col].intAt(ri);
+                        } else if (w.mm_kind[si] == 2) {
+                            mu[k] = w.t.enc[col].?.ids[ri];
+                        } else {
+                            mu[k] = @intCast(ri);
+                        }
+                    }
                     g = ng;
                     ng += 1;
                     break;
@@ -2490,7 +2518,34 @@ const FastAggShard = struct {
             rc[g] += 1;
             for (w.specs, 0..) |sp, si| {
                 const qi = w.sum_idx[si];
-                if (qi < 0) continue;
+                if (qi < 0) {
+                    const q2 = w.mm_idx[si];
+                    if (q2 < 0) continue;
+                    const k = g * w.nmm + @as(usize, @intCast(q2));
+                    const col: usize = @intCast(w.mm_col[si]);
+                    if (w.mm_kind[si] == 1) {
+                        const v = w.t.data[col].intAt(ri);
+                        const better = if (w.mm_desc[si] == 1) v > mi[k] else v < mi[k];
+                        if (better) mi[k] = v;
+                    } else if (w.mm_kind[si] == 2) {
+                        const sd = w.t.data[col].strs;
+                        const nid: usize = w.t.enc[col].?.ids[ri];
+                        const oid: usize = mu[k];
+                        if (nid != oid) {
+                            const a = sd.bytes[sd.offsets[nid]..sd.offsets[nid + 1]];
+                            const b = sd.bytes[sd.offsets[oid]..sd.offsets[oid + 1]];
+                            const ord = std.mem.order(u8, a, b);
+                            const better = if (w.mm_desc[si] == 1) ord == .gt else ord == .lt;
+                            if (better) mu[k] = @intCast(nid);
+                        }
+                    } else {
+                        const sd = w.t.data[col].strs;
+                        const ord = std.mem.order(u8, sd.at(ri), sd.at(mu[k]));
+                        const better = if (w.mm_desc[si] == 1) ord == .gt else ord == .lt;
+                        if (better) mu[k] = @intCast(ri);
+                    }
+                    continue;
+                }
                 var v: i64 = 0;
                 const sci: usize = @intCast(w.sum_col[si]);
                 if (w.sum_kind[si] == 0) {
@@ -2509,10 +2564,19 @@ const FastAggShard = struct {
         @memcpy(c2, rc[0..ng]);
         const s2 = try w.alloc.alloc(i64, ng * w.ns + 1);
         @memcpy(s2[0 .. ng * w.ns], rs[0 .. ng * w.ns]);
+        const mi2 = try w.alloc.alloc(i64, ng * w.nmm + 1);
+        @memcpy(mi2[0 .. ng * w.nmm], mi[0 .. ng * w.nmm]);
+        const mu2 = try w.alloc.alloc(u32, ng * w.nmm + 1);
+        @memcpy(mu2[0 .. ng * w.nmm], mu[0 .. ng * w.nmm]);
+        const mh2 = try w.alloc.alloc(u8, ng * w.nmm + 1);
+        @memcpy(mh2[0 .. ng * w.nmm], mh[0 .. ng * w.nmm]);
         w.out_h = h2;
         w.out_first = f2;
         w.out_cnt = c2;
         w.out_sums = s2;
+        w.out_mi = mi2;
+        w.out_mu = mu2;
+        w.out_mh = mh2;
         w.ng = ng;
     }
 };
@@ -2548,11 +2612,24 @@ fn fastGroupAgg(
     defer alloc.free(sum_kind);
     const sum_col = try alloc.alloc(i32, nspec);
     defer alloc.free(sum_col);
+    const mm_idx = try alloc.alloc(i8, nspec);
+    defer alloc.free(mm_idx);
+    const mm_kind = try alloc.alloc(u8, nspec);
+    defer alloc.free(mm_kind);
+    const mm_col = try alloc.alloc(i32, nspec);
+    defer alloc.free(mm_col);
+    const mm_desc = try alloc.alloc(u8, nspec);
+    defer alloc.free(mm_desc);
     @memset(sum_kind, 0);
     @memset(sum_col, -1);
+    @memset(mm_kind, 0);
+    @memset(mm_col, -1);
+    @memset(mm_desc, 0);
     var ns: usize = 0;
+    var nmm: usize = 0;
     for (specs, 0..) |sp, si| {
         sum_idx[si] = -1;
+        mm_idx[si] = -1;
         switch (sp.kind) {
             .count_all => {},
             .count => {
@@ -2578,7 +2655,23 @@ fn fastGroupAgg(
                 sum_idx[si] = @intCast(ns);
                 ns += 1;
             },
-            .count_distinct, .min, .max => return null,
+            .count_distinct => return null,
+            .min, .max => {
+                if (sp.col < 0) return null;
+                const ci: usize = @intCast(sp.col);
+                if (ci >= t.cols.len) return null;
+                if (t.valid.len > ci and t.valid[ci] != null) return null;
+                if (t.data[ci].isInt()) {
+                    mm_kind[si] = 1;
+                } else if (t.data[ci] == .strs) {
+                    if (ci < t.enc.len and t.enc[ci] != null) mm_kind[si] = 2 else mm_kind[si] = 3;
+                } else return null;
+                mm_col[si] = sp.col;
+                mm_desc[si] = if (sp.kind == .max) 1 else 0;
+                if (nmm >= 8) return null;
+                mm_idx[si] = @intCast(nmm);
+                nmm += 1;
+            },
         }
     }
     // memory gate: hash array + order + records + slots
@@ -2645,7 +2738,7 @@ fn fastGroupAgg(
     for (0..T) |ti| {
         const lo = counts[ti];
         const hi = counts[ti + 1];
-        ws[ti] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .rows = order[lo..hi], .hs = hs, .sel = selection, .alloc = alloc };
+        ws[ti] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .hs = hs, .sel = selection, .alloc = alloc };
         ths[ti] = std.Thread.spawn(.{ .stack_size = 2 << 20 }, FastAggShard.run, .{&ws[ti]}) catch null;
         if (ths[ti] == null) ws[ti].run();
     }
@@ -2729,7 +2822,24 @@ fn fastGroupAgg(
                         acc.isum = w.out_sums[it.gi * w.ns + q];
                         acc.n = w.out_cnt[it.gi];
                     },
-                    .count_distinct, .min, .max => {},
+                    .min, .max => {
+                        const q: usize = @intCast(mm_idx[s2]);
+                        const k = it.gi * nmm + q;
+                        if (w.out_mh[k] != 0) {
+                            const col: usize = @intCast(mm_col[s2]);
+                            if (mm_kind[s2] == 1) {
+                                acc.best = .{ .int = w.out_mi[k] };
+                            } else if (mm_kind[s2] == 2) {
+                                const sd = t.data[col].strs;
+                                const id: usize = w.out_mu[k];
+                                acc.best = .{ .text = sd.bytes[sd.offsets[id]..sd.offsets[id + 1]] };
+                            } else {
+                                acc.best = .{ .text = t.data[col].strs.at(w.out_mu[k]) };
+                            }
+                            acc.has_best = true;
+                        }
+                    },
+                    .count_distinct => {},
                 }
                 accs[pos * nspec + s2] = acc;
             }
@@ -2752,7 +2862,24 @@ fn fastGroupAgg(
                             acc.isum = w.out_sums[gi * w.ns + q];
                             acc.n = w.out_cnt[gi];
                         },
-                        .count_distinct, .min, .max => {},
+                        .min, .max => {
+                            const q: usize = @intCast(mm_idx[si]);
+                            const k = gi * nmm + q;
+                            if (w.out_mh[k] != 0) {
+                                const col: usize = @intCast(mm_col[si]);
+                                if (mm_kind[si] == 1) {
+                                    acc.best = .{ .int = w.out_mi[k] };
+                                } else if (mm_kind[si] == 2) {
+                                    const sd = t.data[col].strs;
+                                    const id: usize = w.out_mu[k];
+                                    acc.best = .{ .text = sd.bytes[sd.offsets[id]..sd.offsets[id + 1]] };
+                                } else {
+                                    acc.best = .{ .text = t.data[col].strs.at(w.out_mu[k]) };
+                                }
+                                acc.has_best = true;
+                            }
+                        },
+                        .count_distinct => {},
                     }
                     accs[pos * nspec + si] = acc;
                 }
@@ -2765,6 +2892,9 @@ fn fastGroupAgg(
         if (w.out_first.len > 0) alloc.free(w.out_first);
         if (w.out_cnt.len > 0) alloc.free(w.out_cnt);
         if (w.out_sums.len > 0) alloc.free(w.out_sums);
+        if (w.out_mi.len > 0) alloc.free(w.out_mi);
+        if (w.out_mu.len > 0) alloc.free(w.out_mu);
+        if (w.out_mh.len > 0) alloc.free(w.out_mh);
     }
     return .{ .groups = groups, .accs = accs };
 }
@@ -3009,12 +3139,12 @@ const vals = try scalarAggParallel(t, alloc, specs, selection, pre); return try 
 if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] jit gate: full_scan={} list={} sel_n={d} gcols={d} supported={} sharded={}\n", .{ full_scan, selection.list != null, selection.len(), group_cols.items.len, jit.supported, sharded != null });
 if (sharded == null and group_cols.items.len >= 1 and sel.order_by.len == 0 and sel.having == null and sel.limit != null and selection.len() >= 65_536) { const k0 = exprUsize(t, sel.limit.?) + (if (sel.offset) |o| exprUsize(t, o) else 0);
 if (try earlyPickGroups(alloc, group_keys.items, specs, selection, k0)) |sg| { sharded = sg; } } if (sharded == null and group_cols.items.len == 1 and group_cols.items[0] != no_col and selection.len() >= 16_384) {
-if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| { sharded = sg; } } var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
+if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| { sharded = sg; } }  if (sharded == null and std.c.getenv("ZHDB_NO_FASTAGG") == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 65_536 and specs.len > 0) { if (try fastGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s)) |sg| { sharded = sg; } }var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
 } if (sharded == null and has_distinct_spec and std.c.getenv("ZHDB_NO_GDF") == null and !has_expr_key and group_cols.items.len >= 1 and group_cols.items.len <= 2 and selection.len() >= 65_536) { if (try groupedDistinctFast(t, alloc, group_cols.items, specs, selection)) |sg| { sharded = sg; } } if (sharded == null and !has_distinct_spec and group_cols.items.len == 1 and group_cols.items[0] < t.enc.len and t.enc[group_cols.items[0]] != null and t.enc[group_cols.items[0]].?.first.len > 0 and selection.len() >= 200_000)
 { sharded = try denseShardedAggregate(t, alloc, specs, group_cols.items[0], selection); } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and
 selection.len() >= 65_536 and specs.len > 0 and std.c.getenv("ZHDB_NO_SORTD") == null) { if (try sortedGroupedDistinct(t, alloc, group_cols.items, specs, selection, s)) |sg| { sharded = sg;
 } } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and selection.len() >= 16_384 and specs.len > 0) { if (try groupedDistinctAgg(t, alloc, group_cols.items, specs, selection, s)) |sg| {
-sharded = sg; } } if (sharded == null and std.c.getenv("ZHDB_NO_FASTAGG") == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 65_536 and specs.len > 0) { if (try fastGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s)) |sg| { sharded = sg; } } if (sharded == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 16_384 and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null and !disable_jit)
+sharded = sg; } } if (sharded == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 16_384 and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null and !disable_jit)
 { const maybe = try jitGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s); if (maybe) |sg| { sharded = sg; } else if (std.c.getenv("ZHDB_PROF") != null) {
 std.debug.print("  [prof] jitGroupAgg DECLINED (gcols={d} specs={d})\n", .{ group_cols.items.len, specs.len }); } } var cap_hint: usize = 64; if (sharded == null) { var ht0 = GroupTable.initEmpty(t, alloc, group_cols.items);
 var seen = std.AutoHashMap(u64, void).init(alloc); defer seen.deinit(); const sample = @min(selection.len(), 8192); var si: usize = 0; while (si < sample) : (si += 1) seen.put(ht0.hashRow(selection.at(si)), {}) catch {

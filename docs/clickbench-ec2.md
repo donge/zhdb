@@ -750,10 +750,15 @@ MADV_DONTNEED while decoding (peak 11.7 GB with the whole table resident).
 
 43-query wire measurement (3 copies in one psql session, per-query min):
 
-    total 10.76 s
-    q33 1896  q31 841   q27 553  q32 545  q35 541
-    q34 522   q10 491   q14 477  q9 429   q17 397
-    q16 376   q5 373    q36 356  q40 286
+    total 10.31 s
+    q33 1362  q31 917   q32 571  q27 551  q35 531
+    q34 516   q10 485   q14 464  q9 419   q17 415
+    q16 391   q5 365    q36 363  q40 289
+
+Min/max aggregates on dict-encoded string keys now use the hash-sharded
+aggregator (compared through the representative row's dictionary entry), and
+the aggregator is tried before the dense per-group path, which cuts q33 from
+1.9 s to 1.36 s.
 
 Multi-key aggregation now shards selected row ids by a 64-bit key hash and
 keeps one record per group (hash + representative row + counters), verifying
