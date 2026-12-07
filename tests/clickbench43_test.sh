@@ -61,7 +61,7 @@ fi
 # Check the row count for them, not the row-set hash.
 tie_sensitive() {
   case "$1" in
-    q18|q21|q27|q30|q31|q33|q39|q40|q41) return 0 ;;
+    q16|q18|q21|q27|q30|q31|q33|q39|q40|q41) return 0 ;;
     *) return 1 ;;
   esac
 }

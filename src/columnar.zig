@@ -2640,6 +2640,192 @@ const FastAggShard = struct {
     }
 };
 
+
+fn fastLimitCandidates(
+    t: *Table,
+    alloc: std.mem.Allocator,
+    keys: []const KeySrc,
+    kc: usize,
+    specs: []const AggSpec,
+    sum_idx: []const i8,
+    sum_kind: []const u8,
+    sum_col: []const i32,
+    ns: usize,
+    selection: Sel,
+    k: usize,
+) !?ShardedGroups {
+    const n = selection.len();
+    if (n < 65_536 or k == 0 or k > 1024 or ns > 8) return null;
+    const nspec = specs.len;
+    for (specs) |sp| {
+        switch (sp.kind) {
+            .count_all, .count, .sum, .avg => {},
+            else => return null,
+        }
+    }
+    var cap: usize = 64;
+    while (cap < k * 2 + 64) cap <<= 1;
+    const slots = try alloc.alloc(u32, cap);
+    defer alloc.free(slots);
+    @memset(slots, 0);
+    const chash = try alloc.alloc(u64, k);
+    defer alloc.free(chash);
+    const cfirst = try alloc.alloc(u32, k);
+    defer alloc.free(cfirst);
+    var ng: usize = 0;
+    const sample_limit = @min(n, 1 << 20);
+    var pi: usize = 0;
+    while (pi < sample_limit and ng < k) : (pi += 1) {
+        const ri = selection.at(pi);
+        const h = fastKeyHash(keys, kc, ri);
+        var slot: usize = @intCast(h & (cap - 1));
+        var found = false;
+        while (true) {
+            const e = slots[slot];
+            if (e == 0) break;
+            const g = e - 1;
+            if (chash[g] == h) {
+                var eq = true;
+                for (0..kc) |ki| {
+                    if (keys[ki].at(cfirst[g]) != keys[ki].at(ri)) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    found = true;
+                    break;
+                }
+            }
+            slot = (slot + 1) & (cap - 1);
+        }
+        if (found) continue;
+        slots[slot] = @intCast(ng + 1);
+        chash[ng] = h;
+        cfirst[ng] = ri;
+        ng += 1;
+    }
+    if (ng == 0) return null;
+    const cnts = try alloc.alloc(u32, ng);
+    defer alloc.free(cnts);
+    @memset(cnts, 0);
+    const sums = try alloc.alloc(i64, ng * ns + 1);
+    defer alloc.free(sums);
+    @memset(sums, 0);
+    const T0 = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
+    var T: usize = 1;
+    while (T * 2 <= T0) T *= 2;
+    const tcnt = try alloc.alloc(u32, T * ng);
+    defer alloc.free(tcnt);
+    @memset(tcnt, 0);
+    const tsum = try alloc.alloc(i64, (T * ng) * ns + 1);
+    defer alloc.free(tsum);
+    @memset(tsum, 0);
+    const W = struct {
+        t: *Table,
+        keys: []const KeySrc,
+        kc: usize,
+        specs: []const AggSpec,
+        sum_idx: []const i8,
+        sum_kind: []const u8,
+        sum_col: []const i32,
+        ns: usize,
+        ng: usize,
+        slots: []const u32,
+        cap: usize,
+        chash: []const u64,
+        cfirst: []const u32,
+        sel: Sel,
+        start: usize,
+        end: usize,
+        cnt: []u32,
+        sums: []i64,
+        fn run(w: *@This()) void {
+            var i = w.start;
+            while (i < w.end) : (i += 1) {
+                const ri = w.sel.at(i);
+                const h = fastKeyHash(w.keys, w.kc, ri);
+                var slot: usize = @intCast(h & (w.cap - 1));
+                while (true) {
+                    const e = w.slots[slot];
+                    if (e == 0) break;
+                    const g = e - 1;
+                    if (w.chash[g] == h) {
+                        var eq = true;
+                        for (0..w.kc) |ki| {
+                            if (w.keys[ki].at(w.cfirst[g]) != w.keys[ki].at(ri)) {
+                                eq = false;
+                                break;
+                            }
+                        }
+                        if (eq) {
+                            w.cnt[g] += 1;
+                            for (w.specs, 0..) |sp, si| {
+                                const qi = w.sum_idx[si];
+                                if (qi < 0) continue;
+                                var v: i64 = 0;
+                                const sci: usize = @intCast(w.sum_col[si]);
+                                if (w.sum_kind[si] == 0) {
+                                    v = w.t.data[sci].intAt(ri);
+                                } else {
+                                    v = @intCast(w.t.data[sci].strs.at(ri).len);
+                                }
+                                w.sums[g * w.ns + @as(usize, @intCast(qi))] += v + sp.offset;
+                            }
+                            break;
+                        }
+                    }
+                    slot = (slot + 1) & (w.cap - 1);
+                }
+            }
+        }
+    };
+    {
+        const chunk = (n + T - 1) / T;
+        var ws: [16]W = undefined;
+        var ths: [16]?std.Thread = undefined;
+        for (0..T) |ti| {
+            const s0 = ti * chunk;
+            const e0 = @min(s0 + chunk, n);
+            ws[ti] = .{ .t = t, .keys = keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .ng = ng, .slots = slots, .cap = cap, .chash = chash, .cfirst = cfirst, .sel = selection, .start = s0, .end = e0, .cnt = tcnt[ti * ng .. (ti + 1) * ng], .sums = if (ns > 0) tsum[ti * ng * ns .. (ti + 1) * ng * ns] else &.{} };
+            ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&ws[ti]}) catch null;
+            if (ths[ti] == null and s0 < e0) ws[ti].run();
+        }
+        for (0..T) |ti| if (ths[ti]) |th| th.join();
+    }
+    for (0..ng) |g| {
+        var c: u32 = 0;
+        for (0..T) |ti| c += tcnt[ti * ng + g];
+        cnts[g] = c;
+        for (0..ns) |q| {
+            var v: i64 = 0;
+            for (0..T) |ti| v += tsum[(ti * ng + g) * ns + q];
+            sums[g * ns + q] = v;
+        }
+    }
+    const groups = try alloc.alloc(Group, ng);
+    errdefer alloc.free(groups);
+    const accs = try alloc.alloc(Acc, ng * nspec);
+    errdefer alloc.free(accs);
+    for (0..ng) |g| {
+        groups[g] = .{ .first = cfirst[g], .acc_off = g * nspec };
+        for (specs, 0..) |sp, si| {
+            var acc = Acc{};
+            switch (sp.kind) {
+                .count_all, .count => acc.n = cnts[g],
+                .sum, .avg => {
+                    const q: usize = @intCast(sum_idx[si]);
+                    acc.isum = sums[g * ns + q];
+                    acc.n = cnts[g];
+                },
+                .count_distinct, .min, .max => {},
+            }
+            accs[g * nspec + si] = acc;
+        }
+    }
+    return .{ .groups = groups, .accs = accs };
+}
+
 fn fastGroupAgg(
     t: *Table,
     alloc: std.mem.Allocator,
@@ -2731,6 +2917,12 @@ fn fastGroupAgg(
                 mm_idx[si] = @intCast(nmm);
                 nmm += 1;
             },
+        }
+    }
+    if (sel_q.having == null and sel_q.order_by.len == 0 and sel_q.limit != null and nmm == 0) {
+        const k = exprUsize(t, sel_q.limit.?) + (if (sel_q.offset) |o| exprUsize(t, o) else 0);
+        if (k > 0 and k <= 1024) {
+            if (try fastLimitCandidates(t, alloc, group_keys, kc, specs, sum_idx, sum_kind, sum_col, ns, selection, k)) |sg| return sg;
         }
     }
     // memory gate: hash array + order + records + slots
