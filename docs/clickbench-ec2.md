@@ -750,9 +750,16 @@ MADV_DONTNEED while decoding (peak 11.7 GB with the whole table resident).
 
 43-query wire measurement (3 copies in one psql session, per-query min):
 
-    total 15.1 s
-    q33 1917  q32 1736  q31 1735  q17 916
-    q16 725   q36 577   q27 556   q14 476
+    total 10.76 s
+    q33 1896  q31 841   q27 553  q32 545  q35 541
+    q34 522   q10 491   q14 477  q9 429   q17 397
+    q16 376   q5 373    q36 356  q40 286
+
+Multi-key aggregation now shards selected row ids by a 64-bit key hash and
+keeps one record per group (hash + representative row + counters), verifying
+key equality only on hash matches.  ORDER BY count LIMIT k prunes to the top
+k groups before allocating Group/Acc, and EXTRACT/DATE_TRUNC keys are computed
+in parallel instead of materializing a 50M-element array serially.
 
 The single-key fast aggregation also fixes a correctness bug in the old
 two-pass group kernel (q27 dropped groups: 5 instead of 12 at 10M rows).
