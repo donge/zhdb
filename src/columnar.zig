@@ -2536,9 +2536,23 @@ const FastAggShard = struct {
         defer w.alloc.free(mh);
         const mask = cap - 1;
         var ng: usize = 0;
-        for (w.rows) |pos| {
-            const ri = w.sel.at(pos);
-            const h = fastKeyHash(w.keys, w.kc, ri);
+        var ridx0: usize = 0;
+        const batching = w.kc == 2 and std.c.getenv("ZHDB_NO_BATCH") == null;
+        while (ridx0 < m) {
+            const nb: usize = if (batching) @min(@as(usize, 8), m - ridx0) else 1;
+            var hb: [8]u64 = undefined;
+            var rib: [8]u32 = undefined;
+            for (0..nb) |u| {
+                const pos0 = w.rows[ridx0 + u];
+                const ri0 = w.sel.at(pos0);
+                rib[u] = @intCast(ri0);
+                const h0 = fastKeyHash(w.keys, w.kc, ri0);
+                hb[u] = h0;
+                if (batching) @prefetch(&slots[h0 & mask], .{ .rw = .read, .locality = 3, .cache = .data });
+            }
+            for (0..nb) |u| {
+            const ri: u32 = rib[u];
+            const h: u64 = hb[u];
             var slot: usize = @intCast(h & mask);
             var g: usize = 0;
             while (true) {
@@ -2623,6 +2637,8 @@ const FastAggShard = struct {
                 }
                 rs[g * w.ns + @as(usize, @intCast(qi))] += v + sp.offset;
             }
+            }
+            ridx0 += nb;
         }
         const f2 = try w.alloc.alloc(u32, ng);
         @memcpy(f2, rf[0..ng]);

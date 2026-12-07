@@ -1107,6 +1107,30 @@ rejected; the remaining 2.9x gap needs a deeper execution-engine rewrite
 (vectorized pipelines and a smaller per-query working set), not incremental
 changes to the current hash loop.
 
+### Batched slot prefetch for two-key groups (kept)
+
+perf on q33 showed 66% of cycles stalled on the slot comparison and 27% on
+the empty-slot branch: dependent random loads.  The two-key loop now batches
+eight rows, computes one hash per row and issues eight slot prefetches per
+batch before processing them:
+
+    100M isolated, warm     batch     base
+    q31                     296 ms    365 ms   (-19%)
+    q32                     338 ms    395 ms   (-15%)
+    q33                    1598 ms   2004 ms   (-19%)
+    VmHWM                  11.2 GB   11.9 GB
+
+Full 129-query suite with this change:
+
+    hot 16.958 s   (was 17.032 s)
+    VmHWM 15.84 GB
+    129/129
+
+The suite gain is small because other query shapes dominate, but it does not
+regress and the two-key group-bys improve consistently.  A hash-reuse variant
+(800 MB array) was tried earlier and regressed the suite, so the batch keeps
+the per-row hash only.
+
 ## Verdict
 ## Verdict
 ## Verdict
