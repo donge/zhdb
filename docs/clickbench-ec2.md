@@ -1084,6 +1084,29 @@ precompute, in-shard sub-partitioning, sort+run-length) are now measured and
 rejected; the remaining gap is per-row implementation quality (vectorized
 probing and spec updates) and core count, not a missing algorithm.
 
+### Prefetch / stored-hash variants: isolated win, suite loss
+
+Prefetching the hash slot eight rows ahead and reusing the partition hash
+improved the isolated official queries at 100M:
+
+    q31   359 vs 418 ms   (-14%)
+    q32   382 vs 471 ms   (-19%)
+    q33  2028 vs 2752 ms  (-26%)
+
+but the full 129-query suite regressed, twice:
+
+    prefetch only            19.454 s   (baseline 17.032 s)
+    prefetch + stored hash   18.883 s   (+800 MB hash array)
+
+Under suite memory pressure the extra key reads and the hash array cost more
+than the hidden latency saves.  Both were reverted.  Isolated per-query A/B is
+not a reliable predictor for this suite; every future change must be gated on
+the full 129-query run.  Five measured variants (shard count, key precompute,
+in-shard sub-partitioning, sort+run-length, prefetch/hash-reuse) are now
+rejected; the remaining 2.9x gap needs a deeper execution-engine rewrite
+(vectorized pipelines and a smaller per-query working set), not incremental
+changes to the current hash loop.
+
 ## Verdict
 ## Verdict
 ## Verdict
