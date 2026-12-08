@@ -1261,6 +1261,27 @@ single-run comparison had rejected this variant; the stable gate reverses
 that, which is why the gate methodology was fixed first.  This supersedes
 the 16.2355 s best-single-run figure; the stable best is now 17.076 s.
 
+### L2 sub-partition + B=32: stable median flat
+
+Under the stable gate (one server, cold-cache decode, three runs):
+
+    B=32 only            17.076 s  (16.626 / 17.076 / 17.018)
+    sub-partition + B=32 17.060 s  (16.635 / 17.060 / 17.101)
+
+No improvement beyond the 0.4 s spread, so the sub-partition was reverted and
+B=32 remains the retained variant.
+
+CPU features of c8g.4xlarge (Graviton4) from /proc/cpuinfo:
+
+    asimd asimdhp asimdrdm asimddp sve asimdfhm sve2 sveaes svepmull
+    svebitperm svesha3 svei8mm svebf16 i8mm bf16
+
+SVE2 and its gather facilities are present in hardware, so a vectorized probe
+is feasible in principle, but Zig's portable @Vector does not emit gather and
+the dependent slot load cannot be auto-vectorized; that kernel needs inline
+SVE assembly plus a redesigned group table (vector probe and scatter), which
+is an engine-level project rather than a single gated change.
+
 ## Final scoping: load/disk/peak first, hot second
 
 100M ClickBench suite on c8g.4xlarge (16 vCPU, 30 GiB), same data, same 43
