@@ -1228,6 +1228,59 @@ was reverted.  The suite's own run-to-run spread (16.2-17.8 s across runs)
 is larger than the isolated gains, which is why the full-suite gate has
 rejected every recent variant.
 
+### Group-by shard: parallel partition, transfer, packed keys (stable 17.076 -> 13.700 s)
+
+Profiling q33 at 100M on the serve path (ZHDB_PHASE=1) showed the cost is in
+fastGroupAgg, not in the JIT kernel:
+
+    hist    21 ms        parallel bucket histogram
+    order  419 ms        single-threaded partition of 100M rows
+    agg    960-1030 ms   16 x FastAggShard (probe + aggregate)
+    merge  230-251 ms    per-shard result copies + serial top-k scan
+
+Three changes were A/B-ed on one server through a tune file
+(ZHDB_TUNE=/tmp/tune with tokens nopk / noxfer / serialorder), three runs of
+the 129-query wire suite per configuration, identical page-cache state:
+
+    config                        median      q33     q31     q32
+    baseline (all disabled)       16.761 s   1746    1685    1180
+    packed key compare only       16.545 s   1746    1688    1203
+    packed + ownership transfer   16.283 s   1741    1541    1181
+    all three                     13.730 s   1543    1145     740
+
+  1. Parallel partition. The order loop that scatters rows into the SH shards
+     ran on one thread over all n rows. It now runs on T threads: a per-thread
+     bucket histogram provides
+         base[t][b] = counts[b] + sum_{t'<t} lcounts[t'][b]
+     so each thread writes its own contiguous slice of every bucket. This is
+     the bulk of the win (16.28 -> 13.73 s).
+  2. Ownership transfer. FastAggShard copied rf/rc/rs/mi/mu/mh into fresh
+     allocations at the end of every shard (2.4 GB of memcpy at 100M). It now
+     hands the working arrays to the caller, so peak memory falls instead of
+     rising.
+  3. Packed key compare. When the group key is one numeric column or two
+     dictionary-id columns the 64-bit packed key is stored in the record, so
+     the probe compares keys directly instead of a dependent
+     keys[first_row[g]] load plus a key loop. Small alone (-1.3%) but removes
+     two random loads per repeated row.
+
+Cold gate (fresh server, page cache dropped before decode, three sequential
+129-query runs):
+
+    13.338 / 13.700 / 13.688 s   median 13.700 s   VmHWM 15.84 GB
+    before: 17.076 s median (16.626 / 17.076 / 17.018)
+
+A 19.8% improvement with VmHWM unchanged. Results are byte-identical on five
+representative queries (152 output lines: q33-style 2-key, q31-style 2-key
+with WHERE, single-key, HAVING + AVG(length), full group-by without LIMIT) and
+all 129 queries returned 0 errors in all three runs. Per-query bests after the
+change: q33 1539 ms, q31 1138 ms, q32 724 ms, q27 797 ms (baseline
+configuration on the same server: 1746 / 1685 / 1180 / - ).
+
+Remaining hot list: q33 1539, q31 1138, q10 966, q14 881, q9 878, q27 797 ms.
+q33/q31 are the probe-bound shard loop; q9/q10/q14 are the COUNT(DISTINCT)
+path.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On

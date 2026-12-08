@@ -1373,6 +1373,7 @@ fn orderIsCount(sel: *const sql.Select, e: *sql.Expr) bool {
 }
 
 fn uniqueGroupSelect(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) ?*sql.Select {
+    if (std.c.getenv("ZHDB_NO_UNIQUE") != null) return null;
     if (sel.having != null or sel.group_by.len == 0 or sel.order_by.len == 0 or sel.limit == null) return null;
     var found = false;
     for (sel.group_by) |g| {
@@ -2407,7 +2408,23 @@ var row = std.ArrayList(Value).empty; var cols = std.ArrayList([]const u8).empty
 return .{ .columns = try cols.toOwnedSlice(alloc), .rows = rows, .format_json = sel.format_json }; } fn lengthCallCol(t: *const Table, e: ?*sql.Expr) ?usize { const ex = e orelse return null; if (ex.* != .call) return null;
 const c = ex.call; if (!std.ascii.eqlIgnoreCase(c.name, "length") or c.args.len != 1) return null; const ci: usize = switch (c.args[0].*) { .column_idx => |x| x.idx, .column => |name| t.find(name) orelse return null,
 else => return null, }; if (t.data[ci] != .strs) return null; return ci; } var prof_t0: i128 = 0; fn nowNs() i128 { var ts: std.c.timespec = undefined; _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec; } fn profReset() void { prof_t0 = nowNs(); } fn prof(label: []const u8) void { if (std.c.getenv("ZHDB_PROF") == null) return; const now = nowNs();
+return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec; } extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, n: usize) isize;
+extern "c" fn close(fd: c_int) c_int;
+fn tuneHas(tok: []const u8) bool {
+    const p = std.c.getenv("ZHDB_TUNE") orelse return false;
+    const fd = open(p, 0);
+    if (fd < 0) return false;
+    defer _ = close(fd);
+    var buf: [256]u8 = undefined;
+    const n = read(fd, &buf, buf.len);
+    if (n <= 0) return false;
+    return std.mem.indexOf(u8, buf[0..@intCast(n)], tok) != null;
+}
+fn offBy(env: [:0]const u8, tune: []const u8) bool {
+    return std.c.getenv(env) != null or tuneHas(tune);
+}
+fn profReset() void { prof_t0 = nowNs(); } fn prof(label: []const u8) void { if (std.c.getenv("ZHDB_PROF") == null) return; const now = nowNs();
 std.debug.print("  [prof] {s}: {d:.2} ms\n", .{ label, @as(f64, @floatFromInt(now - prof_t0)) / 1e6 }); prof_t0 = now; } const Civil = struct { y: i64, m: u32, d: u32 }; threadlocal var ts_buf: [32]u8 = undefined;
 fn civilOfDays(days: i64) Civil { const z = days + 719468; const era = @divFloor(z, 146097); const doe = z - era * 146097; const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
 var y = yoe + era * 400; const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100)); const mp = @divFloor(5 * doy + 2, 153); const d = doy - @divFloor(153 * mp + 2, 5) + 1;
@@ -2569,6 +2586,7 @@ const FastAggShard = struct {
     out_mi: []i64 = &.{},
     out_mu: []u32 = &.{},
     out_mh: []u8 = &.{},
+    pk_mode: bool = false,
     ng: usize = 0,
     err: ?anyerror = null,
 
@@ -2588,18 +2606,19 @@ const FastAggShard = struct {
         @memset(slots, 0);
         const rh = try w.alloc.alloc(u64, m + 1);
         defer w.alloc.free(rh);
+        const xfer = !offBy("ZHDB_NO_XFER", "noxfer");
         const rf = try w.alloc.alloc(u32, m + 1);
-        defer w.alloc.free(rf);
+        defer if (!xfer) w.alloc.free(rf);
         const rc = try w.alloc.alloc(u32, m + 1);
-        defer w.alloc.free(rc);
+        defer if (!xfer) w.alloc.free(rc);
         const rs = try w.alloc.alloc(i64, (m + 1) * w.ns + 1);
-        defer w.alloc.free(rs);
+        defer if (!xfer) w.alloc.free(rs);
         const mi = try w.alloc.alloc(i64, (m + 1) * w.nmm + 1);
-        defer w.alloc.free(mi);
+        defer if (!xfer) w.alloc.free(mi);
         const mu = try w.alloc.alloc(u32, (m + 1) * w.nmm + 1);
-        defer w.alloc.free(mu);
+        defer if (!xfer) w.alloc.free(mu);
         const mh = try w.alloc.alloc(u8, (m + 1) * w.nmm + 1);
-        defer w.alloc.free(mh);
+        defer if (!xfer) w.alloc.free(mh);
         const mask = cap - 1;
         var ng: usize = 0;
         var ridx0: usize = 0;
@@ -2608,13 +2627,20 @@ const FastAggShard = struct {
             const nb: usize = if (batching) @min(@as(usize, 32), m - ridx0) else 1;
             var hb: [32]u64 = undefined;
             var rib: [32]u32 = undefined;
+            var kb: [32]u64 = undefined;
             for (0..nb) |u| {
                 const pos0 = w.rows[ridx0 + u];
                 const ri0 = w.sel.at(pos0);
                 rib[u] = @intCast(ri0);
-                const h0 = fastKeyHash(w.keys, w.kc, ri0);
-                hb[u] = h0;
-                if (batching) @prefetch(&slots[h0 & mask], .{ .rw = .read, .locality = 3, .cache = .data });
+                if (w.pk_mode) {
+                    const k0: u64 = @bitCast(w.keys[0].at(ri0));
+                    const pk: u64 = if (w.kc == 1) k0 else (k0 << 32) | @as(u64, @bitCast(w.keys[1].at(ri0)));
+                    kb[u] = pk;
+                    hb[u] = fastMix(pk);
+                } else {
+                    hb[u] = fastKeyHash(w.keys, w.kc, ri0);
+                }
+                if (batching) @prefetch(&slots[hb[u] & mask], .{ .rw = .read, .locality = 3, .cache = .data });
             }
             for (0..nb) |u| {
             const ri: u32 = rib[u];
@@ -2625,7 +2651,7 @@ const FastAggShard = struct {
                 const e = slots[slot];
                 if (e == 0) {
                     slots[slot] = @intCast(ng + 1);
-                    rh[ng] = h;
+                    rh[ng] = if (w.pk_mode) kb[u] else h;
                     rf[ng] = ri;
                     rc[ng] = 0;
                     for (0..w.ns) |q| rs[ng * w.ns + q] = 0;
@@ -2648,7 +2674,12 @@ const FastAggShard = struct {
                     break;
                 }
                 const gg = e - 1;
-                if (rh[gg] == h) {
+                if (w.pk_mode) {
+                    if (rh[gg] == kb[u]) {
+                        g = gg;
+                        break;
+                    }
+                } else if (rh[gg] == h) {
                     var eq = true;
                     for (0..w.kc) |ki| {
                         if (w.keys[ki].at(rf[gg]) != w.keys[ki].at(ri)) {
@@ -2706,24 +2737,33 @@ const FastAggShard = struct {
             }
             ridx0 += nb;
         }
-        const f2 = try w.alloc.alloc(u32, ng);
-        @memcpy(f2, rf[0..ng]);
-        const c2 = try w.alloc.alloc(u32, ng);
-        @memcpy(c2, rc[0..ng]);
-        const s2 = try w.alloc.alloc(i64, ng * w.ns + 1);
-        @memcpy(s2[0 .. ng * w.ns], rs[0 .. ng * w.ns]);
-        const mi2 = try w.alloc.alloc(i64, ng * w.nmm + 1);
-        @memcpy(mi2[0 .. ng * w.nmm], mi[0 .. ng * w.nmm]);
-        const mu2 = try w.alloc.alloc(u32, ng * w.nmm + 1);
-        @memcpy(mu2[0 .. ng * w.nmm], mu[0 .. ng * w.nmm]);
-        const mh2 = try w.alloc.alloc(u8, ng * w.nmm + 1);
-        @memcpy(mh2[0 .. ng * w.nmm], mh[0 .. ng * w.nmm]);
-        w.out_first = f2;
-        w.out_cnt = c2;
-        w.out_sums = s2;
-        w.out_mi = mi2;
-        w.out_mu = mu2;
-        w.out_mh = mh2;
+        if (xfer) {
+            w.out_first = rf;
+            w.out_cnt = rc;
+            w.out_sums = rs;
+            w.out_mi = mi;
+            w.out_mu = mu;
+            w.out_mh = mh;
+        } else {
+            const f2 = try w.alloc.alloc(u32, ng);
+            @memcpy(f2, rf[0..ng]);
+            const c2 = try w.alloc.alloc(u32, ng);
+            @memcpy(c2, rc[0..ng]);
+            const s2 = try w.alloc.alloc(i64, ng * w.ns + 1);
+            @memcpy(s2[0 .. ng * w.ns], rs[0 .. ng * w.ns]);
+            const mi2 = try w.alloc.alloc(i64, ng * w.nmm + 1);
+            @memcpy(mi2[0 .. ng * w.nmm], mi[0 .. ng * w.nmm]);
+            const mu2 = try w.alloc.alloc(u32, ng * w.nmm + 1);
+            @memcpy(mu2[0 .. ng * w.nmm], mu[0 .. ng * w.nmm]);
+            const mh2 = try w.alloc.alloc(u8, ng * w.nmm + 1);
+            @memcpy(mh2[0 .. ng * w.nmm], mh[0 .. ng * w.nmm]);
+            w.out_first = f2;
+            w.out_cnt = c2;
+            w.out_sums = s2;
+            w.out_mi = mi2;
+            w.out_mu = mu2;
+            w.out_mh = mh2;
+        }
         w.ng = ng;
     }
 };
@@ -3230,6 +3270,17 @@ fn fastGroupAgg(
         const nsh = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (nsh >= T and nsh <= 128 and std.math.isPowerOfTwo(nsh)) SH = nsh;
     }
+    const ph_on = std.c.getenv("ZHDB_PHASE") != null;
+    const ph_start: i128 = nowNs();
+    var ph_last: i128 = ph_start;
+    const PhMark = struct {
+        fn mark(on: bool, last: *i128, name: []const u8) void {
+            if (!on) return;
+            const now = nowNs();
+            std.debug.print("  [phase] {s} {d} us\n", .{ name, @divTrunc(now - last.*, 1000) });
+            last.* = now;
+        }
+    };
     const counts = try alloc.alloc(usize, SH + 1);
     defer alloc.free(counts);
     @memset(counts, 0);
@@ -3269,6 +3320,7 @@ fn fastGroupAgg(
         }
         for (0..T) |ti| if (ht[ti]) |th| th.join();
     }
+    PhMark.mark(ph_on, &ph_last, "hist");
     for (0..SH) |b| {
         var c: usize = 0;
         for (0..T) |ti| c += lcounts[ti * SH + b];
@@ -3277,7 +3329,7 @@ fn fastGroupAgg(
     for (1..SH + 1) |k| counts[k] += counts[k - 1];
     const order = try alloc.alloc(u32, n);
     defer alloc.free(order);
-    {
+    if (offBy("ZHDB_SERIAL_ORDER", "serialorder")) {
         const cur = try alloc.alloc(usize, SH);
         defer alloc.free(cur);
         @memcpy(cur, counts[0..SH]);
@@ -3287,7 +3339,53 @@ fn fastGroupAgg(
             order[cur[b]] = @intCast(i);
             cur[b] += 1;
         }
+    } else {
+        const bases = try alloc.alloc(usize, T * SH);
+        defer alloc.free(bases);
+        for (0..SH) |b| {
+            var acc = counts[b];
+            for (0..T) |ti| {
+                bases[ti * SH + b] = acc;
+                acc += lcounts[ti * SH + b];
+            }
+        }
+        const OW = struct {
+            keys: []const KeySrc,
+            kc: usize,
+            sel: Sel,
+            order: []u32,
+            bases: []const usize,
+            sh: usize,
+            shards: usize,
+            start: usize,
+            end: usize,
+            ti: usize,
+            fn run(x: *@This()) void {
+                const mask = x.sh - 1;
+                var cur: [128]usize = undefined;
+                for (0..x.shards) |b| cur[b] = x.bases[x.ti * x.shards + b];
+                var i = x.start;
+                while (i < x.end) : (i += 1) {
+                    const b: usize = @intCast(fastKeyHash(x.keys, x.kc, x.sel.at(i)) & mask);
+                    x.order[cur[b]] = @intCast(i);
+                    cur[b] += 1;
+                }
+            }
+        };
+        const ochunk = (n + T - 1) / T;
+        var ow: [16]OW = undefined;
+        var ot: [16]?std.Thread = undefined;
+        for (0..T) |ti| {
+            const s0 = ti * ochunk;
+            const e0 = @min(s0 + ochunk, n);
+            ow[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .order = order, .bases = bases, .sh = SH, .shards = SH, .start = s0, .end = e0, .ti = ti };
+            ot[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, OW.run, .{&ow[ti]}) catch null;
+            if (ot[ti] == null and s0 < e0) ow[ti].run();
+        }
+        for (0..T) |ti| if (ot[ti]) |th| th.join();
     }
+    PhMark.mark(ph_on, &ph_last, "order");
+    const pk_on = (kc == 1 or (kc == 2 and group_keys[0].ids != null and group_keys[1].ids != null)) and !offBy("ZHDB_NO_PK", "nopk");
     var ws: [128]FastAggShard = undefined;
     {
         var base: usize = 0;
@@ -3297,13 +3395,19 @@ fn fastGroupAgg(
             for (base..wend) |si| {
                 const lo = counts[si];
                 const hi = counts[si + 1];
-                ws[si] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator };
+                ws[si] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator, .pk_mode = pk_on };
                 ths[si - base] = std.Thread.spawn(.{ .stack_size = 2 << 20 }, FastAggShard.run, .{&ws[si]}) catch null;
                 if (ths[si - base] == null) ws[si].run();
             }
             for (0..wend - base) |k| if (ths[k]) |th| th.join();
         }
     }
+    PhMark.mark(ph_on, &ph_last, "agg");
+    if (ph_on) std.debug.print("  [phase] total-groups {d}\n", .{blk: {
+        var tt: usize = 0;
+        for (ws[0..SH]) |w| tt += w.ng;
+        break :blk tt;
+    }});
     for (ws[0..SH]) |w| if (w.err) |e| return e;
     var total: usize = 0;
     for (ws[0..SH]) |w| total += w.ng;
@@ -3482,6 +3586,8 @@ fn fastGroupAgg(
         if (w.out_mu.len > 0) std.heap.page_allocator.free(w.out_mu);
         if (w.out_mh.len > 0) std.heap.page_allocator.free(w.out_mh);
     }
+    PhMark.mark(ph_on, &ph_last, "merge");
+    if (ph_on) std.debug.print("  [phase] total {d} us\n", .{@divTrunc(nowNs() - ph_start, 1000)});
     return .{ .groups = groups, .accs = accs };
 }
 
