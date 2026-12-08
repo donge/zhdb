@@ -121,7 +121,7 @@ pub const ChunkArena = struct {
 pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
-triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, uniq_state: []u8 = &.{},
+triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, dord_col: u32 = 0xFFFF_FFFF, dord: []u32 = &.{}, uniq_state: []u8 = &.{},
 keyidx: []?*KeyIndex = &.{}, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
 const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
@@ -158,7 +158,7 @@ dl.deinit(); dlp.* = null; continue; } if (dl.tab.len > 0) { self.heap.free(dl.t
 const ord_opt: ?[]u32 = a.alloc(u32, dl.ndv) catch null; const rk_opt: ?[]u32 = a.alloc(u32, dl.ndv) catch null; if (ord_opt != null and rk_opt != null) { const ord = ord_opt.?; const rk = rk_opt.?; for (ord, 0..) |*o, i| o.* = @intCast(i);
 const Ctx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { const sx = ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]]; const sy = ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]];
 return std.mem.order(u8, sx, sy) == .lt; } }; std.mem.sort(u32, ord, Ctx{ .offs = dl.offs, .bytes = dl.bytes[0..dl.used] }, Ctx.less); for (ord, 0..) |id, pos| rk[id] = @intCast(pos); rank = rk;
-byrank = ord; } } self.enc[ci] = .{ .ids = dl.ids[0..nrows], .first = first, .rank = rank, .byrank = byrank, .counts = if (dl.ndv <= 2_000_000) counts else &.{}, }; var offs: []u32 = dl.offs[0 .. dl.ndv + 1];
+byrank = ord; } } self.enc[ci] = .{ .ids = dl.ids[0..nrows], .first = first, .rank = rank, .byrank = byrank, .counts = counts, }; var offs: []u32 = dl.offs[0 .. dl.ndv + 1];
 if (dl.offs.len > offs.len) { if (a.alloc(u32, offs.len)) |sh| { @memcpy(sh, offs); if (dl.offs.len > 0) self.heap.free(dl.offs.ptr[0..dl.offs.len]); offs = sh; } else |_| {} } var bytes: []u8 = dl.bytes[0..dl.used];
 if (dl.bytes.len > bytes.len + 65536) { if (self.heap.remap(dl.bytes[0..dl.bytes.len], bytes.len)) |nb| bytes = nb; } self.data[ci] = .{ .strs = .{ .offsets = offs, .bytes = bytes,
 .dict_ids = dl.ids[0..nrows], } }; dl.deinit(); dlp.* = null; } } pub fn finalizeLoad(self: *Table) !void { try self.finishDictLoad(); self.compactStrings(); const a = self.arena.allocator();
@@ -285,7 +285,7 @@ for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } if (ok) { const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
 for (ids, 0..) |id, ri| { if (has_nulls and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } self.enc[ci] = .{ .ids = ids, .first = first.items, .counts = counts }; } }
-for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 2_000_000) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
+for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 64 * 1024 * 1024) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
 var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); for (0..self.nrows) |ri| { const gop = try map.getOrPut(strs.at(ri)); if (!gop.found_existing) { gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
 for (ids, 0..) |id, ri| { if (has_nulls_s and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } if (first.items.len > 100_000) { self.enc[ci] = .{ .ids = ids, .first = first.items,
@@ -1702,7 +1702,104 @@ for (workers, 0..) |*w, i| { try out.appendSlice(alloc, w.out.items); arenas[i].
 k: usize, ) !void { if (k == 0) { rows.clearRetainingCapacity(); return; } const vals: []const i64 = try t.intsView(alloc, ci); const K = struct { key: i64, ri: u32 }; var best = std.ArrayList(K).empty; defer best.deinit(alloc); for (rows.items) |ri| {
 const key = vals[ri]; if (best.items.len == k) { const worst = best.items[k - 1].key; const better = if (desc) key > worst else key < worst; if (!better) continue; _ = best.pop();
 } var at: usize = 0; while (at < best.items.len) : (at += 1) { const cur = best.items[at].key; const after = if (desc) key > cur else key < cur; if (after) break; } try best.insert(alloc, at, .{ .key = key, .ri = ri });
-} rows.clearRetainingCapacity(); for (best.items) |b| try rows.append(alloc, b.ri); } fn topKRank( t: *Table, alloc: std.mem.Allocator, enc: Encoding, desc: bool, rows: *std.ArrayList(u32),
+} rows.clearRetainingCapacity(); for (best.items) |b| try rows.append(alloc, b.ri); } fn strPrefix8(s: []const u8) u64 {
+    var v: u64 = 0;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) v = (v << 8) | (if (i < s.len) s[i] else 0);
+    return v;
+}
+
+fn ensureRankLazy(t: *Table, ci: usize) bool {
+    if (t.dord_col == @as(u32, @intCast(ci)) and t.dord.len > 0) return true;
+    if (ci >= t.enc.len) return false;
+    const e = if (t.enc[ci]) |*p| p else return false;
+    const ndv = e.first.len;
+    if (ndv <= 1 or ndv > 64 * 1024 * 1024) return false;
+    const a = t.cache_alloc orelse t.arena.allocator();
+    const ord = a.alloc(u32, ndv) catch return false;
+    const keys = a.alloc(u64, ndv) catch return false;
+    const strs = t.data[ci].strs;
+    for (0..ndv) |id| keys[id] = strPrefix8(strs.at(e.first[id]));
+    for (ord, 0..) |*o, i| o.* = @intCast(i);
+    const KeyCtx = struct {
+        keys: []const u64,
+        fn less(ctx: @This(), x: u32, y: u32) bool {
+            return ctx.keys[x] < ctx.keys[y];
+        }
+    };
+    std.mem.sort(u32, ord, KeyCtx{ .keys = keys }, KeyCtx.less);
+    const StrCtx = struct {
+        strs: StrData,
+        first: []const u32,
+        fn less(ctx: @This(), x: u32, y: u32) bool {
+            return std.mem.order(u8, ctx.strs.at(ctx.first[x]), ctx.strs.at(ctx.first[y])) == .lt;
+        }
+    };
+    var i: usize = 0;
+    while (i < ndv) {
+        var j: usize = i + 1;
+        while (j < ndv and keys[ord[j]] == keys[ord[i]]) j += 1;
+        if (j - i > 1) std.mem.sort(u32, ord[i..j], StrCtx{ .strs = strs, .first = e.first }, StrCtx.less);
+        i = j;
+    }
+    t.dord_col = @intCast(ci);
+    t.dord = ord;
+    return true;
+}
+
+fn dictPredShape(t: *Table, ci: usize, e: *sql.Expr) bool {
+    switch (e.*) {
+        .binary => |b| {
+            if (b.op == .and_op) return dictPredShape(t, ci, b.lhs) and dictPredShape(t, ci, b.rhs);
+            if (b.op != .eq and b.op != .neq) return false;
+            const lhs_ci = orderColIndex(t, b.lhs);
+            const rhs_ci = orderColIndex(t, b.rhs);
+            const lhs_str = b.lhs.* == .string;
+            const rhs_str = b.rhs.* == .string;
+            return (lhs_ci != null and lhs_ci.? == ci and rhs_str) or (rhs_ci != null and rhs_ci.? == ci and lhs_str);
+        },
+        else => return false,
+    }
+}
+
+fn dictPredEval(t: *Table, ci: usize, id: u32, e: *sql.Expr) bool {
+    const b = e.binary;
+    if (b.op == .and_op) return dictPredEval(t, ci, id, b.lhs) and dictPredEval(t, ci, id, b.rhs);
+    const strs = t.data[ci].strs;
+    const firsts = t.enc[ci].?.first;
+    const s = strs.at(firsts[id]);
+    const lit: []const u8 = switch (b.rhs.*) { .string => |x| x, else => switch (b.lhs.*) { .string => |x| x, else => "" } };
+    const eq = std.mem.eql(u8, s, lit);
+    return if (b.op == .eq) eq else !eq;
+}
+
+fn dictOrderedTake(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, rows: *std.ArrayList(u32), k: usize) !bool {
+    if (sel.order_by.len != 1 or k == 0) return false;
+    const item = sel.order_by[0];
+    const ci = orderColIndex(t, item.expr) orelse return false;
+    if (ci >= t.data.len or t.data[ci] != .strs) return false;
+    if (ci >= t.enc.len or t.enc[ci] == null) return false;
+    if (sel.where) |w| if (!dictPredShape(t, ci, w)) return false;
+    if (!ensureRankLazy(t, ci)) return false;
+    const e = t.enc[ci].?;
+    const nd = t.dord.len;
+    if (nd == 0 or e.counts.len != e.first.len) return false;
+    var got = std.ArrayList(u32).empty;
+    defer got.deinit(alloc);
+    var pos: usize = 0;
+    while (pos < nd and got.items.len < k) : (pos += 1) {
+        const id = if (item.desc) t.dord[nd - 1 - pos] else t.dord[pos];
+        if (sel.where) |w| if (!dictPredEval(t, ci, id, w)) continue;
+        var n: usize = @min(@as(usize, e.counts[id]), k - got.items.len);
+        while (n > 0) : (n -= 1) try got.append(alloc, e.first[id]);
+    }
+    if (got.items.len == 0) return false;
+    rows.clearRetainingCapacity();
+    try rows.appendSlice(alloc, got.items);
+    return true;
+}
+
+fn topKRank( t: *Table, alloc: std.mem.Allocator, enc: Encoding, desc: bool, rows: *std.ArrayList(u32),
 k: usize, ) !void { if (k == 0) { rows.clearRetainingCapacity(); return; } _ = t; const K = struct { key: u32, ri: u32 }; var best = std.ArrayList(K).empty; defer best.deinit(alloc); for (rows.items) |ri| { const key = enc.rank[@intCast(enc.ids[ri])];
 if (best.items.len == k) { const worst = best.items[k - 1].key; const better = if (desc) key > worst else key < worst; if (!better) continue; _ = best.pop(); } var at: usize = 0; while (at < best.items.len) : (at += 1) {
 const cur = best.items[at].key; const after = if (desc) key > cur else key < cur; if (after) break; } try best.insert(alloc, at, .{ .key = key, .ri = ri }); } rows.clearRetainingCapacity(); for (best.items) |b| try rows.append(alloc, b.ri);
@@ -1779,7 +1876,7 @@ fn topKOrderedInt(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, rows: *
 fn projectRows(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, selection: []u32) !?QueryResult {
 var rows = std.ArrayList([]Value).empty; defer rows.deinit(alloc); var cols = std.ArrayList([]const u8).empty; defer cols.deinit(alloc); var idx_list = std.ArrayList(u32).empty; defer idx_list.deinit(alloc);
 try idx_list.appendSlice(alloc, selection); if (sel.order_by.len > 0) { for (sel.order_by) |o| if (!supportedOrder(t, o.expr, sel)) return null; const limit = if (sel.limit) |l| exprUsize(t, l) else null;
-const offset = if (sel.offset) |o| exprUsize(t, o) else 0; if (limit) |lim| { const k = lim + offset; var done = false; if (std.c.getenv("ZHDB_NO_ORDTOP") == null and try topKOrderedInt(t, alloc, sel, &idx_list, k)) done = true; if (sel.order_by.len == 2 and k * 4 < idx_list.items.len and !sel.order_by[0].desc and !sel.order_by[1].desc) {
+const offset = if (sel.offset) |o| exprUsize(t, o) else 0; if (limit) |lim| { const k = lim + offset; var done = false; if (!offBy("ZHDB_NO_DICTTOP", "nodicttop") and try dictOrderedTake(t, alloc, sel, &idx_list, k)) done = true; if (std.c.getenv("ZHDB_NO_ORDTOP") == null and try topKOrderedInt(t, alloc, sel, &idx_list, k)) done = true; if (sel.order_by.len == 2 and k * 4 < idx_list.items.len and !sel.order_by[0].desc and !sel.order_by[1].desc) {
 const c0: ?usize = switch (sel.order_by[0].expr.*) { .column_idx => |x| x.idx, .column => |name| t.find(name), else => null, }; const c1: ?usize = switch (sel.order_by[1].expr.*) {
 .column_idx => |x| x.idx, .column => |name| t.find(name), else => null, }; if (c0 != null and c1 != null) { const ci0 = c0.?; const ci1 = c1.?; if (t.data[ci0].isInt()) { if (t.enc[ci1]) |e1| {
 if (e1.rank.len > 0) { try topKIntRank(t, alloc, ci0, e1, false, &idx_list, k); done = true; } } } } } if (!done and sel.order_by.len == 1 and k * 4 < idx_list.items.len) { const item = sel.order_by[0];

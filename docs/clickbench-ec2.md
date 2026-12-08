@@ -1760,6 +1760,37 @@ execution, not caching:
 These are implementable in zhdb without an engine rewrite: q25 (457 ms), q20
 (377 ms), q27 (802 ms) and q18 (242 ms) alone account for ~1.8 s of the 11.38 s.
 
+### Dictionary-ordered LIMIT shortcut (11.77 -> 11.20 s median)
+
+The aligned comparison showed q25 (SELECT SearchPhrase FROM hits WHERE
+SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10) at 457 ms versus Rayforce's
+1.2 ms. The row-level top-k costs O(n) over 100M rows; the answer is fully
+determined by the dictionary.
+
+Three pieces, all exact:
+
+  * per-dictionary-id counts are now kept for large dictionaries (100M decode
+    already computed them but discarded above ndv 2M; +~300 MB);
+  * a lexicographic order of the dictionary is built lazily on first use with an
+    8-byte prefix sort plus tie-breaking by full string, stored in a private
+    table field (so no other query's plan changes - writing it into
+    Encoding.rank had regressed q26 from ~300 to 504 ms);
+  * ORDER BY <dict string> LIMIT k with predicates only on that same column is
+    answered by walking the order and emitting counts[id] rows per value, so
+    duplicate values still occupy their slots.
+
+Measured at 100M:
+
+    q25 457 -> ~5 ms   (Q25_SAME: fast and slow paths byte-identical)
+    gate 10.959 / 11.196 / 11.455 s   median 11.196 s   (was 11.77-11.83)
+    VmHWM 15.07 GB, 129/129 no errors
+    per-query bests: q33 1495, q27 788, q14 786, q31 759, q5 569,
+                     q10 550, q32 549, q9 449, q16 400, q20 374 ms
+
+The next item on the same list is q20 (COUNT(*) WHERE URL LIKE ...), 374 ms,
+which needs a dictionary-level LIKE (matching dict-id bitmap) rather than a
+100M-row scan.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
