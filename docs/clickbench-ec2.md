@@ -1517,35 +1517,6 @@ Two ways to remove it, both exact:
 
 Option 1 removes the cost on every run rather than only on repeats.
 
-### Integer key for CASE group keys (11.959 -> 11.770 s)
-
-The Src/Dst statement (see the previous section) spent ~310 ms per run interning
-~0.7M distinct Referer strings for a CASE group key. aggregate now detects that
-shape (caseColLit with a dictionary-encoded string THEN column and an empty ELSE
-literal) and builds an i32 key column instead:
-
-    key = (cond and referer_id != empty_dict_id) ? referer_id + 1 : 0
-
-The SELECT item is left unrewritten, so the displayed value still comes from
-evaluating the CASE on the group's representative row. The empty dictionary
-entry is found by scanning the dictionary offsets for a zero-length string
-(~10 ms), so the ELSE bucket and a literal '' Referer still merge exactly as
-before.
-
-Measured at 100M:
-
-    materialize-case-int: 167-182 ms      (was materialize-dict 306-313 ms)
-    suite: 11.410 / 11.886 / 11.770 s     median 11.770 s   (was 11.959)
-    VmHWM 14.75 GB, 0 errors on all 129 queries in all three runs
-    deterministic full output of that statement: same md5 as before
-      (354,662 groups at 10M; stable across two 100M runs)
-
-Caveat: that statement ends with ORDER BY PageViews DESC LIMIT 10 OFFSET 1000,
-and its counts are heavily tied (13 each). The complete group set is identical,
-but which tied rows fall inside the OFFSET window changes, because the key
-column type changes the aggregation plan. The same class of tie difference was
-already accepted when comparing q32/q33 against Rayforce.
-
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On

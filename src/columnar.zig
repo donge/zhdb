@@ -3906,55 +3906,7 @@ try bytes.appendSlice(alloc, piece); blen = @intCast(bytes.items.len); offs[ri +
 offs[ri] = blen; const u = sd.at(ri); try bytes.appendSlice(alloc, hostOfUrl(u) orelse u); blen = @intCast(bytes.items.len); } offs[n] = blen; } else { for (0..n) |ri| { offs[ri] = blen;
 const res = strExprSlice(t, expr, ri) orelse ""; try bytes.appendSlice(alloc, res); blen = @intCast(bytes.items.len); } offs[n] = blen; } data[ncols] = .{ .strs = .{ .offsets = offs, .bytes = bytes.items } }; t2.cols = cols;
 t2.data = data; t2.enc = enc; t2.valid = valid; t2.keyidx = keyidx; t2.stats = stats; prof("materialize-bytes"); try buildStrEncodingSel(t2, alloc, ncols, keep, selection); prof("materialize-dict");
-return t2; } fn materializeCaseIntKey(t: *Table, alloc: std.mem.Allocator, e: *sql.Expr, selection: Sel) !?*Table {
-    const shape = caseColLit(t, e) orelse return null;
-    if (shape.col >= t.enc.len or shape.col >= t.data.len) return null;
-    const be = t.enc[shape.col] orelse return null;
-    if (t.data[shape.col] != .strs) return null;
-    if (shape.lit.len != 0) return null;
-    const sd = t.data[shape.col].strs;
-    var lit_id: u32 = 0xFFFF_FFFF;
-    var k: usize = 0;
-    while (k < be.first.len) : (k += 1) {
-        if (sd.offsets[k] == sd.offsets[k + 1]) { lit_id = @intCast(k); break; }
-    }
-    const n = t.nrows;
-    const keys = try alloc.alloc(i32, n);
-    @memset(keys, 0);
-    const nsel = selection.len();
-    var si: usize = 0;
-    while (si < nsel) : (si += 1) {
-        const ri = selection.at(si);
-        const cv = evalScalar(t, shape.cond, ri);
-        const truth = switch (cv) { .null => false, .int => |x| x != 0, .float => |x| x != 0, .str => |x| x.len != 0, .boolean => |b| b };
-        if (!truth) continue;
-        const bid = be.ids[ri];
-        keys[ri] = if (bid == lit_id) 0 else @as(i32, @intCast(bid)) + 1;
-    }
-    const ncols = t.cols.len;
-    const t2 = try alloc.create(Table);
-    t2.* = t.*;
-    const cols = try alloc.alloc(Column, ncols + 1);
-    @memcpy(cols[0..ncols], t.cols);
-    cols[ncols] = .{ .name = "__ckey", .kind = .int };
-    const data = try alloc.alloc(Data, ncols + 1);
-    @memcpy(data[0..ncols], t.data);
-    data[ncols] = .{ .ints32 = keys };
-    const enc = try alloc.alloc(?Encoding, ncols + 1);
-    @memcpy(enc[0..ncols], t.enc);
-    enc[ncols] = null;
-    const valid = try alloc.alloc(?[]u8, ncols + 1);
-    @memcpy(valid[0..ncols], t.valid);
-    valid[ncols] = null;
-    const keyidx = try alloc.alloc(?*KeyIndex, ncols + 1);
-    @memset(keyidx, null);
-    const stats = try alloc.alloc(?[]BlockStat, ncols + 1);
-    @memset(stats, null);
-    t2.cols = cols; t2.data = data; t2.enc = enc; t2.valid = valid; t2.keyidx = keyidx; t2.stats = stats;
-    return t2;
-}
-
-fn materializeIntKeyColumn(t: *Table, alloc: std.mem.Allocator, expr: *sql.Expr, selection: Sel) !?*Table { const arr = (try exprEpochKey(t, alloc, expr, selection)) orelse return null;
+return t2; } fn materializeIntKeyColumn(t: *Table, alloc: std.mem.Allocator, expr: *sql.Expr, selection: Sel) !?*Table { const arr = (try exprEpochKey(t, alloc, expr, selection)) orelse return null;
 const ncols = t.cols.len; const t2 = try alloc.create(Table); t2.* = t.*; const cols = try alloc.alloc(Column, ncols + 1); @memcpy(cols[0..ncols], t.cols); cols[ncols] = .{ .name = "__ekey", .kind = .int };
 const data = try alloc.alloc(Data, ncols + 1); @memcpy(data[0..ncols], t.data); data[ncols] = .{ .ints = arr }; const enc = try alloc.alloc(?Encoding, ncols + 1); @memcpy(enc[0..ncols], t.enc);
 enc[ncols] = null; const valid = try alloc.alloc(?[]u8, ncols + 1); @memcpy(valid[0..ncols], t.valid); valid[ncols] = null; const keyidx = try alloc.alloc(?*KeyIndex, ncols + 1); @memset(keyidx, null);
@@ -3962,8 +3914,7 @@ const stats = try alloc.alloc(?[]BlockStat, ncols + 1); @memset(stats, null); t2
 return t2; } fn aggregate(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, specs: []const AggSpec, selection: Sel, full_scan: bool, s: *Scratch) !?QueryResult {
     if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [aggregate-entry] gb={d} nspec={d} nsel={d}\n", .{ sel.group_by.len, specs.len, selection.len() }); s.reset(); profReset();
 if (sel.group_by.len > 0) { var replaced = false; var cur: *Table = t; const gb = try alloc.alloc(*sql.Expr, sel.group_by.len); const items = try alloc.alloc(sql.SelectItem, sel.items.len);
-@memcpy(items, sel.items); for (sel.group_by, 0..) |g, gi| { gb[gi] = g; if (colIndex(cur, g) != null) continue;
-            if (g.* == .case_expr) { if (try materializeCaseIntKey(cur, alloc, g, selection)) |t3| { const nc3 = t3.cols.len - 1; const kexpr = try alloc.create(sql.Expr); kexpr.* = .{ .column_idx = .{ .idx = @intCast(nc3), .name = t3.cols[nc3].name } }; gb[gi] = kexpr; cur = t3; replaced = true; prof("materialize-case-int"); continue; } } if (!strExprOk(cur, g)) { const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
+@memcpy(items, sel.items); for (sel.group_by, 0..) |g, gi| { gb[gi] = g; if (colIndex(cur, g) != null) continue; if (!strExprOk(cur, g)) { const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
 if (try materializeIntKeyColumn(cur, alloc, gb_expr, selection)) |t3| { const nc3 = t3.cols.len - 1; const kexpr = try alloc.create(sql.Expr); kexpr.* = .{ .column_idx = .{ .idx = @intCast(nc3), .name = t3.cols[nc3].name } };
 gb[gi] = kexpr; cur = t3; replaced = true; prof("materialize-int-key"); } continue; } const host_expr_src = hostExprCol(cur, g); const is_host = host_expr_src != null; if (!is_host and g.* != .case_expr) continue;
 if (host_expr_src) |hs| {
