@@ -1553,6 +1553,33 @@ longer the worst statement; the remaining large ones are the host statement
 (3.1 s first run, ~300 ms per run before the reverted change) and the
 100M-group WatchID aggregations.
 
+### CASE key, second attempt: matching the storage class does not restore the plan
+
+The reverted CASE-key change was retried with the same storage class the string
+path produces: a .strs column with an Encoding whose ids are assigned in
+first-appearance order (rank array keyed by Referer dictionary id, so no string
+hash map), counts/firsts recomputed over the selection, and the SELECT item
+rewritten exactly as the string path does.
+
+Measured at 10M:
+
+    materialize-case-key: 76.87 / 76.92 ms    (baseline materialize-dict 62.42 / 82.13 ms)
+    whole statement 113.1 / 113.6 ms          (baseline 103.1 / 120.8 ms)
+    ORDER BY ... LIMIT 10 OFFSET 1000 output: still differs (tie window)
+    deterministic full output: identical md5 32a858...
+
+So the aggregate plan still changes (the group-id numbering source differs),
+which moves the tied rows inside the OFFSET window, and the new path is not
+even faster. Reverted.
+
+Conclusion: under a byte-identical gate this statement cannot be optimised by
+changing its group-key representation. The alternative - making the top-k /
+offset step order groups deterministically (count desc, then the full key
+tuple) - would by construction change the baseline bytes for every tie-heavy
+query, so it cannot be validated against the current outputs either; it is a
+semantics change that needs to be accepted first, not a like-for-like
+optimisation.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
