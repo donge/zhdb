@@ -1419,6 +1419,41 @@ returned 0 errors in all three runs, and the 100M outputs are byte-identical
 between noh32 and h32 for the tie-saturated q33 top-10, the UserID top-10, the
 q31-style 2-key top-10 and the RegionID COUNT(DISTINCT) result.
 
+### The in-suite "q33 is 1.5 s" was a label mismatch, and the per-query drop is not the cause
+
+The gate reports per-query minima by position in the wire file. The position
+labelled q32 is the WatchID+ClientIP aggregation (SELECT #32, line 34); the one
+labelled q33 is the 3-key UserID, EXTRACT(minute FROM to_timestamp(EventTime)),
+SearchPhrase aggregation (SELECT #33, line 35). The WatchID query had been
+compared against isolated runs of itself, but against the suite figure of the
+3-key query, which reads as a 2x suite penalty that does not exist.
+
+A full 129-query run with ZHDB_PROF=1 and ZHDB_PHASE=1 shows, per statement:
+
+    WatchID+ClientIP
+      [exec] id=30 ms=955      (first run; later runs 560-670)
+      [phase] hist 21 / order 44 / agg 505 / merge 171 us   total 741 ms
+    3-key EXTRACT(minute)
+      [exec] id=33 ms=4871     (first run)
+      [prof] materialize-dict: 3409.48 ms
+      [phase] hist 11 / order 20 / agg 980 / merge 7 us     total 1018 ms
+      materialize-dict repeats at 299 / 299 / 303 ms in later runs
+
+So the WatchID aggregation costs 559-668 ms inside the suite, matching its
+isolated 654-701 ms. The 1.52 s "q33" is the 3-key derived-key statement, and
+its cost is ~300 ms of per-run derived-string materialization plus ~1.0 s of
+aggregation over 81M rows into 3.0M groups.
+
+Per-query column drop. The serve path madvise(DONTNEED)s the whole table
+mapping after a query when RSS exceeds ZHDB_QUERY_DROP_MB (default 10 GB).
+Disabling it (ZHDB_QUERY_DROP_MB=0) measured
+
+    11.531 / 11.817 / 11.862 s   median 11.817   VmHWM 25.0 GB
+
+i.e. 0.14 s better (inside the spread) at a peak that fails the 18 GB gate, and
+per-query times were unchanged (WatchID 1520 ms, q31 776 ms). The drop is
+therefore not what makes any statement slow, and the low-RSS default stays.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
