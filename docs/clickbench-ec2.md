@@ -1481,6 +1481,42 @@ median did not improve, so the change was reverted. Making this cache work
 needs the shared base table to be plumbed explicitly into the columnar
 aggregation entry points rather than relying on the per-statement table.
 
+### The 310 ms/run materialization is a CASE group key, not a host expression
+
+Instrumenting every materialize-dict with the preceding [aggregate-entry] line
+shows 9 calls per three suite passes:
+
+    1 x  gb=1 nspec=4 nsel=81032736    (Referer host / big scan, 3079 ms cold)
+    8 x  gb=5 nspec=1 nsel=722688      (306-313 ms each)
+
+The second group is one statement repeated: ClickBench's Src/Dst query
+
+    SELECT TraficSourceID, SearchEngineID, AdvEngineID,
+           CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src,
+           URL AS Dst, COUNT(*)
+    FROM hits
+    WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0
+    GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ...
+
+Its group key is a CASE over a dictionary-encoded string column, so it takes
+materializeStrColumn's caseColLit branch, which per selected row evaluates the
+condition and interns the Referer text (sd.at + StringHashMap over ~0.7M
+distinct referers for this filter). The earlier cross-statement cache only
+covered the host branch, which is why it could not help this statement.
+
+Two ways to remove it, both exact:
+
+  1. Integer key instead of string interning: key = (cond and referer_id !=
+     empty_id) ? referer_id + 1 : 0. The group key becomes an i32/i64 column and
+     the output value is produced by evaluating the CASE on the group's
+     representative row, so no 100M-row string dictionary is built. Cost: one
+     n*4 (i32) array, ~400 MB at 100M.
+  2. Cache the case materialization across statements keyed by (condition shape,
+     selection hash), recomputing counts/firsts per query. Cost: ids only,
+     ~400 MB per cached expression.
+
+Option 1 removes the cost on every run rather than only on repeats.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
