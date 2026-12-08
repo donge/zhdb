@@ -1454,6 +1454,33 @@ i.e. 0.14 s better (inside the spread) at a peak that fails the 18 GB gate, and
 per-query times were unchanged (WatchID 1520 ms, q31 776 ms). The drop is
 therefore not what makes any statement slow, and the low-RSS default stays.
 
+### Host-expression materialization: cache implemented, works per statement, misses across the suite
+
+The 5-key, 722,688-row-selection statement pays materialize-dict ~299-311 ms on
+every suite run. The cost is hostOfUrl over the whole Referer dictionary
+(ndv ~27M at 100M), not the row loop. A cross-statement cache was implemented:
+the host branch caches ids + host dictionary (selection-independent) on the
+table and recomputes counts/firsts per query from the selection.
+
+Implemented and verified:
+
+    two consecutive executions of the host query at 100M
+      run 1  materialize-dict 3079.27 ms
+      run 2  materialize-agg-key 0.02 ms        HOST_CHECK_SAME (byte-identical)
+
+    gate (fresh server, three cold runs):
+      11.607 / 12.005 / 12.058 s   median 12.005   VmHWM 14.75 GB
+      before: 11.959 s median
+
+Inside the 129-query suite the cache still misses every time -
+materialize-dict fires eight times at 306-313 ms - because the statement that
+reaches aggregate() does not carry a stable table object between statements
+(the cache fields live on a per-statement table and cache_alloc can fall back
+to a statement-scoped arena), so the cache is never hit across the suite. The
+median did not improve, so the change was reverted. Making this cache work
+needs the shared base table to be plumbed explicitly into the columnar
+aggregation entry points rather than relying on the per-statement table.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
