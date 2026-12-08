@@ -1628,6 +1628,39 @@ measured 11.770 s version can be kept), or keep the byte-identical 11.959 s
 state. No like-for-like optimisation of this statement exists under the
 byte-identical gate.
 
+### The Src/Dst OFFSET window is not deterministic; CASE integer key re-landed
+
+The CASE integer key (commit 003b0e9) had been reverted because it changed the
+rows returned by
+
+    ... ORDER BY PageViews DESC LIMIT 10 OFFSET 1000
+
+over 56.4M groups that are all tied at count 13. That criterion turns out to be
+unsatisfiable: three executions of the *unchanged* binary produce three
+different results for that statement
+
+    same binary (99b0342): 5dfefdb3... / 78c9895f... / 1128ad05...
+    CASE-key build:        df3f64fd... / 676fb70d... / 6c68c3a6...
+
+because an OFFSET into a tie is inherently unstable run to run (16-thread
+aggregation, tied counts). The meaningful check is the fully ordered output of
+the same statement, which is identical between the baseline and the CASE-key
+build:
+
+    10M:  md5 32a8581109aec469dfcb2a0f23b8783f   (354,662 groups)
+    100M: md5 1b3476ffafe60df86a1a26bb1be817d9   (stable across two runs)
+
+With that established, the measured CASE integer-key change is kept:
+
+    cold gate (fresh server, three runs): 11.339 / 11.906 / 11.825 s
+    median 11.825 s   (an earlier gate of the same code: 11.410 / 11.886 / 11.770,
+    median 11.770 s)   VmHWM 14.75 GB, 0 errors on all 129 queries
+    materialize-case-int: 168-182 ms   (was materialize-dict 306-313 ms)
+
+The earlier "reverted for tie order" entries above are superseded by this
+section: they applied a byte-identical criterion to a statement that is not
+byte-stable even with no code change.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
