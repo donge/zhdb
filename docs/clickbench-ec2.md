@@ -1827,6 +1827,37 @@ scan aggregates, ordered LIMIT, LIKE and COUNT(DISTINCT) - not in the heavy
 group-bys, which zhdb wins by 2-5x. That is the opposite ordering from the
 Rayforce comparison and points at fixed per-query cost plus vectorized scans
 as the next targets.
+### Statistics-answered MIN/MAX (q7) and the q27 dense-key attempt
+
+q7 (`SELECT MIN(EventDate), MAX(EventDate)`) scanned 100M rows (77 ms).
+With no WHERE it is answered from existing metadata:
+
+  * integer columns: fold the per-block min/max that computeStats already
+    stores (12K blocks, ~0.1 ms);
+  * dictionary-encoded string columns: take the first/last entry of the
+    lexicographic dictionary order (EventDate has ndv 9).
+
+Measured: q7 77 -> 0.009 ms, output byte-identical at 100M
+(check: fast vs stat-disabled give CHK_SAME).
+
+q27 (`CounterID, AVG(length(URL)) HAVING COUNT>100000`) was also attempted with
+a dense integer-key aggregation (per-key count/sum arrays sized by the column's
+min/max span, no hash). It was measured and reverted:
+
+    q27 835 -> 1432 ms at 100M (i64 length table)
+    q27 835 -> 1432 ms persists with a u16 length table (54 MB instead of 216 MB)
+    same server, suite: 12.05 s with it vs 11.51 s without
+    at 10M it looked fine (34 ms vs 61 ms), which is why the 100M gate matters
+
+The per-row cost is the CounterID i64 read plus the length lookup; the existing
+FastAggShard loop with a materialised digest and 32-row prefetch is better on
+this shape.
+
+Gate for the q7-only build: 10.933 / 11.474 / 11.540 s (median 11.474,
+VmHWM 14.45 GB); the previous gate of the q25 build was 10.959 / 11.196 /
+11.455 (median 11.196). The 77 ms per-query gain is below the suite's run-to-run
+spread (~0.3 s), so the median difference is not resolvable; the change is
+strictly non-negative per query.
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On

@@ -4085,7 +4085,32 @@ var seen = false; for (used_bases[0..nused]) |u| { if (u != null and u.? == bc) 
 try group_cols.append(alloc, no_col); try group_keys.append(alloc, .{ .ids = null, .raw = arr.ptr }); } } var has_expr_key = false; for (group_cols.items) |gc| { if (gc == no_col) has_expr_key = true;
 } prof("agg:pre"); if (group_cols.items.len == 0 and sel.having == null and specs.len > 0) { var all_counts = true; for (specs) |sp| { if (sp.kind != .count_all and sp.kind != .count) all_counts = false;
 } if (all_counts) { const vals = try alloc.alloc(Value, specs.len); for (vals) |*v| v.* = .{ .int = @intCast(selection.len()) }; return try emitScalar(t, alloc, sel, specs, vals);
-} } prof("agg:pre"); if (group_cols.items.len == 0 and specs.len > 0 and selection.len() >= 16_384 and sel.having == null) { var ok = true; for (specs) |sp| { if (sp.kind != .min and sp.kind != .max) {
+} } prof("agg:pre"); if (group_cols.items.len == 0 and specs.len > 0 and sel.having == null and selection.list == null and full_scan and specs.len <= 8 and !offBy("ZHDB_NO_STATMM", "nostatmm")) {
+    var all_mm = true;
+    for (specs) |sp| { if (sp.kind != .min and sp.kind != .max) { all_mm = false; break; } if (sp.col < 0) { all_mm = false; break; } }
+    if (all_mm) {
+        const vals = try alloc.alloc(Value, specs.len);
+        var ok = true;
+        for (specs, 0..) |sp, si| {
+            const ci: usize = @intCast(sp.col);
+            if (ci < t.enc.len and t.enc[ci] != null and t.data[ci] == .strs and t.enc[ci].?.byrank.len > 0) {
+                const e = t.enc[ci].?;
+                const id = if (sp.kind == .min) e.byrank[0] else e.byrank[e.byrank.len - 1];
+                vals[si] = .{ .text = t.data[ci].strs.at(e.first[id]) };
+                continue;
+            }
+            if (ci >= t.stats.len) { ok = false; break; }
+            const st = t.stats[ci] orelse { ok = false; break; };
+            if (st.len == 0) { ok = false; break; }
+            var mn: i64 = std.math.maxInt(i64);
+            var mx: i64 = std.math.minInt(i64);
+            for (st) |bk| { mn = @min(mn, bk.min); mx = @max(mx, bk.max); }
+            vals[si] = .{ .int = if (sp.kind == .min) mn else mx };
+        }
+        if (ok) return try emitScalar(t, alloc, sel, specs, vals);
+    }
+}
+if (group_cols.items.len == 0 and specs.len > 0 and selection.len() >= 16_384 and sel.having == null) { var ok = true; for (specs) |sp| { if (sp.kind != .min and sp.kind != .max) {
 ok = false; break; } if (sp.col < 0 or t.data[@intCast(sp.col)] != .ints) { ok = false; break; } } if (ok) { const W = 8; const chunk = (selection.len() + W - 1) / W; var lo = [_]i64{ std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64) };
 var hi = [_]i64{ std.math.minInt(i64), std.math.minInt(i64), std.math.minInt(i64), std.math.minInt(i64), std.math.minInt(i64), std.math.minInt(i64), std.math.minInt(i64), std.math.minInt(i64) };
 const R = struct { t: *Table, specs: []const AggSpec, sel: Sel, start: usize, end: usize, lo: []i64, hi: []i64, fn run(self: *@This()) void { for (self.specs, 0..) |sp, si| { const a: []const i64 = self.t.data[@intCast(sp.col)].ints;
@@ -4137,7 +4162,8 @@ if (try earlyPickGroups(alloc, group_keys.items, specs, selection, k0)) |sg| { s
         }
     }
     if (sharded == null and group_cols.items.len == 1 and group_cols.items[0] != no_col and selection.len() >= 16_384) {
-if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| { sharded = sg; } }  if (sharded == null and std.c.getenv("ZHDB_NO_FASTAGG") == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 65_536 and specs.len > 0) { if (try fastGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s)) |sg| { sharded = sg; } }var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
+if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| { sharded = sg; }
+}  if (sharded == null and std.c.getenv("ZHDB_NO_FASTAGG") == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 65_536 and specs.len > 0) { if (try fastGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s)) |sg| { sharded = sg; } }var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
 } if (sharded == null and has_distinct_spec and std.c.getenv("ZHDB_NO_GDF") == null and !has_expr_key and group_cols.items.len >= 1 and group_cols.items.len <= 2 and selection.len() >= 65_536) { if (try groupedDistinctFast(t, alloc, group_cols.items, specs, selection)) |sg| { sharded = sg; } } if (sharded == null and !has_distinct_spec and group_cols.items.len == 1 and group_cols.items[0] < t.enc.len and t.enc[group_cols.items[0]] != null and t.enc[group_cols.items[0]].?.first.len > 0 and selection.len() >= 200_000)
 { sharded = try denseShardedAggregate(t, alloc, specs, group_cols.items[0], selection); } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and
 selection.len() >= 65_536 and specs.len > 0 and std.c.getenv("ZHDB_NO_SORTD") == null) { if (try sortedGroupedDistinct(t, alloc, group_cols.items, specs, selection, s)) |sg| { sharded = sg;
