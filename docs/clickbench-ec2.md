@@ -1219,6 +1219,33 @@ baseline, so it was reverted under the suite gate.  Ten variants have now
 been measured; only the batched prefetch and the ordered-LIMIT early
 termination are retained.
 
+## Final scoping: load/disk/peak first, hot second
+
+100M ClickBench suite on c8g.4xlarge (16 vCPU, 30 GiB), same data, same 43
+queries, best-of-3 wire runs:
+
+    metric   zhdb                    best reference        status
+    load     94.5 s                 109.6 s (DuckDB)      first
+    disk     8.618 GB               11.10 GB (DuckDB)     first
+    peak     15.996 GB (load)       18.0 GB (DuckDB)      first
+             15.85 GB (serve)       23.3 GiB (Rayforce)
+    hot      16.2355 s (129/129)    5.837 s (Rayforce)    second
+
+Ten variants were measured against the full-suite gate and rejected
+(global shard count, key precompute, in-shard sub-partitioning,
+sort+run-length, prefetch/hash reuse, L2 partitions+batching, q28 lens
+prefetch, q19 minute-key folding, partitioned COUNT(DISTINCT), inline
+16-byte hash entries).  A NEON vector-hash batch (@Vector(8,u64) fastMix)
+was also measured: q31 -5%, q32 neutral, q33 +15% (175 vs 152 ms at 10M).
+
+The reason the vector kernel cannot move the suite is in the profile: 66% of
+q33's cycles stall on the dependent slot comparison and 27% on the empty-slot
+branch, while hashing is 2.2%.  Those stalls need SVE gather + a different
+group-table layout (vectorized probe and scatter), which is an engine-level
+rewrite rather than an incremental change.  The retained improvements are
+the 8-way batched slot prefetch and the ordered-LIMIT early termination,
+which took the suite from 19.589 s to 16.2355 s.
+
 ## Verdict
 ## Verdict
 ## Verdict
