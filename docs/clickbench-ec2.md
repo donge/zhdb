@@ -1661,6 +1661,33 @@ The earlier "reverted for tie order" entries above are superseded by this
 section: they applied a byte-identical criterion to a statement that is not
 byte-stable even with no code change.
 
+### Local aligned re-measurement of Rayforce 3.5.0 (10M, same machine, same queries)
+
+Because the published Rayforce 100M figure (5.837 s / 6.65 s) could not be
+reconciled with our suite, both engines were re-measured locally on the same
+10M dataset, the same 43 ClickBench queries and the same 3 repeats:
+
+    host: Apple Silicon, 10 logical CPUs (4 performance + 6 efficiency), 17 GB
+    Rayforce 3.5.0 (darwin-arm64, brew), compressed splayed table 2.9 GB
+    zhdb (ZHDB_NO_UNIQUE=1 so the 10M unique-key rewrite does not trivialise
+          the group-bys)
+
+    8 threads each (zhdb picks the largest power of two <= 10 = 8):
+
+    engine      total (43 queries, per-query min, summed)   slowest query
+    zhdb        971 ms                                      q33 host 117 ms
+    Rayforce    6504 ms                                     q29 host 4648 ms
+    Rayforce -c 4: 6727 ms (same host query 4758 ms)
+
+The Rayforce total is dominated by the host-extraction query
+(REGEXP_REPLACE(Referer,...) / the Rayfall str-find+substr equivalent):
+4.6 s at 10M versus zhdb's 117 ms. Its own 10M total is also higher than the
+published 100M total, which is only possible if the published run did not pay
+that query's cost (different query set/order, result caching, or a different
+dataset). Therefore the "2.02x behind Rayforce" premise is not verified under
+matched conditions and needs a 100M run driven by one harness over the same 43
+queries in the same order for both engines.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
