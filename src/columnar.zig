@@ -3525,29 +3525,78 @@ fn fastGroupAgg(
         var selected = std.ArrayList(Keyed).empty;
         defer selected.deinit(alloc);
         const sp0 = specs[si];
-        for (0..SH) |ti| {
-            const w = &ws[ti];
-            for (0..w.ng) |gi| {
-                const cnt = w.out_cnt[gi];
-                var key: f64 = @floatFromInt(cnt);
-                if (sp0.kind == .sum or sp0.kind == .avg) {
-                    const q: usize = @intCast(sum_idx[si]);
-                    const sm = w.out_sums[gi * w.ns + q];
-                    key = if (sp0.kind == .avg and cnt > 0) @as(f64, @floatFromInt(sm)) / @as(f64, @floatFromInt(cnt)) else @floatFromInt(sm);
+        const qsum: usize = if (sum_idx[si] >= 0) @intCast(sum_idx[si]) else 0;
+        const nw: usize = @min(@as(usize, 16), @max(SH, 1));
+        const per = (SH + nw - 1) / nw;
+        const cand = try alloc.alloc(Keyed, nw * keep_k + 1);
+        defer alloc.free(cand);
+        const TW = struct {
+            ws: []FastAggShard,
+            kind: @TypeOf(sp0.kind),
+            qsum: usize,
+            desc: bool,
+            keep_k: usize,
+            lo: usize,
+            hi: usize,
+            out: []Keyed,
+            n: usize = 0,
+            fn run(x: *@This()) void {
+                var len: usize = 0;
+                for (x.lo..x.hi) |ti| {
+                    const w = &x.ws[ti];
+                    for (0..w.ng) |gi| {
+                        const cnt = w.out_cnt[gi];
+                        var key: f64 = @floatFromInt(cnt);
+                        if (x.kind == .sum or x.kind == .avg) {
+                            const sm = w.out_sums[gi * w.ns + x.qsum];
+                            key = if (x.kind == .avg and cnt > 0) @as(f64, @floatFromInt(sm)) / @as(f64, @floatFromInt(cnt)) else @floatFromInt(sm);
+                        }
+                        if (len == x.keep_k) {
+                            const worst = x.out[x.keep_k - 1].key;
+                            const better = if (x.desc) key > worst else key < worst;
+                            if (!better) continue;
+                            len -= 1;
+                        }
+                        var at: usize = 0;
+                        while (at < len) : (at += 1) {
+                            const cur = x.out[at].key;
+                            const after = if (x.desc) key > cur else key < cur;
+                            if (after) break;
+                        }
+                        var j: usize = len;
+                        while (j > at) : (j -= 1) x.out[j] = x.out[j - 1];
+                        x.out[at] = .{ .key = key, .ti = @intCast(ti), .gi = @intCast(gi) };
+                        len += 1;
+                    }
                 }
+                x.n = len;
+            }
+        };
+        var tw: [16]TW = undefined;
+        var tt: [16]?std.Thread = undefined;
+        for (0..nw) |i| {
+            const lo = i * per;
+            const hi = @min(lo + per, SH);
+            tw[i] = .{ .ws = ws[0..SH], .kind = sp0.kind, .qsum = qsum, .desc = keep_desc, .keep_k = keep_k, .lo = lo, .hi = hi, .out = cand[i * keep_k .. (i + 1) * keep_k] };
+            tt[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, TW.run, .{&tw[i]}) catch null;
+            if (tt[i] == null) tw[i].run();
+        }
+        for (0..nw) |i| if (tt[i]) |th| th.join();
+        for (0..nw) |i| {
+            for (tw[i].out[0..tw[i].n]) |e| {
                 if (selected.items.len == keep_k) {
                     const worst = selected.items[keep_k - 1].key;
-                    const better = if (keep_desc) key > worst else key < worst;
+                    const better = if (keep_desc) e.key > worst else e.key < worst;
                     if (!better) continue;
                     _ = selected.pop();
                 }
                 var at: usize = 0;
                 while (at < selected.items.len) : (at += 1) {
                     const cur = selected.items[at].key;
-                    const after = if (keep_desc) key > cur else key < cur;
+                    const after = if (keep_desc) e.key > cur else e.key < cur;
                     if (after) break;
                 }
-                try selected.insert(alloc, at, .{ .key = key, .ti = @intCast(ti), .gi = @intCast(gi) });
+                try selected.insert(alloc, at, e);
             }
         }
         groups = try alloc.alloc(Group, selected.items.len);

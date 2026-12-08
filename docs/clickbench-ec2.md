@@ -1338,6 +1338,47 @@ therefore a real 100M-group aggregation (~1.53 s), not a missed shortcut: the
 lower bound is touching every row, hashing two dictionary ids, probing a
 100M-slot table and writing ~32 bytes of group state plus a 64-byte slot line.
 
+### Parallel top-k merge (12.775 -> 12.523 s) and the sort-aggregation bound
+
+After the parallel partition fixes, ZHDB_PHASE on q33 (99,997,493 groups)
+split as:
+
+    hist   21 ms
+    order  31 ms
+    agg   795-823 ms
+    merge 225-235 ms
+
+merge was a single-threaded scan of all 100M groups to keep the top-k for
+ORDER BY count DESC LIMIT k. It now runs on up to 16 threads, each covering a
+contiguous shard range and keeping its own k candidates, merged in shard order
+with the same insertion rule, so tie order is preserved exactly.
+
+    merge on q33: 225-235 -> 126 ms
+    cold gate: 12.204 / 12.523 / 12.535 s   median 12.523 s   VmHWM 16.58 GB
+    before:    12.498 / 12.802 / 12.775 s   median 12.775 s
+
+    q31 1159 -> 1057 ms, q32 733 -> 668 ms, q33 unchanged (agg-bound)
+
+Byte-identical on seven query shapes at 10M including tie-saturated
+ORDER BY count DESC LIMIT queries (10M groups, all counts 1), and 0 errors on
+all 129 queries in all three runs.
+
+Sort/partition aggregation bound. A radix-sort aggregation was evaluated
+before implementation. Measured on the same node with a standalone C kernel
+(100M u64, 6 x 11-bit passes):
+
+    1.689 s, 5.7 GB/s effective per core
+
+Sorting 16-byte records (i64 key + u32 id) is required because q33's group key
+is a raw i64 WatchID plus a dictionary ClientIP and cannot be packed into 64
+bits; that variant moves 19.2 GB instead of 9.6 GB. Even at the node's
+aggregate bandwidth the sort alone is ~0.5 s against the current 0.80 s agg,
+and it would replace the whole aggregation path (multiple specs, min/max,
+3 keys, expressions) to capture at most ~0.2-0.3 s on q33. The partition half
+was already measured directly: L2-bucketed hash probing ran 14.02 s versus
+13.19-13.68 s, a loss. The sort prototype was therefore not shipped; the
+measurement above is the bound it has to beat.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
