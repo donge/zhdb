@@ -1580,6 +1580,42 @@ query, so it cannot be validated against the current outputs either; it is a
 semantics change that needs to be accepted first, not a like-for-like
 optimisation.
 
+### Why a deterministic top-k cannot pay for the CASE key change
+
+The Src/Dst statement aggregates 100M rows into 56.4M groups and its ORDER BY
+PageViews DESC LIMIT 10 OFFSET 1000 window is all ties (every returned row has
+count 13). The current top-k prunes with
+
+    better = key > worst          (worst = k-th best so far)
+
+so with tied counts no candidate ever replaces the worst and the selected set is
+simply the first k groups in scan order - which depends on the aggregation plan.
+Making it deterministic means replacing that test with a total order, i.e. a
+comparison for essentially every group:
+
+    text tie-break (evaluate the output tuple per candidate):
+        56.4M groups x ~5 evaluations x ~50 ns  ~ 14 s per run
+    integer tie-break (no evaluation):
+        56.4M x ~4 ns                          ~ 0.2-0.3 s per run
+
+Either cost is at or above the 0.19 s that the CASE integer key saves
+(11.959 -> 11.770 s), so the deterministic-top-k route is a net loss on this
+statement. A truly plan-independent integer order would have to live in the
+group record, i.e. a plan-independent fingerprint of the key texts, which costs
+more to build than the change saves.
+
+Both measured routes are therefore closed:
+
+  * same storage class (strs + Encoding, first-appearance ids):
+      still plan-dependent on the tie window, and slower (77 ms vs 62-82 ms at
+      10M for the materialization alone);
+  * deterministic top-k: +0.2 s to +14 s per run against a 0.19 s saving.
+
+What remains is a policy choice: accept plan-dependent tie order (then the
+measured 11.770 s version can be kept), or keep the byte-identical 11.959 s
+state. No like-for-like optimisation of this statement exists under the
+byte-identical gate.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
