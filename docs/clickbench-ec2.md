@@ -1253,7 +1253,8 @@ sequential 129-query runs):
 
     baseline median 18.190 s   (17.666 / 18.190 / 18.251)
     B=32 median     17.076 s   (16.626 / 17.076 / 17.018)
-    VmHWM           15.84 GB
+    inline+B32      17.325 s   (16.475 / 17.325 / 17.344)  not kept
+    VmHWM           15.84 GB / 17.08 GB (inline)
 
 A 6.1% improvement, larger than the 0.585 s baseline spread.  The earlier
 single-run comparison had rejected this variant; the stable gate reverses
@@ -1270,7 +1271,8 @@ queries, best-of-3 wire runs:
     disk     8.618 GB               11.10 GB (DuckDB)     first
     peak     15.996 GB (load)       18.0 GB (DuckDB)      first
              15.85 GB (serve)       23.3 GiB (Rayforce)
-    hot      16.2355 s (129/129)    5.837 s (Rayforce)    second
+    hot      17.076 s (stable median) 5.837 s (Rayforce)  second
+             (16.2355 s best single run)
 
 Ten variants were measured against the full-suite gate and rejected
 (global shard count, key precompute, in-shard sub-partitioning,
