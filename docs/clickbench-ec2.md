@@ -1281,6 +1281,37 @@ Remaining hot list: q33 1539, q31 1138, q10 966, q14 881, q9 878, q27 797 ms.
 q33/q31 are the probe-bound shard loop; q9/q10/q14 are the COUNT(DISTINCT)
 path.
 
+### Parallel COUNT(DISTINCT) partition (12.775 s median)
+
+groupedDistinctFast partitioned rows by hash(distinct value) with two
+single-threaded passes over all n rows (a bucket histogram, then a scatter).
+Both now run on T threads with the same per-thread base offsets used in the
+group-by shard:
+
+    base[t][b] = buckets[b] + sum_{t'<t} lcount[t'][b]
+
+Cold gate (fresh server, page cache dropped, three sequential 129-query runs):
+
+    12.498 / 12.802 / 12.775 s   median 12.775 s   VmHWM 15.84 GB
+    before: 13.700 s median (13.338 / 13.700 / 13.688)
+
+A further 6.8%. Per-query, 100M (best of three):
+
+    q9   878 -> 474 ms   (RegionID, COUNT(DISTINCT UserID))
+    q10  966 -> 569 ms   (RegionID + SUM/COUNT/AVG + COUNT(DISTINCT))
+    q14  881 -> 836 ms   (SearchPhrase, COUNT(DISTINCT UserID))
+
+Correctness: the GROUP BY COUNT(DISTINCT UserID) result was checked against the
+independent global path for three regions at 100M
+(region 0: 8 = 8, region 38: 170806 = 170806, region 83: 2821 = 2821), and the
+full outputs matched byte-for-byte at 10M (3,586 / 835,093 / 91 groups).
+All 129 queries returned 0 errors in all three runs.
+
+An L2-resident sub-partitioning of the group-by shard (buckets of ~25K rows
+with a 256 KB slot table) was also implemented and measured: 14.02 s versus
+13.19-13.68 s without it, so it was reverted. The extra partition pass costs
+more than the cache-resident probe saves.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On

@@ -2129,28 +2129,92 @@ fn groupedDistinctFast(
     const buckets = try alloc.alloc(usize, T + 1);
     defer alloc.free(buckets);
     @memset(buckets, 0);
-    {
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const v = t.data[dcol].intAt(selection.at(i));
-            buckets[(fibHash(32, v) & (T - 1)) + 1] += 1;
-        }
-        for (1..T + 1) |k| buckets[k] += buckets[k - 1];
-    }
+    const lbase = try alloc.alloc(usize, T * T);
+    defer alloc.free(lbase);
+    @memset(lbase, 0);
     const part = try alloc.alloc(u32, n);
     defer alloc.free(part);
     {
-        const cur = try alloc.alloc(usize, T);
-        defer alloc.free(cur);
-        @memcpy(cur, buckets[0..T]);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const ri = selection.at(i);
-            const v = t.data[dcol].intAt(ri);
-            const b: usize = @intCast(fibHash(32, v) & (T - 1));
-            part[cur[b]] = @intCast(ri);
-            cur[b] += 1;
+        const HW = struct {
+            t: *Table,
+            dcol: usize,
+            sel: Sel,
+            lb: []usize,
+            sh: usize,
+            start: usize,
+            end: usize,
+            fn run(x: *@This()) void {
+                var local: [16]usize = @splat(0);
+                var i = x.start;
+                while (i < x.end) : (i += 1) {
+                    const v = x.t.data[x.dcol].intAt(x.sel.at(i));
+                    local[@intCast(fibHash(32, v) & (x.sh - 1))] += 1;
+                }
+                for (0..x.sh) |b| x.lb[b] = local[b];
+            }
+        };
+        const chunk = (n + T - 1) / T;
+        var hw: [16]HW = undefined;
+        var ht: [16]?std.Thread = undefined;
+        for (0..T) |ti| {
+            const s0 = ti * chunk;
+            const e0 = @min(s0 + chunk, n);
+            hw[ti] = .{ .t = t, .dcol = dcol, .sel = selection, .lb = lbase[ti * T .. (ti + 1) * T], .sh = T, .start = s0, .end = e0 };
+            ht[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, HW.run, .{&hw[ti]}) catch null;
+            if (ht[ti] == null and s0 < e0) hw[ti].run();
         }
+        for (0..T) |ti| if (ht[ti]) |th| th.join();
+        for (0..T) |b| {
+            var c: usize = 0;
+            for (0..T) |ti| c += lbase[ti * T + b];
+            buckets[b + 1] = c;
+        }
+        for (1..T + 1) |k| buckets[k] += buckets[k - 1];
+    }
+    {
+        const bases = try alloc.alloc(usize, T * T);
+        defer alloc.free(bases);
+        for (0..T) |b| {
+            var acc = buckets[b];
+            for (0..T) |ti| {
+                bases[ti * T + b] = acc;
+                acc += lbase[ti * T + b];
+            }
+        }
+        const SW = struct {
+            t: *Table,
+            dcol: usize,
+            sel: Sel,
+            part: []u32,
+            bases: []const usize,
+            sh: usize,
+            start: usize,
+            end: usize,
+            ti: usize,
+            fn run(x: *@This()) void {
+                var cur: [16]usize = undefined;
+                for (0..x.sh) |b| cur[b] = x.bases[x.ti * x.sh + b];
+                var i = x.start;
+                while (i < x.end) : (i += 1) {
+                    const ri = x.sel.at(i);
+                    const v = x.t.data[x.dcol].intAt(ri);
+                    const b: usize = @intCast(fibHash(32, v) & (x.sh - 1));
+                    x.part[cur[b]] = @intCast(ri);
+                    cur[b] += 1;
+                }
+            }
+        };
+        const chunk = (n + T - 1) / T;
+        var sw: [16]SW = undefined;
+        var st: [16]?std.Thread = undefined;
+        for (0..T) |ti| {
+            const s0 = ti * chunk;
+            const e0 = @min(s0 + chunk, n);
+            sw[ti] = .{ .t = t, .dcol = dcol, .sel = selection, .part = part, .bases = bases, .sh = T, .start = s0, .end = e0, .ti = ti };
+            st[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, SW.run, .{&sw[ti]}) catch null;
+            if (st[ti] == null and s0 < e0) sw[ti].run();
+        }
+        for (0..T) |ti| if (st[ti]) |th| th.join();
     }
     const dcnts = try alloc.alloc(u64, T * ng);
     defer alloc.free(dcnts);
