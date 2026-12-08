@@ -1228,6 +1228,24 @@ was reverted.  The suite's own run-to-run spread (16.2-17.8 s across runs)
 is larger than the isolated gains, which is why the full-suite gate has
 rejected every recent variant.
 
+### Stable gate: median of repeated suite runs
+
+A single 129-query run varies by more than 10% with the page-cache state.  On
+one server, with the page cache dropped before decode, three sequential runs
+of the same wire file measured:
+
+    run 1  17.666 s
+    run 2  18.190 s
+    run 3  18.251 s
+    median 18.190 s     VmHWM 15.84 GB
+
+The previously reported 16.2355 s is the best single run; the stable median
+is 18.190 s.  Every recent isolated win (3-8%) is smaller than this spread,
+which is why single-run gates were unreliable.  Future changes must report
+the median of at least three runs of one server with a fixed page-cache
+state; the hot comparison against Rayforce's 5.837 s becomes ~3.1x on the
+stable figure (16.2355 s -> 2.78x on the best run).
+
 ## Final scoping: load/disk/peak first, hot second
 
 100M ClickBench suite on c8g.4xlarge (16 vCPU, 30 GiB), same data, same 43
