@@ -1206,6 +1206,19 @@ Nine variants are now measured and rejected.  The retained improvements are
 the 8-way batched slot prefetch and the ordered-LIMIT early termination
 (19.589 s -> 16.2355 s).
 
+### Inline 16-byte hash entries: isolated win, suite flat
+
+Replacing the slot -> hash/row indirection with a single 16-byte entry
+(hash, first row, group index) made the isolated 100M queries 3-6% faster:
+
+    q31 287 vs 304 ms   q32 333 vs 344 ms   q33 1531 vs 1628 ms
+    VmHWM 11.6 vs 11.1 GB
+
+but the full 129-query suite measured 16.3373 s against the 16.2355 s
+baseline, so it was reverted under the suite gate.  Ten variants have now
+been measured; only the batched prefetch and the ordered-LIMIT early
+termination are retained.
+
 ## Verdict
 ## Verdict
 ## Verdict
