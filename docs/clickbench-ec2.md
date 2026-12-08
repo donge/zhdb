@@ -1791,6 +1791,42 @@ The next item on the same list is q20 (COUNT(*) WHERE URL LIKE ...), 374 ms,
 which needs a dictionary-level LIKE (matching dict-id bitmap) rather than a
 100M-row scan.
 
+### Per-query comparison against DuckDB 2.0.1 at 100M (aligned, same machine)
+
+DuckDB was re-run on the same 100M data, same 43 queries, three repetitions,
+best per query summed (bench/duck43_10m.py with the 100M file DB):
+
+    engine                  min-sum    load      peak     disk
+    zhdb (146bdea)          11115 ms   94.5 s    15.07 GB  8.618 GB
+    DuckDB 2.0.1            20597 ms   100.3 s   18.0 GB   11.10 GB
+
+zhdb is 1.85x faster overall and wins 22 of 43 queries. The queries where
+DuckDB is faster (zhdb gap):
+
+    q     query shape                                        zhdb     duck    gap
+    5     COUNT(DISTINCT UserID)                              577     252     325
+    23    SELECT * WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10
+                                                              365      55     310
+    14    SearchPhrase, COUNT(DISTINCT UserID)                786     513     273
+    40    Src/Dst CASE group-by                                288      31     257
+    3     SUM/COUNT/AVG full scan                             187      24     163
+    9     RegionID, COUNT(DISTINCT UserID)                    467     328     140
+    27    CounterID HAVING COUNT>100000                       802     670     132
+    16    UserID group-by top-10                              413     297     116
+    10    RegionID + COUNT(DISTINCT UserID)                   550     477      73
+    36    ClientIP... group-by                                 373     300      73
+
+    ratios: q38 20x, q39 19x, q24 13x, q42 13x, q7 12x, q26 11x, q41 10x,
+            q40 9.3x, q3 7.9x, q23 6.6x
+
+Where zhdb wins big: q33 1526 vs 7098 (4.6x faster), q32 569 vs 1737 (3.1x),
+q31 753 vs 1433 (1.9x), plus q17/q18/q20/q21/q29/q30/q34.
+
+So against DuckDB the remaining gap is concentrated in *light* queries: full
+scan aggregates, ordered LIMIT, LIKE and COUNT(DISTINCT) - not in the heavy
+group-bys, which zhdb wins by 2-5x. That is the opposite ordering from the
+Rayforce comparison and points at fixed per-query cost plus vectorized scans
+as the next targets.
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
