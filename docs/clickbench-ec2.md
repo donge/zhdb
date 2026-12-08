@@ -1738,6 +1738,28 @@ So the next hot targets are the ordered-LIMIT / min-max scans (potential ~1.8 s
 of the 11.38 s), not the group-by kernels. Raw logs:
 s3://zhdb-bench-493077779132/results/aligned100m/
 
+#### Addendum: Rayforce is not winning by result caching
+
+Per-repetition times of the aligned 100M run show warm-up, not cache hits,
+except for COUNT(*) (q1 = 0.001 ms):
+
+    q     rep1      rep2      rep3     min     reading
+    25    1.18      1.28      1.39     1.18    genuinely 1 ms
+    20    8.06      6.70      6.66     6.66    genuinely 7 ms
+    27   11.21      7.62      4.05     4.05    JIT warm-up, then ~4 ms
+    32 1556.25     84.57     84.49    84.49    JIT warm-up
+    33  914.61    853.80    846.25   846.25    stable
+
+So the ordered-LIMIT / LIKE family is fast because of dictionary-level
+execution, not caching:
+  q25  ORDER BY <dict string> LIMIT 10        -> dict order, no 100M scan (1 ms)
+  q20  COUNT(*) WHERE <dict string> LIKE ...  -> matching dict-id bitmap, then a
+                                                 vectorized pass over the id stream
+  q27  HAVING COUNT(*) > N on a dict key      -> dict-level counts (4-11 ms)
+
+These are implementable in zhdb without an engine rewrite: q25 (457 ms), q20
+(377 ms), q27 (802 ms) and q18 (242 ms) alone account for ~1.8 s of the 11.38 s.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
