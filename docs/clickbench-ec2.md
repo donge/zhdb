@@ -1688,6 +1688,56 @@ dataset). Therefore the "2.02x behind Rayforce" premise is not verified under
 matched conditions and needs a 100M run driven by one harness over the same 43
 queries in the same order for both engines.
 
+### Aligned 100M re-measurement of Rayforce 3.5.0 (same machine, 16 threads, 3 reps)
+
+Both engines were measured on the same c8g.4xlarge, same 100M data, the same
+43 queries, three repetitions, per-query minimum summed (official metric):
+
+    zhdb      serve /data/m100.zdb (8.618 GB snapshot), 16 threads, pg wire
+    Rayforce  /data/rayforce100m_std/hits (13 GB compressed splayed), -c 16, IPC
+
+    engine      per-rep totals (ms)            min-sum      peak      disk
+    zhdb        17790 / 11745 / 11817          11382 ms     15.84 GB  8.618 GB
+    Rayforce    22171 /  4672 /  4462           4396 ms     21.59 GB  13.0 GB
+
+    ratio 2.59x (zhdb slower)
+
+Both engines pay a large first-repetition warm-up (JIT compile / plan), which
+the per-query-min metric excludes. Under this matched protocol the gap is
+2.59x, not 2.02x: the earlier 5.837 s figure was an 8-core run, and Rayforce is
+faster with 16 cores.
+
+zhdb wins only 4 of 43 queries (12, 19, 29, 34). Largest per-query gaps:
+
+| q | zhdb ms | Rayforce ms | ratio |
+|---|---:|---:|---:|
+| 33 | 1501.8 | 846.3 | 1.8x |
+| 27 | 801.7 | 4.0 | 198x |
+| 14 | 799.1 | 167.2 | 4.8x |
+| 31 | 766.5 | 85.6 | 9.0x |
+| 5 | 561.3 | 73.9 | 7.6x |
+| 32 | 546.9 | 84.5 | 6.5x |
+| 10 | 540.2 | 214.6 | 2.5x |
+| 9 | 463.7 | 205.9 | 2.3x |
+| 25 | 456.6 | 1.2 | 385x |
+| 16 | 406.0 | 113.7 | 3.6x |
+| 20 | 376.8 | 6.7 | 57x |
+| 36 | 374.2 | 48.4 | 7.7x |
+| 23 | 368.3 | 135.1 | 2.7x |
+| 17 | 344.1 | 128.8 | 2.7x |
+| 40 | 290.5 | 43.3 | 6.7x |
+| 18 | 241.8 | 15.2 | 16x |
+
+The dominant pattern is the ordered-LIMIT family (q27 802 vs 4 ms, q25 457 vs
+1.2 ms, q20 377 vs 6.7 ms, q18 242 vs 15 ms): simple queries where Rayforce
+returns in single-digit milliseconds and zhdb spends hundreds. The
+100M-group aggregations are only 1.8-9x behind, and zhdb is actually faster on
+the host-regex query (q29 203 vs 607 ms) and the point lookup (q19).
+
+So the next hot targets are the ordered-LIMIT / min-max scans (potential ~1.8 s
+of the 11.38 s), not the group-by kernels. Raw logs:
+s3://zhdb-bench-493077779132/results/aligned100m/
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
