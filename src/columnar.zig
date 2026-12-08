@@ -2605,9 +2605,9 @@ const FastAggShard = struct {
         var ridx0: usize = 0;
         const batching = w.kc >= 2 and std.c.getenv("ZHDB_NO_BATCH") == null;
         while (ridx0 < m) {
-            const nb: usize = if (batching) @min(@as(usize, 8), m - ridx0) else 1;
-            var hb: [8]u64 = undefined;
-            var rib: [8]u32 = undefined;
+            const nb: usize = if (batching) @min(@as(usize, 32), m - ridx0) else 1;
+            var hb: [32]u64 = undefined;
+            var rib: [32]u32 = undefined;
             for (0..nb) |u| {
                 const pos0 = w.rows[ridx0 + u];
                 const ri0 = w.sel.at(pos0);

@@ -1246,6 +1246,20 @@ the median of at least three runs of one server with a fixed page-cache
 state; the hot comparison against Rayforce's 5.837 s becomes ~3.1x on the
 stable figure (16.2355 s -> 2.78x on the best run).
 
+### Wide 32-row prefetch batches: stable-gate win (kept)
+
+Under the stable gate (one server, page cache dropped before decode, three
+sequential 129-query runs):
+
+    baseline median 18.190 s   (17.666 / 18.190 / 18.251)
+    B=32 median     17.076 s   (16.626 / 17.076 / 17.018)
+    VmHWM           15.84 GB
+
+A 6.1% improvement, larger than the 0.585 s baseline spread.  The earlier
+single-run comparison had rejected this variant; the stable gate reverses
+that, which is why the gate methodology was fixed first.  This supersedes
+the 16.2355 s best-single-run figure; the stable best is now 17.076 s.
+
 ## Final scoping: load/disk/peak first, hot second
 
 100M ClickBench suite on c8g.4xlarge (16 vCPU, 30 GiB), same data, same 43
