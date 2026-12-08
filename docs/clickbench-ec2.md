@@ -1379,6 +1379,46 @@ was already measured directly: L2-bucketed hash probing ran 14.02 s versus
 13.19-13.68 s, a loss. The sort prototype was therefore not shipped; the
 measurement above is the bound it has to beat.
 
+### Materialized key digest: the probe stops reloading group keys (12.523 -> 11.959 s)
+
+ZHDB_PHASE at 100M showed q33 at agg 780 ms, while the random-access
+microbenchmark bound for the slot probe alone is ~30 ms per shard. The gap is
+the key columns: after hash partitioning, each shard's rows are a permutation
+of the table, so the probe's two key loads (raw i64 WatchID + ClientIP) are
+random reads into 800 MB / 400 MB arrays - two extra cache misses per row on
+top of the slot probe.
+
+The partition scatter already reads those keys, sequentially, to compute the
+hash. It now also stores a 32-bit digest of the hash at the row's destination
+position (mh32, 400 MB at 100M). The shard probe uses that digest for the slot
+index and for the compare, and falls back to comparing the full keys only when
+the digest matches, so results stay exact. The digest is taken from the hash's
+high bits, which also decorrelates the slot index from the low bits that select
+the shard (they were the same bits before, confining each shard's probe starts
+to 1/16 of its slot table).
+
+Same-server A/B with tuning token noh32, alternating, three 129-query runs each,
+twice:
+
+    noh32  12.234 / 12.453 / 12.369   12.497 / 12.474 / 12.495
+    h32    12.037 / 11.996 / 12.073   12.079 / 12.063 / 12.054
+
+    q33 phases: agg 779,895 -> 475,752 us, total 988,635 -> 701,326 us
+    q31 (13.2M groups): agg 106,993 -> 66,318 us
+
+Cold gate (fresh server, page cache dropped, three sequential runs):
+
+    11.652 / 12.009 / 11.959 s   median 11.959 s   VmHWM 16.58 GB
+    before: 12.523 s median (12.204 / 12.523 / 12.535)
+
+A 4.5% gain. In the full suite the winner is q31 1035 -> 769 ms and
+q32 691 -> 559 ms; q33 stays at ~1.52 s there because an earlier query in the
+suite has already dictionary-encoded WatchID by the time q33 runs, so q33 takes
+the packed-key path, which this change did not yet cover. All 129 queries
+returned 0 errors in all three runs, and the 100M outputs are byte-identical
+between noh32 and h32 for the tie-saturated q33 top-10, the UserID top-10, the
+q31-style 2-key top-10 and the RegionID COUNT(DISTINCT) result.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On

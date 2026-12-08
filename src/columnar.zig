@@ -2650,6 +2650,7 @@ const FastAggShard = struct {
     out_mi: []i64 = &.{},
     out_mu: []u32 = &.{},
     out_mh: []u8 = &.{},
+    hs: []const u32 = &.{},
     pk_mode: bool = false,
     ng: usize = 0,
     err: ?anyerror = null,
@@ -2696,7 +2697,9 @@ const FastAggShard = struct {
                 const pos0 = w.rows[ridx0 + u];
                 const ri0 = w.sel.at(pos0);
                 rib[u] = @intCast(ri0);
-                if (w.pk_mode) {
+                if (w.hs.len == m) {
+                    hb[u] = w.hs[ridx0 + u];
+                } else if (w.pk_mode) {
                     const k0: u64 = @bitCast(w.keys[0].at(ri0));
                     const pk: u64 = if (w.kc == 1) k0 else (k0 << 32) | @as(u64, @bitCast(w.keys[1].at(ri0)));
                     kb[u] = pk;
@@ -3384,6 +3387,11 @@ fn fastGroupAgg(
         }
         for (0..T) |ti| if (ht[ti]) |th| th.join();
     }
+    const pk_on = (kc == 1 or (kc == 2 and group_keys[0].ids != null and group_keys[1].ids != null)) and !offBy("ZHDB_NO_PK", "nopk");
+    const want_h32 = !pk_on and !offBy("ZHDB_NO_H32", "noh32");
+    var mh32: []u32 = &.{};
+    defer if (mh32.len > 0) alloc.free(mh32);
+    if (want_h32) mh32 = try alloc.alloc(u32, n);
     PhMark.mark(ph_on, &ph_last, "hist");
     for (0..SH) |b| {
         var c: usize = 0;
@@ -3399,7 +3407,9 @@ fn fastGroupAgg(
         @memcpy(cur, counts[0..SH]);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const b: usize = @intCast(fastKeyHash(group_keys, kc, selection.at(i)) & (SH - 1));
+            const h = fastKeyHash(group_keys, kc, selection.at(i));
+            const b: usize = @intCast(h & (SH - 1));
+            if (mh32.len > 0) mh32[cur[b]] = @truncate(h >> 32);
             order[cur[b]] = @intCast(i);
             cur[b] += 1;
         }
@@ -3418,6 +3428,7 @@ fn fastGroupAgg(
             kc: usize,
             sel: Sel,
             order: []u32,
+            mh: []u32,
             bases: []const usize,
             sh: usize,
             shards: usize,
@@ -3430,7 +3441,9 @@ fn fastGroupAgg(
                 for (0..x.shards) |b| cur[b] = x.bases[x.ti * x.shards + b];
                 var i = x.start;
                 while (i < x.end) : (i += 1) {
-                    const b: usize = @intCast(fastKeyHash(x.keys, x.kc, x.sel.at(i)) & mask);
+                    const h = fastKeyHash(x.keys, x.kc, x.sel.at(i));
+                    const b: usize = @intCast(h & mask);
+                    if (x.mh.len > 0) x.mh[cur[b]] = @truncate(h >> 32);
                     x.order[cur[b]] = @intCast(i);
                     cur[b] += 1;
                 }
@@ -3442,14 +3455,13 @@ fn fastGroupAgg(
         for (0..T) |ti| {
             const s0 = ti * ochunk;
             const e0 = @min(s0 + ochunk, n);
-            ow[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .order = order, .bases = bases, .sh = SH, .shards = SH, .start = s0, .end = e0, .ti = ti };
+            ow[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .order = order, .mh = mh32, .bases = bases, .sh = SH, .shards = SH, .start = s0, .end = e0, .ti = ti };
             ot[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, OW.run, .{&ow[ti]}) catch null;
             if (ot[ti] == null and s0 < e0) ow[ti].run();
         }
         for (0..T) |ti| if (ot[ti]) |th| th.join();
     }
     PhMark.mark(ph_on, &ph_last, "order");
-    const pk_on = (kc == 1 or (kc == 2 and group_keys[0].ids != null and group_keys[1].ids != null)) and !offBy("ZHDB_NO_PK", "nopk");
     var ws: [128]FastAggShard = undefined;
     {
         var base: usize = 0;
@@ -3459,7 +3471,7 @@ fn fastGroupAgg(
             for (base..wend) |si| {
                 const lo = counts[si];
                 const hi = counts[si + 1];
-                ws[si] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator, .pk_mode = pk_on };
+                ws[si] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator, .pk_mode = pk_on, .hs = if (mh32.len > 0) mh32[lo..hi] else &.{} };
                 ths[si - base] = std.Thread.spawn(.{ .stack_size = 2 << 20 }, FastAggShard.run, .{&ws[si]}) catch null;
                 if (ths[si - base] == null) ws[si].run();
             }
