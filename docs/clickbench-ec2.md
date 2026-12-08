@@ -1611,6 +1611,18 @@ Both measured routes are therefore closed:
       10M for the materialization alone);
   * deterministic top-k: +0.2 s to +14 s per run against a 0.19 s saving.
 
+A third variant was evaluated on paper: store the group's minimum row id in
+the record at insert time (a group's row set, hence its minimum row id, does
+not depend on the shard order) and break ties on it with an O(1) integer
+compare. Cost at 100M, from the measured group counts:
+
+    q40 (56.4M groups, all tied at 13):   113 ms tie compares + 44 ms min updates
+    q33-like (100M groups, all counts 1): 200 ms + 100 ms
+    q31 (13.2M groups):                   ~26 ms + ~8 ms
+
+so ~0.35-0.5 s of added per-run work across the tie-heavy statements, against
+the 0.19 s that the CASE integer key saves on one of them. Net loss.
+
 What remains is a policy choice: accept plan-dependent tie order (then the
 measured 11.770 s version can be kept), or keep the byte-identical 11.959 s
 state. No like-for-like optimisation of this statement exists under the
