@@ -1517,6 +1517,42 @@ Two ways to remove it, both exact:
 
 Option 1 removes the cost on every run rather than only on repeats.
 
+### CASE integer key: attempted, broke byte-identity on a tie window, reverted
+
+The Src/Dst statement spends 306-313 ms per run interning ~0.7M distinct
+Referer strings for a CASE group key. Replacing it with an i32 key
+(key = cond ? referer_id + 1 : 0, empty dictionary entry merged into bucket 0)
+cut that to 167-182 ms and the suite median to 11.770 s (11.410/11.886/11.770)
+with VmHWM 14.75 GB. The complete group set was identical (md5 32a858... at
+10M, stable across two 100M runs), but the statement ends with
+ORDER BY PageViews DESC LIMIT 10 OFFSET 1000 over heavily tied counts, and the
+tied rows inside the OFFSET window changed because the key column type changes
+the aggregation plan. Numbering the keys in first-appearance order did not
+restore the plan, so the change could not meet the byte-identical gate and was
+reverted (727e838). The accepted state is 99b0342 at 11.959 s median.
+
+### Profile of the 3-key EXTRACT(minute) statement
+
+With ZHDB_PHASE/ZHDB_PROF plus perf at 100M (warm runs 531/543/564 ms):
+
+    [phase] hist   24321 us
+    [phase] order  46589 us
+    [phase] agg   284092 / 292582 us
+    total-groups  56384822          (not 3.0M; the 3.0M figure was another statement)
+    [phase] merge  28431 / 33720 us
+    [phase] total 384388 / 397233 us
+    [prof] materialize-int-key: 51.30 ms
+
+    perf: FastAggShard.run 49.6%, fastKeyHash 5.6%, epochOne 2.2%,
+          fastGroupAgg.HW.run 4.1%, page faults ~5%
+
+So this statement aggregates 100M rows into 56.4M groups in 285 ms
+(285M rows/s, better per row than the WatchID aggregation's 505 ms), plus
+51 ms for the minute key array and ~150 ms outside fastGroupAgg. It is no
+longer the worst statement; the remaining large ones are the host statement
+(3.1 s first run, ~300 ms per run before the reverted change) and the
+100M-group WatchID aggregations.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
