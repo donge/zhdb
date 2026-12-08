@@ -1312,6 +1312,32 @@ with a 256 KB slot table) was also implemented and measured: 14.02 s versus
 13.19-13.68 s without it, so it was reverted. The extra partition pass costs
 more than the cache-resident probe saves.
 
+### Rejected: fused group record; measured: WatchID is not unique
+
+Two follow-ups were measured and documented rather than kept.
+
+Fused per-group record. rh/rc/rs were merged into one interleaved record
+(key + count + sums) so a probe hit would update one cache line, with two
+builds of the same tree measured on one machine, three cold runs each:
+
+    base   12.516 / 12.732 / 12.678 s   q33 1526 ms   q31 1159 ms   q32 733 ms
+    fused  12.548 / 12.910 / 12.853 s   q33 ~1250 ms
+
+The record grows from 28 to 32 bytes per group, and the insert path (which
+dominates q33, where nearly every row creates a group) is a streaming write in
+both layouts, so fusion only adds memory traffic. Reverted.
+
+WatchID uniqueness. The engine rewrites a GROUP BY ... ORDER BY count when a
+group-key column is provably unique, but at 100M:
+
+    SELECT COUNT(DISTINCT WatchID) FROM hits;   -> 99,997,493
+    SELECT COUNT(*) FROM hits;                  -> 99,997,497
+
+so four rows share a WatchID and the rewrite correctly does not apply. q33 is
+therefore a real 100M-group aggregation (~1.53 s), not a missed shortcut: the
+lower bound is touching every row, hashing two dictionary ids, probing a
+100M-slot table and writing ~32 bytes of group state plus a 64-byte slot line.
+
 ### Stable gate: median of repeated suite runs
 
 A single 129-query run varies by more than 10% with the page-cache state.  On
