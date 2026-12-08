@@ -1282,6 +1282,24 @@ the dependent slot load cannot be auto-vectorized; that kernel needs inline
 SVE assembly plus a redesigned group table (vector probe and scatter), which
 is an engine-level project rather than a single gated change.
 
+### SVE gather feasibility microbenchmark (Graviton4)
+
+100M random u32 lookups into a 64 MB table, compiled with
+clang -O3 -march=armv8.5-a+sve2 on c8g.4xlarge:
+
+    scalar          0.454 s   220.5 Mops/s
+    scalar + pf32   0.493 s   202.7 Mops/s   (prefetch is slower: extra index
+                                             load and prefetch bandwidth)
+    SVE gather4     0.403 s   247.8 Mops/s   (+12% vs scalar)
+
+The random-access ceiling is ~220-250 Mops/s.  A perfect SVE gather kernel
+could therefore save at most ~0.05 s on q33's 100M slot loads - far from the
+~11 s needed to reach Rayforce 3.5.0.  The group-by cost is not the slot load
+alone; it is the whole per-row pipeline (hash, key compare, spec updates,
+allocation).  This bounds the value of the requested SVE probe kernel and
+explains why every probe-level variant (prefetch widths, inline entries,
+partitioning) was flat or negative on the suite.
+
 ## Final scoping: load/disk/peak first, hot second
 
 100M ClickBench suite on c8g.4xlarge (16 vCPU, 30 GiB), same data, same 43
