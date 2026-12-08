@@ -1219,6 +1219,15 @@ baseline, so it was reverted under the suite gate.  Ten variants have now
 been measured; only the batched prefetch and the ordered-LIMIT early
 termination are retained.
 
+### Wider 32-row prefetch batches: isolated win, suite loss
+
+Widening the batched probe from 8 to 32 rows improved the isolated 100M
+queries (q31 292 vs 319, q32 331 vs 351, q33 1616 vs 1680 ms), but the full
+suite measured 17.847 s versus the 16.2355 s baseline (q33 2428 ms), so it
+was reverted.  The suite's own run-to-run spread (16.2-17.8 s across runs)
+is larger than the isolated gains, which is why the full-suite gate has
+rejected every recent variant.
+
 ## Final scoping: load/disk/peak first, hot second
 
 100M ClickBench suite on c8g.4xlarge (16 vCPU, 30 GiB), same data, same 43
