@@ -2730,23 +2730,79 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
     const hdr_n = try file.readPositionalAll(io, &probe, 0);
     const nl0 = std.mem.indexOfScalar(u8, probe[0..hdr_n], '\n') orelse return error.BadHeader;
     const hdr_end: usize = nl0 + 1;
-    // sample average row length from the first 64 MB
-    var sample_bytes: usize = @min(size - hdr_end, 64 << 20);
-    var sample_rows: usize = 0;
+    const smin = try gpa.alloc(i64, ncols);
+    defer gpa.free(smin);
+    const smax = try gpa.alloc(i64, ncols);
+    defer gpa.free(smax);
+    @memset(smin, std.math.maxInt(i64));
+    @memset(smax, std.math.minInt(i64));
+    var avg_row: usize = 440;
     {
+        const sample_end = @min(size, hdr_end + (64 << 20));
         var pos = hdr_end;
+        var line = std.ArrayList(u8).empty;
+        defer line.deinit(gpa);
         var buf: [1 << 20]u8 = undefined;
-        while (pos < hdr_end + sample_bytes) {
-            const want = @min(buf.len, hdr_end + sample_bytes - pos);
+        var rows: usize = 0;
+        while (pos < sample_end) {
+            const want = @min(buf.len, sample_end - pos);
             const got = try file.readPositionalAll(io, buf[0..want], pos);
             if (got == 0) break;
-            sample_rows += std.mem.count(u8, buf[0..got], "\n");
             pos += got;
+            for (buf[0..got]) |b| {
+                if (b == '\n') {
+                    if (line.items.len > 0) {
+                        var ci: usize = 0;
+                        var it = std.mem.splitScalar(u8, line.items, '\t');
+                        while (it.next()) |cell| : (ci += 1) {
+                            if (ci >= ncols) break;
+                            if (kinds[ci] == .int) {
+                                const v = parseIntFast(cell);
+                                if (v < smin[ci]) smin[ci] = v;
+                                if (v > smax[ci]) smax[ci] = v;
+                            }
+                        }
+                        rows += 1;
+                        line.clearRetainingCapacity();
+                    }
+                } else if (b != '\r') try line.append(gpa, b);
+            }
         }
-        if (sample_rows == 0) return error.BadHeader;
-        sample_bytes = pos - hdr_end;
+        if (line.items.len > 0) rows += 1;
+        if (rows == 0) return error.BadHeader;
+        avg_row = @max((pos - hdr_end) / rows, 32);
     }
-    const avg_row = @max(sample_bytes / sample_rows, 32);
+    const widths = try gpa.alloc(u8, ncols);
+    defer gpa.free(widths);
+    const wmin = try gpa.alloc(i64, ncols);
+    defer gpa.free(wmin);
+    const wmax = try gpa.alloc(i64, ncols);
+    defer gpa.free(wmax);
+    for (0..ncols) |ci| {
+        widths[ci] = 0;
+        wmin[ci] = 0;
+        wmax[ci] = 0;
+        if (cols[ci].kind == .str) continue;
+        const mn = smin[ci];
+        const mx = smax[ci];
+        if (mn <= mx and mn >= std.math.minInt(i8) and mx <= std.math.maxInt(i8)) {
+            widths[ci] = 2;
+            wmin[ci] = std.math.minInt(i16);
+            wmax[ci] = std.math.maxInt(i16);
+        } else if (mn <= mx and mn >= std.math.minInt(i16) and mx <= std.math.maxInt(i16)) {
+            widths[ci] = 3;
+            wmin[ci] = std.math.minInt(i32);
+            wmax[ci] = std.math.maxInt(i32);
+        } else if (mn <= mx and mn >= std.math.minInt(i32) and mx <= std.math.maxInt(i32)) {
+            widths[ci] = 4;
+            wmin[ci] = std.math.minInt(i64);
+            wmax[ci] = std.math.maxInt(i64);
+        } else {
+            widths[ci] = 4;
+            wmin[ci] = std.math.minInt(i64);
+            wmax[ci] = std.math.maxInt(i64);
+        }
+    }
     const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
     const approx = if (size > hdr_end) (size - hdr_end) / T else 0;
     var bounds: [17]usize = undefined;
@@ -2775,6 +2831,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         sh.* = try ShardedStr.init(io, gpa, 1_000_000, 0);
         strs[ci] = sh;
     }
+    const Buf = union(enum) { i8: []i8, i16: []i16, i32: []i32, i64: []i64, ids: []u32 };
     const W = struct {
         file: std.Io.File,
         io: std.Io,
@@ -2784,8 +2841,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         ncols: usize,
         kinds: []const @TypeOf(engine_mod.mapType("int")),
         strs: []?*ShardedStr,
-        ints: [][]i64,
-        ids: [][]u32,
+        bufs: []Buf,
         imin: []i64,
         imax: []i64,
         rows_est: usize,
@@ -2861,20 +2917,32 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         }
         inline fn fastField(self: *@This(), col: usize, bytes: []const u8, ri: usize) !void {
             if (col >= self.ncols) return;
-            switch (self.kinds[col]) {
-                .int => {
-                    const v = parseIntFast(bytes);
-                    self.ints[col][ri] = v;
-                    if (v < self.imin[col]) self.imin[col] = v;
-                    if (v > self.imax[col]) self.imax[col] = v;
-                },
-                .float => {
-                    const v = std.fmt.parseFloat(f64, bytes) catch 0;
-                    self.ints[col][ri] = @intFromFloat(v);
+            const b = self.bufs[col];
+            switch (b) {
+                .ids => |a| {
+                    const sh = self.strs[col] orelse return error.BadColumn;
+                    a[ri] = try sh.intern(bytes);
                 },
                 else => {
-                    const sh = self.strs[col] orelse return error.BadColumn;
-                    self.ids[col][ri] = try sh.intern(bytes);
+                    const v: i64 = if (self.kinds[col] == .float) @intFromFloat(std.fmt.parseFloat(f64, bytes) catch 0) else parseIntFast(bytes);
+                    switch (b) {
+                        .i8 => |a| {
+                            if (v < std.math.minInt(i8) or v > std.math.maxInt(i8)) return error.Overflow;
+                            a[ri] = @intCast(v);
+                        },
+                        .i16 => |a| {
+                            if (v < std.math.minInt(i16) or v > std.math.maxInt(i16)) return error.Overflow;
+                            a[ri] = @intCast(v);
+                        },
+                        .i32 => |a| {
+                            if (v < std.math.minInt(i32) or v > std.math.maxInt(i32)) return error.Overflow;
+                            a[ri] = @intCast(v);
+                        },
+                        .i64 => |a| a[ri] = v,
+                        .ids => {},
+                    }
+                    if (v < self.imin[col]) self.imin[col] = v;
+                    if (v > self.imax[col]) self.imax[col] = v;
                 },
             }
         }
@@ -2885,7 +2953,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
             @memcpy(tmp[carry.len..][0..part.len], part);
             try self.fastField(col, tmp[0 .. carry.len + part.len], ri);
         }
-        fn doField(self: *@This(), col: usize, part: []const u8, carry: []const u8, ri: usize) !void {
+        inline fn doField(self: *@This(), col: usize, part: []const u8, carry: []const u8, ri: usize) !void {
             if (carry.len == 0) return self.fastField(col, part, ri);
             return self.slowField(col, part, carry, ri);
         }
@@ -2897,57 +2965,70 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
     for (0..T) |i| {
         const shard_bytes = bounds[i + 1] - bounds[i];
         const rows_est = shard_bytes / avg_row * 13 / 10 + 4096;
-        const ints = try gpa.alloc([]i64, ncols);
-        const ids = try gpa.alloc([]u32, ncols);
+        const bufs = try gpa.alloc(Buf, ncols);
         for (0..ncols) |ci| {
-            ints[ci] = &.{};
-            ids[ci] = &.{};
-            if (cols[ci].kind == .int) ints[ci] = try gpa.alloc(i64, rows_est + 1) else if (cols[ci].kind == .str) ids[ci] = try gpa.alloc(u32, rows_est + 1);
+            bufs[ci] = .{ .ids = &.{} };
+            switch (widths[ci]) {
+                1 => bufs[ci] = .{ .i8 = try gpa.alloc(i8, rows_est + 1) },
+                2 => bufs[ci] = .{ .i16 = try gpa.alloc(i16, rows_est + 1) },
+                3 => bufs[ci] = .{ .i32 = try gpa.alloc(i32, rows_est + 1) },
+                4 => bufs[ci] = .{ .i64 = try gpa.alloc(i64, rows_est + 1) },
+                else => bufs[ci] = .{ .ids = try gpa.alloc(u32, rows_est + 1) },
+            }
         }
         const imin = try gpa.alloc(i64, ncols);
         const imax = try gpa.alloc(i64, ncols);
         @memset(imin, std.math.maxInt(i64));
         @memset(imax, std.math.minInt(i64));
-        ws[i] = .{ .file = file, .io = io, .gpa = gpa, .start = bounds[i], .end = bounds[i + 1], .ncols = ncols, .kinds = kinds, .strs = strs, .ints = ints, .ids = ids, .imin = imin, .imax = imax, .rows_est = rows_est };
+        ws[i] = .{ .file = file, .io = io, .gpa = gpa, .start = bounds[i], .end = bounds[i + 1], .ncols = ncols, .kinds = kinds, .strs = strs, .bufs = bufs, .imin = imin, .imax = imax, .rows_est = rows_est };
         ths[i] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, W.run, .{&ws[i]}) catch null;
         if (ths[i] == null) W.run(&ws[i]);
     }
     for (0..T) |i| if (ths[i]) |th| th.join();
     var rows: usize = 0;
-    var imin = try gpa.alloc(i64, ncols);
-    defer gpa.free(imin);
-    var imax = try gpa.alloc(i64, ncols);
-    defer gpa.free(imax);
-    @memset(imin, std.math.maxInt(i64));
-    @memset(imax, std.math.minInt(i64));
     for (ws) |*w| {
-        if (w.err) |e| return e;
-        rows += w.rows;
-        for (0..ncols) |ci| {
-            if (w.imin[ci] < imin[ci]) imin[ci] = w.imin[ci];
-            if (w.imax[ci] > imax[ci]) imax[ci] = w.imax[ci];
+        if (w.err) |e| {
+            for (ws) |*w2| {
+                for (0..ncols) |ci| switch (w2.bufs[ci]) {
+                    .i8 => |s| if (s.len > 0) gpa.free(s),
+                    .i16 => |s| if (s.len > 0) gpa.free(s),
+                    .i32 => |s| if (s.len > 0) gpa.free(s),
+                    .i64 => |s| if (s.len > 0) gpa.free(s),
+                    .ids => |s| if (s.len > 0) gpa.free(s),
+                };
+                gpa.free(w2.bufs);
+                gpa.free(w2.imin);
+                gpa.free(w2.imax);
+            }
+            return e;
         }
+        rows += w.rows;
     }
-    const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, rows + 1, null, isint, imin, imax);
+    const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, rows + 1, null, isint, wmin, wmax);
     ct.nrows = rows;
     ct.row_cap = rows + 1;
     var off: usize = 0;
     for (ws) |*w| {
         for (0..ncols) |ci| {
-            if (cols[ci].kind != .int) continue;
-            const src = w.ints[ci][0..w.rows];
-            switch (ct.data[ci]) {
-                .ints => |dst| @memcpy(dst[off .. off + w.rows], src),
-                .ints8 => |dst| for (src, 0..) |v, k| {
-                    dst[off + k] = @intCast(v);
+            if (cols[ci].kind == .str) continue;
+            switch (w.bufs[ci]) {
+                .i8 => |src| {
+                    const dst = ct.data[ci].ints8;
+                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
                 },
-                .ints16 => |dst| for (src, 0..) |v, k| {
-                    dst[off + k] = @intCast(v);
+                .i16 => |src| {
+                    const dst = ct.data[ci].ints16;
+                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
                 },
-                .ints32 => |dst| for (src, 0..) |v, k| {
-                    dst[off + k] = @intCast(v);
+                .i32 => |src| {
+                    const dst = ct.data[ci].ints32;
+                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
                 },
-                else => {},
+                .i64 => |src| {
+                    const dst = ct.data[ci].ints;
+                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
+                },
+                .ids => {},
             }
         }
         off += w.rows;
@@ -2958,7 +3039,8 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         const ids_all = try gpa.alloc(u32, rows);
         var oi: usize = 0;
         for (ws) |*w| {
-            @memcpy(ids_all[oi .. oi + w.rows], w.ids[ci][0..w.rows]);
+            const src = w.bufs[ci].ids;
+            @memcpy(ids_all[oi .. oi + w.rows], src[0..w.rows]);
             oi += w.rows;
         }
         const f = try sh.finish(gpa, ct.arena.allocator(), rows, ids_all);
@@ -2966,12 +3048,14 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         gpa.destroy(sh);
     }
     for (ws) |*w| {
-        for (0..ncols) |ci| {
-            if (w.ints[ci].len > 0) gpa.free(w.ints[ci]);
-            if (w.ids[ci].len > 0) gpa.free(w.ids[ci]);
-        }
-        gpa.free(w.ints);
-        gpa.free(w.ids);
+        for (0..ncols) |ci| switch (w.bufs[ci]) {
+            .i8 => |s| if (s.len > 0) gpa.free(s),
+            .i16 => |s| if (s.len > 0) gpa.free(s),
+            .i32 => |s| if (s.len > 0) gpa.free(s),
+            .i64 => |s| if (s.len > 0) gpa.free(s),
+            .ids => |s| if (s.len > 0) gpa.free(s),
+        };
+        gpa.free(w.bufs);
         gpa.free(w.imin);
         gpa.free(w.imax);
     }
