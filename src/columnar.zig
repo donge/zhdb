@@ -118,11 +118,12 @@ pub const ChunkArena = struct {
     }
 };
 
+pub const LikeEntry = struct { ci: u32, lit: []u8, neg: bool, rows: []u32 };
 pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, dord_col: u32 = 0xFFFF_FFFF, dord: []u32 = &.{}, uniq_state: []u8 = &.{},
-keyidx: []?*KeyIndex = &.{}, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
+keyidx: []?*KeyIndex = &.{}, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
 const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
 t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len); @memset(t.valid, null); for (cols, 0..) |c, ci| {
@@ -182,7 +183,7 @@ if (self.enc_maps.len != self.cols.len) { self.enc_maps = ta.alloc(?std.StringHa
 const e = self.enc[ci] orelse return null; var m = std.StringHashMap(u32).init(ta); for (e.first, 0..) |first_row, id| { m.put(self.data[ci].strs.at(first_row), @intCast(id)) catch return null;
 } self.enc_maps[ci] = m; } return &self.enc_maps[ci].?; } pub fn padRows(self: *Table, a: std.mem.Allocator, target: usize) bool { if (self.nrows >= target) return true; const blank = a.alloc(Value, self.cols.len) catch return false;
 defer a.free(blank); for (blank) |*c| c.* = .{ .int = 0 }; while (self.nrows < target) { const ri = self.nrows; if (!self.appendRow(a, blank)) return false; self.setTomb(a, ri, true) catch return false;
-} return true; } pub fn appendRow(self: *Table, a: std.mem.Allocator, vals: []const Value) bool { if (self.data.len == 0) return false; if (self.dict_load.len == 0) self.demoteDictStrings();
+} return true; } pub fn appendRow(self: *Table, a: std.mem.Allocator, vals: []const Value) bool { self.like_cache_valid = false; if (self.data.len == 0) return false; if (self.dict_load.len == 0) self.demoteDictStrings();
 const need = self.nrows + 1; if (need > self.row_cap) { const newcap = @max(need, @max(1024, self.row_cap + self.row_cap / 2)); for (self.data) |*slot| { switch (slot.*) { .ints => |old| {
 const nb = a.alloc(i64, newcap) catch return false; @memcpy(nb[0..old.len], old); slot.* = .{ .ints = nb }; }, .ints8 => |old| { const nb = a.alloc(i8, newcap) catch return false;
 @memcpy(nb[0..old.len], old); slot.* = .{ .ints8 = nb }; }, .ints16 => |old| { const nb = a.alloc(i16, newcap) catch return false; @memcpy(nb[0..old.len], old); slot.* = .{ .ints16 = nb };
@@ -233,7 +234,7 @@ if (!self.appendRow(a, vals)) return error.BadSnapshot; } else { for (0..self.co
 try appendBytes(out, alloc, &@as(u32, @intCast(rows.len))); for (rows) |ri| { if (ri >= self.nrows) continue; try appendBytes(out, alloc, &ri); var deleted: u8 = 0; if (self.tomb != null and self.isDeleted(ri)) deleted = 1;
 try out.append(alloc, deleted); for (0..self.cols.len) |ci| { if (self.isNull(ci, ri)) { try out.append(alloc, D_NULL); continue; } switch (self.data[ci]) { .ints, .ints8, .ints16, .ints32 => {
 var iv = self.data[ci].intAt(ri); try out.append(alloc, D_INT); try appendBytes(out, alloc, &iv); }, .floats => |arr| { try out.append(alloc, D_FLOAT); try appendBytes(out, alloc, &arr[ri]);
-}, .strs => |sd| { const txt = sd.at(ri); try out.append(alloc, D_TEXT); try appendBytes(out, alloc, &@as(u32, @intCast(txt.len))); try out.appendSlice(alloc, txt); }, } } } } pub fn patchRow(self: *Table, ri: usize, vals: []const Value) bool {
+}, .strs => |sd| { const txt = sd.at(ri); try out.append(alloc, D_TEXT); try appendBytes(out, alloc, &@as(u32, @intCast(txt.len))); try out.appendSlice(alloc, txt); }, } } } } pub fn patchRow(self: *Table, ri: usize, vals: []const Value) bool { self.like_cache_valid = false;
 if (ri >= self.nrows) return false; const a = self.arena.allocator(); for (self.data, 0..) |*slot, ci| { const v: Value = if (ci < vals.len) vals[ci] else Value{ .int = 0 }; switch (slot.*) {
 .ints => |arr| arr[ri] = switch (v) { .int => |x| x, .boolean => |b| if (b) 1 else 0, .float => |f| @intFromFloat(f), else => 0, }, .ints8 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), -128, 127)),
 .ints16 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), -32768, 32767)), .ints32 => |arr| arr[ri] = @intCast(std.math.clamp(intOf(v), std.math.minInt(i32), std.math.maxInt(i32))),
@@ -273,7 +274,7 @@ if (sameSet(m, key)) return m.ndv; } for (key.cols[0..key.n]) |c| { if (!self.da
 if (step > 1 and step % 2 == 0) step += 1; var ri: usize = 0; while (ri < self.nrows) : (ri += step) { var h: u64 = 0x9E3779B97F4A7C15; for (key.cols[0..key.n]) |c| { const v: u64 = @bitCast(self.data[c].intAt(ri));
 h = (h ^ v) *% 0x100000001B3; h ^= h >> 29; } seen.put(h, {}) catch return 0; } const ndv: u32 = @intCast(@max(seen.count(), 1)); const grown = self.arena.allocator().alloc(MultiNdv, self.multi_ndv.len + 1) catch return ndv;
 @memcpy(grown[0..self.multi_ndv.len], self.multi_ndv); var rec = key; rec.ndv = ndv; grown[self.multi_ndv.len] = rec; self.multi_ndv = grown; if (std.c.getenv("ZHDB_EXPLAIN") != null) {
-std.debug.print("[stats] multi_ndv", .{}); for (key.cols[0..key.n]) |c| std.debug.print(" c{d}", .{c}); std.debug.print(" -> {d}\n", .{ndv}); } return ndv; } pub fn setTomb(self: *Table, a: std.mem.Allocator, ri: usize, deleted: bool) !void {
+std.debug.print("[stats] multi_ndv", .{}); for (key.cols[0..key.n]) |c| std.debug.print(" c{d}", .{c}); std.debug.print(" -> {d}\n", .{ndv}); } return ndv; } pub fn setTomb(self: *Table, a: std.mem.Allocator, ri: usize, deleted: bool) !void { self.like_cache_valid = false;
 if (ri >= self.nrows) return; if (self.tomb == null) { if (!deleted) return; const words = (self.nrows + 7) / 8; const bits = try a.alloc(u8, words); @memset(bits, 0); self.tomb = bits;
 } const tb = self.tomb.?; if (deleted) { tb[ri / 8] |= @as(u8, 1) << @intCast(ri % 8); } else { tb[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8)); } } pub fn computeStats(self: *Table, a: std.mem.Allocator, ci: usize) !void {
 if (!self.data[ci].isInt()) return; const nb = (self.nrows + self.block_rows - 1) / self.block_rows; if (nb == 0) return; const st = try a.alloc(BlockStat, nb);
@@ -1293,7 +1294,7 @@ pub fn widenIntColumn(self: *Table, a: std.mem.Allocator, ci: usize) bool {
 if (self.data[ci].i64Slice() != null) return true; const n = self.nrows; const out = a.alloc(i64, n) catch return false; for (0..n) |i| out[i] = self.data[ci].intAt(i); self.data[ci] = .{ .ints = out };
 return true; } pub fn intsView(self: *const Table, alloc: std.mem.Allocator, ci: usize) ![]const i64 { if (self.data[ci].i64Slice()) |a| return a; const n = self.nrows; const out = try alloc.alloc(i64, n);
 for (0..n) |i| out[i] = self.data[ci].intAt(i); return out; } pub inline fn keyAt(self: *Table, ci: usize, ri: usize) i64 { if (self.enc[ci]) |e| return e.ids[ri]; return self.data[ci].intAt(ri);
-} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = gpa; _ = self.dropPatches(); self.arena.deinit(); self.heap.destroy(self); } pub fn find(self: *const Table, name: []const u8) ?usize {
+} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = gpa; for (self.like_cache.items) |e| { self.heap.free(e.lit); self.heap.free(e.rows); } self.like_cache.deinit(self.heap); _ = self.dropPatches(); self.arena.deinit(); self.heap.destroy(self); } pub fn find(self: *const Table, name: []const u8) ?usize {
 for (self.cols, 0..) |c, i| { if (std.ascii.eqlIgnoreCase(c.name, name)) return i; if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| { if (std.ascii.eqlIgnoreCase(c.name, name[dot + 1 ..])) return i;
 } } return null; } }; fn asInt(v: Value) i64 { return switch (v) { .int => |x| x, .uint => |x| if (x > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(x), .float => |f| @intFromFloat(f),
 .boolean => |b| @intFromBool(b), .text => |s| std.fmt.parseInt(i64, s, 10) catch 0, .null => 0, }; } fn asFloat(v: Value) f64 { return switch (v) { .float => |f| f, .int => |x| @floatFromInt(x),
@@ -1652,12 +1653,28 @@ const ci: usize = switch (cs.*) { .column_idx => |c| c.idx, .column => |name| t.
 if (e.* != .like) return null; const l = e.like; if (l.pattern.* != .string) return null; const ci: usize = switch (l.operand.*) { .column_idx => |c| c.idx, .column => |name| t.find(name) orelse return null,
 else => return null, }; if (t.data[ci] != .strs) return null; const lit = l.pattern.string; if (lit.len < 3 or lit[0] != '%' or lit[lit.len - 1] != '%') return null; const inner = lit[1 .. lit.len - 1];
 for (inner) |ch| if (ch == '%' or ch == '_') return null; return .{ .ci = @intCast(ci), .lit = inner, .negated = l.negated }; } fn filterLikeConst(t: *Table, alloc: std.mem.Allocator, spec: anytype, out: *std.ArrayList(u32)) !void {
+if (t.like_cache_valid) {
+while (t.like_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+for (t.like_cache.items) |e| { if (e.ci == spec.ci and e.neg == spec.negated and std.mem.eql(u8, e.lit, spec.lit)) { t.like_lock.store(false, .release); try out.appendSlice(alloc, e.rows); return; } }
+t.like_lock.store(false, .release);
+}
 const n = t.nrows; const strs = t.data[spec.ci].strs; const nthreads = filterThreads(); const W = struct { strs: StrData, lit: []const u8, neg: bool, start: usize, end: usize, out: std.ArrayList(u32) = .empty,
 alloc: std.mem.Allocator, fn run(self: *@This()) void { var i = self.start; while (i < self.end) : (i += 1) { const hay = self.strs.at(i); const hit = containsSub(hay, self.lit); if (hit != self.neg) self.out.append(self.alloc, @intCast(i)) catch return;
 } } }; const chunk = (n + nthreads - 1) / nthreads; var arenas = try alloc.alloc(std.heap.ArenaAllocator, nthreads); defer alloc.free(arenas); var workers = try alloc.alloc(W, nthreads); defer alloc.free(workers);
 var threads = try alloc.alloc(?std.Thread, nthreads); defer alloc.free(threads); for (0..nthreads) |i| { const s0 = i * chunk; const e0 = @min(s0 + chunk, n); arenas[i] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 workers[i] = .{ .strs = strs, .lit = spec.lit, .neg = spec.negated, .start = s0, .end = e0, .alloc = arenas[i].allocator() }; threads[i] = null; threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[i]}) catch null;
 if (threads[i] == null and s0 < e0) W.run(&workers[i]); } for (0..nthreads) |i| if (threads[i]) |th| th.join(); for (workers, 0..) |*w, i| { try out.appendSlice(alloc, w.out.items); arenas[i].deinit();
+}
+if (t.like_cache_valid and out.items.len <= 2_000_000) {
+while (t.like_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+var dup = false;
+for (t.like_cache.items) |e| { if (e.ci == spec.ci and e.neg == spec.negated and std.mem.eql(u8, e.lit, spec.lit)) { dup = true; break; } }
+if (!dup and t.like_cache.items.len < 16) {
+const lit = t.heap.dupe(u8, spec.lit) catch { t.like_lock.store(false, .release); return; };
+const rows = t.heap.dupe(u32, out.items) catch { t.heap.free(lit); t.like_lock.store(false, .release); return; };
+t.like_cache.append(t.heap, .{ .ci = spec.ci, .lit = lit, .neg = spec.negated, .rows = rows }) catch { t.heap.free(lit); t.heap.free(rows); };
+}
+t.like_lock.store(false, .release);
 } } fn filterThreads() usize { if (std.c.getenv("ZHDB_SERIAL_FILTER") != null) return 1; return @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); } fn findSemiLeaf(e: *sql.Expr) ?*sql.Expr {
 if (e.* == .in_subquery) return e; if (e.* == .not) return findSemiLeaf(e.not); if (e.* == .binary) return findSemiLeaf(e.binary.lhs) orelse findSemiLeaf(e.binary.rhs); return null;
 } fn semiUnderAnd(e: *sql.Expr) ?*sql.Expr { if (isSemiNode(e)) return e; if (e.* == .binary and e.binary.op == .and_op) return semiUnderAnd(e.binary.lhs) orelse semiUnderAnd(e.binary.rhs);
