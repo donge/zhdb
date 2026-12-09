@@ -1334,7 +1334,9 @@ t.valid = try a.alloc(?[]u8, ncols); @memset(t.valid, null); for (0..ncols) |ci|
 if (pos + nlen + 1 > bytes.len) return error.BadSnapshot; const name = try a.dupe(u8, bytes[pos .. pos + nlen]); pos += nlen; const k = bytes[pos]; pos += 1; t.cols[ci] = .{ .name = name, .kind = switch (k) {
 0 => .int, 1 => .float, else => .str, } }; if (version >= 2) { if (pos >= bytes.len) return error.BadSnapshot; has_nulls[ci] = bytes[pos] != 0; pos += 1; } } for (0..ncols) |ci| {
 if (!has_nulls[ci]) continue; const words = (nrows + 7) / 8; if (pos + words > bytes.len) return error.BadSnapshot; const flags = try a.alloc(u8, words); @memcpy(flags, bytes[pos .. pos + words]); pos += words;
-t.valid[ci] = flags; } col_loop: for (0..ncols) |ci| { const nblocks_word = try rd.u32at(bytes, &pos); const int_dict_mode = (nblocks_word & 0x8000_0000) != 0; const nblocks: usize = @intCast(nblocks_word & 0x7FFFFFFF); switch (t.cols[ci].kind) { .int => {
+t.valid[ci] = flags; } col_loop: for (0..ncols) |ci| {
+    defer if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("  [meml] col{d} {s} rss={d}\n", .{ ci, t.cols[ci].name, rssMb() });
+    const nblocks_word = try rd.u32at(bytes, &pos); const int_dict_mode = (nblocks_word & 0x8000_0000) != 0; const nblocks: usize = @intCast(nblocks_word & 0x7FFFFFFF); switch (t.cols[ci].kind) { .int => {
     var dict_vals: []const i64 = &.{};
     var dict_w: u8 = 0;
     if (int_dict_mode) {
@@ -1707,7 +1709,7 @@ owned_dict = try inflateAlloc(tmp_alloc, bytes[pos .. pos + clen], ulen); coded 
 owned_dict = try tmp_alloc.alloc(u8, ulen); if (lz4.decompress(owned_dict.?, bytes[pos .. pos + clen])) |_| { coded = owned_dict.?; } else |_| { tmp_alloc.free(owned_dict.?); owned_dict = null; coded = &.{}; }
 pos += clen; } else if (dcomp == 3) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
 owned_dict = try tmp_alloc.alloc(u8, ulen); try zstdDecompressInto(owned_dict.?, bytes[pos .. pos + clen]); coded = owned_dict.?; pos += clen; } else { if (pos + ulen > bytes.len) return error.BadSnapshot; coded = bytes[pos .. pos + ulen]; pos += ulen;
-} defer if (owned_dict) |od| tmp_alloc.free(od); const offsets = try a.alloc(u32, ndv + 1); var dict_bytes = std.ArrayList(u8).empty; var prev = std.ArrayList(u8).empty; defer prev.deinit(tmp_alloc); var dp: usize = 0; for (0..ndv) |g| { const plen = try readVarintLen(coded, &dp); const slen = try readVarintLen(coded, &dp); if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
+} defer if (owned_dict) |od| tmp_alloc.free(od); const offsets = try a.alloc(u32, ndv + 1); var dict_bytes = std.ArrayList(u8).empty; try dict_bytes.ensureTotalCapacity(tmp_alloc, coded.len); var prev = std.ArrayList(u8).empty; defer prev.deinit(tmp_alloc); var dp: usize = 0; for (0..ndv) |g| { const plen = try readVarintLen(coded, &dp); const slen = try readVarintLen(coded, &dp); if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
 prev.shrinkRetainingCapacity(plen); try prev.appendSlice(tmp_alloc, coded[dp .. dp + slen]); dp += slen; offsets[g] = @intCast(dict_bytes.items.len); try dict_bytes.appendSlice(tmp_alloc, prev.items);
 } offsets[ndv] = @intCast(dict_bytes.items.len); var ids_dec = std.ArrayList(u8).empty; defer ids_dec.deinit(tmp_alloc); const ids = try a.alloc(u32, nrows); var r: usize = 0; for (0..nblocks) |_| { const rows: usize = @intCast(try rd.u32at(bytes, &pos));
 if (pos + 2 > bytes.len) return error.BadSnapshot; const w = bytes[pos]; pos += 1; const comp = bytes[pos]; pos += 1; const dlen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + dlen > bytes.len) return error.BadSnapshot;
@@ -4835,8 +4837,30 @@ const ncols = t.cols.len; const t2 = try alloc.create(Table); t2.* = t.*; const 
 const data = try alloc.alloc(Data, ncols + 1); @memcpy(data[0..ncols], t.data); data[ncols] = .{ .ints = arr }; const enc = try alloc.alloc(?Encoding, ncols + 1); @memcpy(enc[0..ncols], t.enc);
 enc[ncols] = null; const valid = try alloc.alloc(?[]u8, ncols + 1); @memcpy(valid[0..ncols], t.valid); valid[ncols] = null; const keyidx = try alloc.alloc(?*KeyIndex, ncols + 1); @memset(keyidx, null);
 const stats = try alloc.alloc(?[]BlockStat, ncols + 1); @memset(stats, null); t2.cols = cols; t2.data = data; t2.enc = enc; t2.valid = valid; t2.keyidx = keyidx; t2.stats = stats;
-return t2; } fn aggregate(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, specs: []const AggSpec, selection: Sel, full_scan: bool, s: *Scratch) !?QueryResult {
-    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [aggregate-entry] gb={d} nspec={d} nsel={d}\n", .{ sel.group_by.len, specs.len, selection.len() }); s.reset(); profReset();
+return t2; } fn rssMb() u64 {
+    const fd = open("/proc/self/status", 0);
+    if (fd < 0) return 0;
+    defer _ = close(fd);
+    var buf: [8192]u8 = undefined;
+    const n = read(fd, &buf, buf.len);
+    if (n <= 0) return 0;
+    const txt = buf[0..@intCast(n)];
+    const key = "VmHWM:";
+    const i = std.mem.indexOf(u8, txt, key) orelse return 0;
+    var j = i + key.len;
+    while (j < txt.len and (txt[j] == ' ' or txt[j] == '\t')) j += 1;
+    var v: u64 = 0;
+    while (j < txt.len and txt[j] >= '0' and txt[j] <= '9') : (j += 1) v = v * 10 + (txt[j] - '0');
+    return v / 1024;
+}
+fn memLog(label: []const u8) void {
+    if (std.c.getenv("ZHDB_MEMLOG") == null) return;
+    std.debug.print("  [memx] {s} hwm={d} MB\n", .{ label, rssMb() });
+}
+
+fn aggregate(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, specs: []const AggSpec, selection: Sel, full_scan: bool, s: *Scratch) !?QueryResult {
+    memLog("agg-entry");
+if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [aggregate-entry] gb={d} nspec={d} nsel={d}\n", .{ sel.group_by.len, specs.len, selection.len() }); s.reset(); profReset();
 if (sel.group_by.len > 0) { var replaced = false; var cur: *Table = t; const gb = try alloc.alloc(*sql.Expr, sel.group_by.len); const items = try alloc.alloc(sql.SelectItem, sel.items.len);
 @memcpy(items, sel.items); for (sel.group_by, 0..) |g, gi| { gb[gi] = g; if (colIndex(cur, g) != null) continue;
             if (g.* == .case_expr) { if (try materializeCaseIntKey(cur, alloc, g, selection)) |t3| { const nc3 = t3.cols.len - 1; const kexpr = try alloc.create(sql.Expr); kexpr.* = .{ .column_idx = .{ .idx = @intCast(nc3), .name = t3.cols[nc3].name } }; gb[gi] = kexpr; cur = t3; replaced = true; prof("materialize-case-int"); continue; } } if (!strExprOk(cur, g)) { const gb_expr = try sql.cloneExpr(alloc, g); bindExprIdx(cur, gb_expr);
@@ -4991,7 +5015,8 @@ const off = gt.accs.items.len; try gt.accs.resize(alloc, off + specs.len); for (
 var ri_i: usize = 0; while (ri_i < selection.len()) : (ri_i += 1) { const ri = selection.at(ri_i); const gidx = try gt.findOrPut(ri, specs); const gaccs = accsFor(gt.groups.items, gt.accs.items, specs.len, gidx);
 for (specs, 0..) |spec, si| try accUpdate(&gaccs[si], spec, t, ri, alloc); } } if (sharded == null) { groups_slice = gt.groups.items; accs_slice = gt.accs.items; } if (groups_slice.len == 0 and group_cols.items.len == 0) {
 const off = gt.accs.items.len; try gt.accs.resize(alloc, off + specs.len); for (gt.accs.items[off .. off + specs.len]) |*a| a.* = .{}; try gt.groups.append(alloc, .{ .first = 0, .acc_off = off });
-groups_slice = gt.groups.items; accs_slice = gt.accs.items; } const Out = struct { g: u32, vals: []Value }; var out_groups = std.ArrayList(Out).empty; defer out_groups.deinit(alloc);
+groups_slice = gt.groups.items; accs_slice = gt.accs.items; } memLog("agg-pre-output");
+const Out = struct { g: u32, vals: []Value }; var out_groups = std.ArrayList(Out).empty; defer out_groups.deinit(alloc);
 var picked: ?[]u32 = null; defer if (picked) |pl| alloc.free(pl); if (sel.having == null and sel.offset != null) { if (exprUsize(t, sel.offset.?) >= groups_slice.len) picked = try alloc.alloc(u32, 0);
 } if (picked == null and sel.having == null and sel.order_by.len == 1 and sel.limit != null and groups_slice.len > 0 and std.c.getenv("ZHDB_NO_PICK") == null) { const item = sel.order_by[0];
 var order_expr = item.expr; if (order_expr.* == .column) { const name = order_expr.column; for (sel.items) |it| { if (it.alias) |al| { if (std.ascii.eqlIgnoreCase(al, name)) { order_expr = it.expr; break;
