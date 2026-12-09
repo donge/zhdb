@@ -337,9 +337,10 @@ else => {},
 self.stats[ci] = st; } pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
 if (std.c.getenv("ZHDB_NO_INTENC") != null or self.nrows > 20_000_000) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
 for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) continue;
-} } const limit: usize = @max(1024, self.nrows / 4); const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
+} } const limit: usize = @max(1024, self.nrows / 4); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
-try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } if (ok) { const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
+try first.append(a, @intCast(ri)); } } const ids: []u32 = if (ok) try a.alloc(u32, self.nrows) else try a.alloc(u32, 0); if (ok) { for (0..self.nrows) |ri| { ids[ri] = map.get(self.data[ci].intAt(ri)).?; }
+const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
 for (ids, 0..) |id, ri| { if (has_nulls and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } self.enc[ci] = .{ .ids = ids, .first = first.items, .counts = counts }; } }
 for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 64 * 1024 * 1024) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
 var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); for (0..self.nrows) |ri| { const gop = try map.getOrPut(strs.at(ri)); if (!gop.found_existing) { gop.value_ptr.* = @intCast(first.items.len);
@@ -2648,18 +2649,54 @@ fn groupedDistinctFast(
         fn run(d: *@This()) void {
             const m = d.rows.len;
             if (m == 0) return;
-            var cap: usize = 16;
-            while (cap < m * 2 + 16) cap <<= 1;
-            const keys = d.alloc.alloc(u64, cap) catch return;
+            var cap: usize = 1024;
+            while (cap < 16 and cap < m * 2 + 16) cap <<= 1;
+            var keys = d.alloc.alloc(u64, cap) catch return;
             defer d.alloc.free(keys);
-            const gids = d.alloc.alloc(u32, cap) catch return;
+            var gids = d.alloc.alloc(u32, cap) catch return;
             defer d.alloc.free(gids);
-            const occ = d.alloc.alloc(u64, cap / 64) catch return;
+            var occ = d.alloc.alloc(u64, cap / 64) catch return;
             defer d.alloc.free(occ);
             @memset(keys, 0);
             @memset(occ, 0);
-            const mask = cap - 1;
+            var mask = cap - 1;
+            var count: usize = 0;
             for (d.rows) |ri| {
+                if ((count + 1) * 2 >= cap) {
+                    const ncap = cap * 2;
+                    const nk = d.alloc.alloc(u64, ncap) catch break;
+                    const ng2 = d.alloc.alloc(u32, ncap) catch {
+                        d.alloc.free(nk);
+                        break;
+                    };
+                    const no = d.alloc.alloc(u64, ncap / 64) catch {
+                        d.alloc.free(nk);
+                        d.alloc.free(ng2);
+                        break;
+                    };
+                    @memset(nk, 0);
+                    @memset(no, 0);
+                    const nmask = ncap - 1;
+                    var si: usize = 0;
+                    while (si < cap) : (si += 1) {
+                        if (occ[si >> 6] & (@as(u64, 1) << @intCast(si & 63)) == 0) continue;
+                        const kb = keys[si];
+                        const gg = gids[si];
+                        var idx: usize = @intCast(fibHash(32, @as(i64, @bitCast(kb))) & nmask);
+                        while (no[idx >> 6] & (@as(u64, 1) << @intCast(idx & 63)) != 0) idx = (idx + 1) & nmask;
+                        no[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+                        nk[idx] = kb;
+                        ng2[idx] = gg;
+                    }
+                    d.alloc.free(keys);
+                    d.alloc.free(gids);
+                    d.alloc.free(occ);
+                    keys = nk;
+                    gids = ng2;
+                    occ = no;
+                    cap = ncap;
+                    mask = nmask;
+                }
                 const agg = d.t.data[d.dcol];
                 const v = agg.intAt(ri);
                 const gid: u32 = if (d.two) @intCast(@as(usize, d.src0.at(ri)) * d.ng1 + d.src1.at(ri)) else @intCast(d.src0.at(ri));
@@ -2673,6 +2710,7 @@ fn groupedDistinctFast(
                         keys[idx] = bits;
                         gids[idx] = gid;
                         d.out[gid] += 1;
+                        count += 1;
                         break;
                     }
                     if (keys[idx] == bits and gids[idx] == gid) break;
@@ -3194,7 +3232,7 @@ const FastAggShard = struct {
         const m = w.rows.len;
         if (m == 0) return;
         var cap: usize = 64;
-        while (cap < m * 2 + 64) cap <<= 1;
+        while (cap < m + m / 2 + 64) cap <<= 1;
         const slots = try w.alloc.alloc(u32, cap);
         defer w.alloc.free(slots);
         @memset(slots, 0);

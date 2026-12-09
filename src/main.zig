@@ -1360,7 +1360,15 @@ fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
     const fsize: usize = @intCast((try file.stat(io)).size);
     const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     file.close(io);
-    const t = if (comptime builtin.os.tag == .linux) try columnar_mod.Table.loadBytesDroppingCb(gpa, bytes, page_ctx, if (page_ctx != null) dropMmapPages else null) else try columnar_mod.Table.loadBytes(gpa, bytes);
+    const t = if (comptime builtin.os.tag == .linux)
+        (if (page_ctx != null)
+            try columnar_mod.Table.loadBytesDroppingCb(gpa, bytes, page_ctx, dropMmapPages)
+        else if (std.c.getenv("ZHDB_KEEP_MMAP") != null)
+            try columnar_mod.Table.loadBytes(gpa, bytes)
+        else
+            try columnar_mod.Table.loadBytesDropping(gpa, bytes))
+    else
+        try columnar_mod.Table.loadBytes(gpa, bytes);
     t.narrowIntColumns() catch {};
     const cache_ar = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
     cache_ar.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -4924,6 +4932,7 @@ fn benchFileLazy(db: *storage.Db, io: std.Io, gpa: std.mem.Allocator, path: []co
     defer gpa.free(src);
     const stmts = try sql.splitStatements(gpa, src);
     defer gpa.free(stmts);
+    if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("[mem] load rss={d} hwm={d} MB\n", .{ rssLine(io, "VmRSS:") / 1024, rssLine(io, "VmHWM:") / 1024 });
     var idx: usize = 0;
     for (stmts) |text| {
         idx += 1;
@@ -5022,6 +5031,9 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
         qarena.deinit();
         if (comptime builtin.os.tag == .macos) _ = malloc_zone_pressure_relief(null, 0);
         std.debug.print("q{d}\t{d:.3} ms\t{d} rows\n", .{ idx, best, rows });
+        if (std.c.getenv("ZHDB_MEMLOG") != null) {
+            std.debug.print("[mem] q{d} rss={d} hwm={d} MB\n", .{ idx, rssLine(io, "VmRSS:") / 1024, rssLine(io, "VmHWM:") / 1024 });
+        }
     }
 }
 var clock_calls: u64 = 0;
