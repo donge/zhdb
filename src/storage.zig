@@ -443,19 +443,33 @@ pub const Db = struct {
             @memset(out[0..rows], b.min);
             return;
         }
-        if (b.enc == 251) {
+        if (b.enc == 251 or b.enc == 252 or b.enc == 253) {
             const dict = self.cols[ci].int_dict orelse return error.BadSnapshot;
             const w: u32 = self.cols[ci].int_w;
             const buf = try self.alloc.alloc(u8, b.dlen);
             defer self.alloc.free(buf);
             try self.pool.readRange(buf, b.off);
+            var bits = buf;
+            var tmpb: ?[]u8 = null;
+            defer if (tmpb) |t| self.alloc.free(t);
+            if (b.enc == 252 or b.enc == 253) {
+                if (buf.len < 4) return error.BadSnapshot;
+                const ul: usize = @intCast(std.mem.readInt(u32, buf[0..4], .little));
+                if (b.enc == 252) {
+                    tmpb = try self.alloc.alloc(u8, ul);
+                    try zstdDecodeInto(tmpb.?, buf[4..]);
+                } else {
+                    tmpb = try inflateLen(self.alloc, buf[4..], ul);
+                }
+                bits = tmpb.?;
+            }
             var bitpos: usize = 0;
             for (out[0..rows]) |*v| {
                 var d: u64 = 0;
                 var got: u32 = 0;
                 while (got < w) {
-                    if (bitpos / 8 >= buf.len) return error.BadSnapshot;
-                    const byte = buf[bitpos / 8];
+                    if (bitpos / 8 >= bits.len) return error.BadSnapshot;
+                    const byte = bits[bitpos / 8];
                     const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8));
                     const take = @min(w - got, avail);
                     const chunk: u64 = (@as(u64, byte) >> @intCast(bitpos % 8)) & ((@as(u64, 1) << @intCast(take)) - 1);
