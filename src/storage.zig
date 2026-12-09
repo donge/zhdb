@@ -477,6 +477,19 @@ pub const Db = struct {
     pub fn blockCount(self: *Db, ci: usize) usize {
         return self.cols[ci].blocks.len;
     }
+    pub fn releaseDicts(self: *Db) void {
+        for (self.cols) |*c| {
+            if (c.dict_bytes) |d| {
+                self.alloc.free(d);
+                c.dict_bytes = null;
+            }
+            if (c.dict_offs) |d| {
+                self.alloc.free(d);
+                c.dict_offs = null;
+            }
+        }
+    }
+
     fn ensureDict(self: *Db, ci: usize) !void {
         const c = &self.cols[ci];
         if (c.dict_bytes != null) return;
@@ -667,7 +680,10 @@ pub const Db = struct {
 
         const one_int = key_cols.len == 1 and self.cols[key_cols[0]].kind == .int;
         const two_int = key_cols.len == 2 and self.cols[key_cols[0]].kind == .int and self.cols[key_cols[1]].kind == .int;
-        const gpa = self.alloc;
+        const gpa = std.heap.page_allocator;
+        var key_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer key_arena.deinit();
+        const ka = key_arena.allocator();
         var imap = std.AutoHashMap(i64, u32).init(gpa);
         defer imap.deinit();
         var imap2 = std.AutoHashMap(u128, u32).init(gpa);
@@ -817,7 +833,7 @@ pub const Db = struct {
                     }
                     const gop = try smap.getOrPut(keybuf.items);
                     if (!gop.found_existing) {
-                        const kc = try gpa.dupe(u8, keybuf.items);
+                        const kc = try ka.dupe(u8, keybuf.items);
                         gop.key_ptr.* = kc;
                         gi = ng;
                         gop.value_ptr.* = gi;
@@ -866,7 +882,7 @@ pub const Db = struct {
                         if (sp.col != null) {
                             try pairbuf.appendSlice(arena, strAt(raw_bufs[slot], nrows, ri));
                         }
-                        const pg = try pairs.getOrPut(try gpa.dupe(u8, pairbuf.items));
+                        const pg = try pairs.getOrPut(try ka.dupe(u8, pairbuf.items));
                         if (!pg.found_existing) dist.items[base + j] += 1;
                         continue;
                     }
@@ -961,12 +977,6 @@ pub const Db = struct {
             else
                 try arena.dupe(u8, kstr.items[@as(usize, gi)]);
             out[oi] = .{ .key = key, .vals = vals, .fl = fls };
-        }
-        {
-            var kit = smap.keyIterator();
-            while (kit.next()) |k| gpa.free(k.*);
-            var pit = pairs.keyIterator();
-            while (pit.next()) |k| gpa.free(k.*);
         }
         return out;
     }

@@ -1313,6 +1313,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         }
         if (server.lazy_db) |ldb| {
             const res = lazyQuery(ldb, stmt, a) catch |e| {
+                ldb.releaseDicts();
                 try sendError(alloc, writer, "0A000", @errorName(e));
                 continue;
             };
@@ -1322,6 +1323,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             for (res.rows) |row| try sendDataRow(alloc, writer, row, &.{}, false);
             const tag = try std.fmt.allocPrint(alloc, "SELECT {d}", .{res.rows.len});
             try writeCommandComplete(writer, tag);
+            ldb.releaseDicts();
             if (comptime builtin.os.tag == .linux) _ = malloc_trim(0);
             continue;
         }
