@@ -1399,8 +1399,8 @@ fn prepareSaveRowOrder(self: *Table, alloc: std.mem.Allocator) !void {
 }
 
 pub fn saveWithCosts(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), costs: ?WbCosts) !void {
-if (std.c.getenv("ZHDB_SAVE_PAR") != null) { const n = std.fmt.parseInt(usize, std.mem.span(std.c.getenv("ZHDB_SAVE_PAR").?), 10) catch 8; return self.saveParallel(alloc, out, costs, n); }
 try self.prepareSaveRowOrder(alloc);
+if (std.c.getenv("ZHDB_SAVE_PAR") != null) { const n = std.fmt.parseInt(usize, std.mem.span(std.c.getenv("ZHDB_SAVE_PAR").?), 10) catch 8; return self.saveParallel(alloc, out, costs, n); }
 try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 9)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
 for (self.cols, 0..) |c, ci| { try appendBytes(out, alloc, &@as(u16, @intCast(c.name.len))); try out.appendSlice(alloc, c.name); const k: u8 = switch (c.kind) { .int => 0, .float => 1,
 .str => 2, }; try appendBytes(out, alloc, &k); const has_nulls: u8 = if (ci_has_nulls(self, ci)) 1 else 0; try appendBytes(out, alloc, &has_nulls); } for (0..self.cols.len) |ci| {
