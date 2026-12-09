@@ -123,7 +123,7 @@ pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, dord_col: u32 = 0xFFFF_FFFF, dord: []u32 = &.{}, uniq_state: []u8 = &.{},
-keyidx: []?*KeyIndex = &.{}, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
+keyidx: []?*KeyIndex = &.{}, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, col_sum: []i128 = &.{}, col_sum_ready: []bool = &.{}, col_sum_lock: std.atomic.Value(bool) = .init(false), scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
 const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
 t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len); @memset(t.valid, null); for (cols, 0..) |c, ci| {
@@ -276,7 +276,34 @@ h = (h ^ v) *% 0x100000001B3; h ^= h >> 29; } seen.put(h, {}) catch return 0; } 
 @memcpy(grown[0..self.multi_ndv.len], self.multi_ndv); var rec = key; rec.ndv = ndv; grown[self.multi_ndv.len] = rec; self.multi_ndv = grown; if (std.c.getenv("ZHDB_EXPLAIN") != null) {
 std.debug.print("[stats] multi_ndv", .{}); for (key.cols[0..key.n]) |c| std.debug.print(" c{d}", .{c}); std.debug.print(" -> {d}\n", .{ndv}); } return ndv; } pub fn setTomb(self: *Table, a: std.mem.Allocator, ri: usize, deleted: bool) !void { self.like_cache_valid = false;
 if (ri >= self.nrows) return; if (self.tomb == null) { if (!deleted) return; const words = (self.nrows + 7) / 8; const bits = try a.alloc(u8, words); @memset(bits, 0); self.tomb = bits;
-} const tb = self.tomb.?; if (deleted) { tb[ri / 8] |= @as(u8, 1) << @intCast(ri % 8); } else { tb[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8)); } } pub fn computeStats(self: *Table, a: std.mem.Allocator, ci: usize) !void {
+} const tb = self.tomb.?; if (deleted) { tb[ri / 8] |= @as(u8, 1) << @intCast(ri % 8); } else { tb[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8)); } } pub fn ensureColSum(self: *Table, ci: usize) ?i128 {
+if (ci >= self.cols.len) return null;
+if (self.valid.len > ci and self.valid[ci] != null) return null;
+if (self.tomb != null) return null;
+if (!self.data[ci].isInt()) return null;
+while (self.col_sum_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+defer self.col_sum_lock.store(false, .release);
+if (self.col_sum.len == 0) {
+const s = self.heap.alloc(i128, self.cols.len) catch return null;
+@memset(s, 0);
+const r = self.heap.alloc(bool, self.cols.len) catch { self.heap.free(s); return null; };
+@memset(r, false);
+self.col_sum = s; self.col_sum_ready = r;
+}
+if (!self.col_sum_ready[ci]) {
+var sum: i128 = 0;
+switch (self.data[ci]) {
+.ints => |a| for (a[0..self.nrows]) |v| { sum += v; },
+.ints8 => |a| for (a[0..self.nrows]) |v| { sum += v; },
+.ints16 => |a| for (a[0..self.nrows]) |v| { sum += v; },
+.ints32 => |a| for (a[0..self.nrows]) |v| { sum += v; },
+else => return null,
+}
+self.col_sum[ci] = sum; self.col_sum_ready[ci] = true;
+}
+return self.col_sum[ci];
+}
+pub fn computeStats(self: *Table, a: std.mem.Allocator, ci: usize) !void {
 if (!self.data[ci].isInt()) return; const nb = (self.nrows + self.block_rows - 1) / self.block_rows; if (nb == 0) return; const st = try a.alloc(BlockStat, nb);
 const S = struct {
 fn run(comptime T: type, arr: []const T, out: []BlockStat, nblk: usize, br: usize, nrows: usize) void {
@@ -1294,7 +1321,7 @@ pub fn widenIntColumn(self: *Table, a: std.mem.Allocator, ci: usize) bool {
 if (self.data[ci].i64Slice() != null) return true; const n = self.nrows; const out = a.alloc(i64, n) catch return false; for (0..n) |i| out[i] = self.data[ci].intAt(i); self.data[ci] = .{ .ints = out };
 return true; } pub fn intsView(self: *const Table, alloc: std.mem.Allocator, ci: usize) ![]const i64 { if (self.data[ci].i64Slice()) |a| return a; const n = self.nrows; const out = try alloc.alloc(i64, n);
 for (0..n) |i| out[i] = self.data[ci].intAt(i); return out; } pub inline fn keyAt(self: *Table, ci: usize, ri: usize) i64 { if (self.enc[ci]) |e| return e.ids[ri]; return self.data[ci].intAt(ri);
-} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = gpa; for (self.like_cache.items) |e| { self.heap.free(e.lit); self.heap.free(e.rows); } self.like_cache.deinit(self.heap); _ = self.dropPatches(); self.arena.deinit(); self.heap.destroy(self); } pub fn find(self: *const Table, name: []const u8) ?usize {
+} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = gpa; for (self.like_cache.items) |e| { self.heap.free(e.lit); self.heap.free(e.rows); } self.like_cache.deinit(self.heap); if (self.col_sum.len > 0) { self.heap.free(self.col_sum); self.heap.free(self.col_sum_ready); } _ = self.dropPatches(); self.arena.deinit(); self.heap.destroy(self); } pub fn find(self: *const Table, name: []const u8) ?usize {
 for (self.cols, 0..) |c, i| { if (std.ascii.eqlIgnoreCase(c.name, name)) return i; if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| { if (std.ascii.eqlIgnoreCase(c.name, name[dot + 1 ..])) return i;
 } } return null; } }; fn asInt(v: Value) i64 { return switch (v) { .int => |x| x, .uint => |x| if (x > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(x), .float => |f| @intFromFloat(f),
 .boolean => |b| @intFromBool(b), .text => |s| std.fmt.parseInt(i64, s, 10) catch 0, .null => 0, }; } fn asFloat(v: Value) f64 { return switch (v) { .float => |f| f, .int => |x| @floatFromInt(x),
@@ -4113,7 +4140,36 @@ var seen = false; for (used_bases[0..nused]) |u| { if (u != null and u.? == bc) 
 try group_cols.append(alloc, no_col); try group_keys.append(alloc, .{ .ids = null, .raw = arr.ptr }); } } var has_expr_key = false; for (group_cols.items) |gc| { if (gc == no_col) has_expr_key = true;
 } prof("agg:pre"); if (group_cols.items.len == 0 and sel.having == null and specs.len > 0) { var all_counts = true; for (specs) |sp| { if (sp.kind != .count_all and sp.kind != .count) all_counts = false;
 } if (all_counts) { const vals = try alloc.alloc(Value, specs.len); for (vals) |*v| v.* = .{ .int = @intCast(selection.len()) }; return try emitScalar(t, alloc, sel, specs, vals);
-} } prof("agg:pre"); if (group_cols.items.len == 0 and specs.len > 0 and sel.having == null and selection.list == null and full_scan and specs.len <= 8 and !offBy("ZHDB_NO_STATMM", "nostatmm")) {
+} }
+if (group_cols.items.len == 0 and specs.len > 0 and sel.having == null and selection.list == null and full_scan and t.tomb == null and specs.len <= 128) {
+var ok = true;
+const vals = try alloc.alloc(Value, specs.len);
+for (specs, 0..) |sp, si| {
+switch (sp.kind) {
+.count_all => vals[si] = .{ .int = @intCast(t.nrows) },
+.count => {
+if (sp.col >= 0) { const c: usize = @intCast(sp.col); if (c >= t.data.len or (t.valid.len > c and t.valid[c] != null)) { ok = false; break; } }
+vals[si] = .{ .int = @intCast(t.nrows) };
+},
+.sum, .avg => {
+if (sp.col < 0) { ok = false; break; }
+const c: usize = @intCast(sp.col);
+if (c >= t.data.len or !t.data[c].isInt() or (t.valid.len > c and t.valid[c] != null)) { ok = false; break; }
+const ssum = t.ensureColSum(c) orelse { ok = false; break; };
+const total: i128 = ssum + @as(i128, sp.offset) * @as(i128, @intCast(t.nrows));
+if (sp.kind == .avg) {
+vals[si] = .{ .float = @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(t.nrows)) };
+} else {
+if (total < std.math.minInt(i64) or total > std.math.maxInt(i64)) { ok = false; break; }
+vals[si] = .{ .int = @intCast(total) };
+}
+},
+else => { ok = false; break; },
+}
+}
+if (ok) return try emitScalar(t, alloc, sel, specs, vals);
+}
+prof("agg:pre"); if (group_cols.items.len == 0 and specs.len > 0 and sel.having == null and selection.list == null and full_scan and specs.len <= 8 and !offBy("ZHDB_NO_STATMM", "nostatmm")) {
     var all_mm = true;
     for (specs) |sp| { if (sp.kind != .min and sp.kind != .max) { all_mm = false; break; } if (sp.col < 0) { all_mm = false; break; } }
     if (all_mm) {
