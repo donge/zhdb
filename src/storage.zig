@@ -1,5 +1,6 @@
 const std = @import("std");
 const lz4 = @import("lz4");
+const columnar = @import("columnar.zig");
 extern "c" fn ZSTD_decompress(dst: [*]u8, dst_capacity: usize, src: [*]const u8, compressed_size: usize) usize;
 extern "c" fn ZSTD_isError(code: usize) c_uint;
 fn zstdDecodeInto(dst: []u8, src: []const u8) !void {
@@ -557,6 +558,28 @@ pub const Db = struct {
         if (c.dict_bytes != null) return;
         var coded: []u8 = undefined;
         var owned: ?[]u8 = null;
+        if (c.dict_comp == 3) {
+            const tmp = try self.alloc.alloc(u8, c.dict_clen);
+            defer self.alloc.free(tmp);
+            try self.pool.readRange(tmp, c.dict_off);
+            const ndv: usize = c.dict_ndv;
+            const offs = try self.alloc.alloc(u32, ndv + 1);
+            errdefer self.alloc.free(offs);
+            var total: usize = 0;
+            try columnar.streamDictZstd(self.alloc, tmp, offs, ndv, null, &total);
+            var bytes = std.ArrayList(u8).empty;
+            try bytes.ensureTotalCapacity(self.alloc, total);
+            var tot2: usize = 0;
+            try columnar.streamDictZstd(self.alloc, tmp, offs, ndv, &bytes, &tot2);
+            if (bytes.items.len != total) return error.BadSnapshot;
+            offs[ndv] = @intCast(total);
+            var maxlen: u32 = 0;
+            for (0..ndv) |i| maxlen = @max(maxlen, offs[i + 1] - offs[i]);
+            c.dict_bytes = try bytes.toOwnedSlice(self.alloc);
+            c.dict_offs = offs;
+            c.dict_maxlen = maxlen;
+            return;
+        }
         if (c.dict_comp != 0) {
             const tmp = try self.alloc.alloc(u8, c.dict_clen);
             defer self.alloc.free(tmp);

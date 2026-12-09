@@ -1,4 +1,5 @@
 const std = @import("std");
+extern "c" fn malloc_trim(pad: usize) c_int;
 const builtin = @import("builtin");
 extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
 const sql = @import("sql.zig");
@@ -5226,6 +5227,7 @@ fn benchProjected(
     var meta_arena = std.heap.ArenaAllocator.init(gpa);
     defer meta_arena.deinit();
     const meta = try readSnapMeta(meta_arena.allocator(), bytes);
+    columnar_mod.proj_mode = true;
     const defs = try gpa.alloc(engine_mod.ColumnDef, meta.cols.len);
     defer gpa.free(defs);
     for (meta.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = switch (c.kind) { 0 => "int", 1 => "double", else => "text" } };
@@ -5338,6 +5340,7 @@ fn benchProjected(
         ar.deinit();
         std.heap.page_allocator.destroy(ar);
         qarena.deinit();
+        if (comptime builtin.os.tag == .linux) _ = malloc_trim(0);
     }
 }
 
