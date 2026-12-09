@@ -427,6 +427,10 @@ pub fn main(init: std.process.Init) !void {
                 try benchFileLazy(&db, io, gpa, path.?, repeat);
                 return;
             }
+            if (std.c.getenv("ZHDB_PROJ") != null) {
+                try benchProjected(&engine, io, gpa, dp, path.?, repeat);
+                return;
+            }
             try loadSnapshot(&engine, io, gpa, dp, null);
         } else if (load_path) |lp| {
             if (std.c.getenv("ZHDB_COL_LOAD") != null) {
@@ -4984,6 +4988,359 @@ fn benchFileLazy(db: *storage.Db, io: std.Io, gpa: std.mem.Allocator, path: []co
         std.debug.print("q{d}\t{d:.3} ms\t1 rows\n", .{ idx, best });
     }
 }
+const ProjCol = struct { name: []const u8, kind: u8 };
+const ProjMeta = struct { nrows: usize, cols: []ProjCol };
+
+fn readSnapMeta(a: std.mem.Allocator, bytes: []const u8) !ProjMeta {
+    if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ZDB1")) return error.BadSnapshot;
+    var pos: usize = 4;
+    _ = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    pos += 4;
+    const nrows: usize = @intCast(std.mem.readInt(u64, bytes[pos..][0..8], .little));
+    pos += 8;
+    const ncols: usize = @intCast(std.mem.readInt(u32, bytes[pos..][0..4], .little));
+    pos += 4;
+    const cols = try a.alloc(ProjCol, ncols);
+    for (0..ncols) |i| {
+        const nl: usize = @intCast(std.mem.readInt(u16, bytes[pos..][0..2], .little));
+        pos += 2;
+        cols[i] = .{ .name = bytes[pos .. pos + nl], .kind = bytes[pos + nl] };
+        pos += nl + 1;
+        pos += 1; // has_nulls
+    }
+    return .{ .nrows = nrows, .cols = cols };
+}
+
+fn identChar(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+}
+
+fn sqlKeepMask(a: std.mem.Allocator, text: []const u8, meta: ProjMeta) ![]bool {
+    const keep = try a.alloc(bool, meta.cols.len);
+    @memset(keep, false);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (!identChar(text[i])) {
+            i += 1;
+            continue;
+        }
+        const st = i;
+        while (i < text.len and identChar(text[i])) i += 1;
+        const w = text[st..i];
+        for (meta.cols, 0..) |c, ci| {
+            if (keep[ci]) continue;
+            if (std.ascii.eqlIgnoreCase(w, c.name)) keep[ci] = true;
+        }
+    }
+    return keep;
+}
+
+fn starSelect(sel: *sql.Select) bool {
+    for (sel.items) |it| {
+        switch (it.expr.*) {
+            .star, .star_table => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+const StarHit = struct { v: i64, ri: u32 };
+
+fn likeNeedle(sel: *sql.Select, col_name: *[]const u8, needle: *[]const u8, ci_mode: *bool) bool {
+    const w = sel.where orelse return false;
+    const lk = switch (w.*) {
+        .like => |x| x,
+        else => return false,
+    };
+    if (lk.negated or lk.similar) return false;
+    if (lk.escape != '\\') return false;
+    switch (lk.operand.*) {
+        .column => |n| col_name.* = n,
+        .column_idx => |c| col_name.* = c.name,
+        else => return false,
+    }
+    const pat = switch (lk.pattern.*) {
+        .string => |x| x,
+        else => return false,
+    };
+    ci_mode.* = lk.ci;
+    if (pat.len < 2 or pat[0] != '%' or pat[pat.len - 1] != '%') return false;
+    const mid = pat[1 .. pat.len - 1];
+    if (std.mem.indexOfAny(u8, mid, "%_") != null) return false;
+    needle.* = mid;
+    return true;
+}
+
+fn containsCi(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (hay.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn starLateRun(
+    a: std.mem.Allocator,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    db_path: []const u8,
+    sel: *sql.Select,
+    out: *std.ArrayList([]Value),
+) !bool {
+    if (sel.limit == null or sel.order_by.len != 1) return false;
+    const lim = switch (sel.limit.?.*) {
+        .int => |v| v,
+        else => return false,
+    };
+    if (lim <= 0 or lim > 1024) return false;
+    const ord = sel.order_by[0];
+    if (ord.desc) return false;
+    const order_name = switch (ord.expr.*) {
+        .column => |n| n,
+        .column_idx => |c| c.name,
+        else => return false,
+    };
+    var str_name: []const u8 = "";
+    var needle: []const u8 = "";
+    var ci_mode = false;
+    if (!likeNeedle(sel, &str_name, &needle, &ci_mode)) return false;
+    const f = try std.Io.Dir.cwd().openFile(io, db_path, .{});
+    const size: u64 = (try f.stat(io)).size;
+    var db = try storage.Db.open(gpa, io, f, size, 8);
+    defer db.deinit();
+    defer f.close(io);
+    const sci = db.findColumn(str_name) orelse return false;
+    const oci = db.findColumn(order_name) orelse return false;
+    if (db.cols[sci].kind != .str or db.cols[oci].kind != .int) return false;
+    const nb = db.blockCount(sci);
+    var text_cap: usize = 1 << 20;
+    var text_buf = try gpa.alloc(u8, text_cap);
+    defer gpa.free(text_buf);
+    const ord_buf = try gpa.alloc(i64, 8192);
+    defer gpa.free(ord_buf);
+    var hits = std.ArrayList(StarHit).empty;
+    defer hits.deinit(gpa);
+    var bi: usize = 0;
+    while (bi < nb) : (bi += 1) {
+        const rows = db.cols[sci].blocks[bi].rows;
+        var blob: []const u8 = undefined;
+        while (true) {
+            blob = db.readBlockBytes(sci, bi, text_buf) catch |e| {
+                if (e == error.BufferTooSmall and text_cap < (1 << 30)) {
+                    gpa.free(text_buf);
+                    text_cap *= 2;
+                    text_buf = try gpa.alloc(u8, text_cap);
+                    continue;
+                }
+                return e;
+            };
+            break;
+        }
+        try db.readIntBlock(oci, bi, ord_buf);
+        var r: usize = 0;
+        while (r < rows) : (r += 1) {
+            const o0: usize = std.mem.readInt(u32, blob[r * 4 ..][0..4], .little);
+            const o1: usize = std.mem.readInt(u32, blob[(r + 1) * 4 ..][0..4], .little);
+            const txt = blob[(rows + 1) * 4 + o0 .. (rows + 1) * 4 + o1];
+            const ok = if (ci_mode) containsCi(txt, needle) else std.mem.indexOf(u8, txt, needle) != null;
+            if (!ok) continue;
+            try hits.append(gpa, .{ .v = ord_buf[r], .ri = @intCast(bi * 8192 + r) });
+        }
+    }
+    const Ctx = struct {
+        fn less(_: void, x: StarHit, y: StarHit) bool {
+            if (x.v != y.v) return x.v < y.v;
+            return x.ri < y.ri;
+        }
+    };
+    std.mem.sort(StarHit, hits.items, {}, Ctx.less);
+    const take = @min(@as(usize, @intCast(lim)), hits.items.len);
+    const ibuf = try gpa.alloc(i64, 8192);
+    defer gpa.free(ibuf);
+    var sbuf = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(sbuf);
+    var fb = try gpa.alloc(u8, 8192 * 8);
+    defer gpa.free(fb);
+    var k: usize = 0;
+    while (k < take) : (k += 1) {
+        const ri: usize = hits.items[k].ri;
+        const qbi = ri / 8192;
+        const idx = ri % 8192;
+        const row = try a.alloc(Value, db.cols.len);
+        for (db.cols, 0..) |c, ci2| {
+            switch (c.kind) {
+                .int => {
+                    try db.readIntBlock(ci2, qbi, ibuf);
+                    row[ci2] = .{ .int = ibuf[idx] };
+                },
+                .float => {
+                    const need = db.cols[ci2].blocks[qbi].rows * 8;
+                    if (fb.len < need) {
+                        gpa.free(fb);
+                        fb = try gpa.alloc(u8, need);
+                    }
+                    const raw = try db.readBlockBytes(ci2, qbi, fb);
+                    row[ci2] = .{ .float = @bitCast(std.mem.readInt(u64, raw[idx * 8 ..][0..8], .little)) };
+                },
+                .str => {
+                    const rows2 = db.cols[ci2].blocks[qbi].rows;
+                    var blob: []const u8 = undefined;
+                    while (true) {
+                        blob = db.readBlockBytes(ci2, qbi, sbuf) catch |e| {
+                            if (e == error.BufferTooSmall and sbuf.len < (1 << 30)) {
+                                gpa.free(sbuf);
+                                sbuf = try gpa.alloc(u8, sbuf.len * 2);
+                                continue;
+                            }
+                            return e;
+                        };
+                        break;
+                    }
+                    const o0: usize = std.mem.readInt(u32, blob[idx * 4 ..][0..4], .little);
+                    const o1: usize = std.mem.readInt(u32, blob[(idx + 1) * 4 ..][0..4], .little);
+                    const txt = blob[(rows2 + 1) * 4 + o0 .. (rows2 + 1) * 4 + o1];
+                    row[ci2] = .{ .text = try a.dupe(u8, txt) };
+                },
+            }
+        }
+        try out.append(a, row);
+    }
+    return true;
+}
+
+fn benchProjected(
+    engine: *engine_mod.Engine,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    db_path: []const u8,
+    script: []const u8,
+    repeat: usize,
+) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, db_path, .{});
+    const fsize: usize = @intCast((try file.stat(io)).size);
+    const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    file.close(io);
+    var meta_arena = std.heap.ArenaAllocator.init(gpa);
+    defer meta_arena.deinit();
+    const meta = try readSnapMeta(meta_arena.allocator(), bytes);
+    const defs = try gpa.alloc(engine_mod.ColumnDef, meta.cols.len);
+    defer gpa.free(defs);
+    for (meta.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = switch (c.kind) { 0 => "int", 1 => "double", else => "text" } };
+    try engine.createIfMissing("hits", defs);
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, script, gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(src);
+    const stmts = try sql.splitStatements(gpa, src);
+    defer gpa.free(stmts);
+    var idx: usize = 0;
+    for (stmts) |text| {
+        idx += 1;
+        const q = std.mem.trim(u8, text, " \t\r\n");
+        if (q.len == 0) continue;
+        var qarena = std.heap.ArenaAllocator.init(gpa);
+        const a = qarena.allocator();
+        var parser = sql.Parser.init(a, q) catch continue;
+        const stmt = parser.parseStatement() catch continue;
+        if (stmt != .select) {
+            std.debug.print("q{d}\tERROR\tNotSelect\n", .{idx});
+            qarena.deinit();
+            continue;
+        }
+        const sel = stmt.select;
+        if (starSelect(sel)) {
+            const empty0 = try gpa.create(columnar_mod.Table);
+            empty0.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .valid = &.{}, .stats = &.{}, .heap = gpa, .arena = columnar_mod.ChunkArena.init(gpa) };
+            try engine.adoptColumnar("hits", empty0);
+            var out = std.ArrayList([]Value).empty;
+            const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
+            const ok = starLateRun(a, io, gpa, db_path, sel, &out) catch false;
+            const t1 = std.Io.Clock.now(.awake, io).nanoseconds;
+            if (!ok) {
+                std.debug.print("q{d}\tERROR\tStarShapeUnsupported\n", .{idx});
+                qarena.deinit();
+                continue;
+            }
+            for (out.items) |row| {
+                var line = std.ArrayList(u8).empty;
+                defer line.deinit(a);
+                for (row, 0..) |v, ci2| {
+                    if (ci2 > 0) try line.append(a, '\t');
+                    try line.appendSlice(a, try engine_mod.formatValue(a, v));
+                }
+                std.debug.print("   -> {s}\n", .{line.items});
+            }
+            const ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+            std.debug.print("q{d}\t{d:.3} ms\t{d} rows\n", .{ idx, ms, out.items.len });
+            if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("[mem] q{d} rss={d} hwm={d} MB\n", .{ idx, rssLine(io, "VmRSS:") / 1024, rssLine(io, "VmHWM:") / 1024 });
+            qarena.deinit();
+            continue;
+        }
+        const keep = try sqlKeepMask(a, q, meta);
+        if (std.c.getenv("ZHDB_PROF") != null) {
+            std.debug.print("  [proj] q{d} keep:", .{idx});
+            for (meta.cols, 0..) |mc, mi| if (keep[mi]) std.debug.print(" {s}", .{mc.name});
+            std.debug.print("\n", .{});
+        }
+        // drop previous table before loading the next one
+        const empty = try gpa.create(columnar_mod.Table);
+        empty.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .valid = &.{}, .stats = &.{}, .heap = gpa, .arena = columnar_mod.ChunkArena.init(gpa) };
+        try engine.adoptColumnar("hits", empty);
+        const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
+        const t = columnar_mod.Table.loadBytesKeep(gpa, bytes, keep) catch |e| {
+            std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
+            qarena.deinit();
+            continue;
+        };
+        t.narrowIntColumns() catch {};
+        const ar = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
+        ar.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        t.cache_alloc = ar.allocator();
+        try engine.adoptColumnar("hits", t);
+        const t1 = std.Io.Clock.now(.awake, io).nanoseconds;
+        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [proj] q{d} load {d:.1} ms\n", .{ idx, @as(f64, @floatFromInt(t1 - t0)) / 1e6 });
+        var best: f64 = std.math.inf(f64);
+        var rows: usize = 0;
+        var attempt: usize = 0;
+        while (attempt < repeat) : (attempt += 1) {
+            _ = qarena.reset(.retain_capacity);
+            const ba = qarena.allocator();
+            const start = std.Io.Clock.now(.awake, io).nanoseconds;
+            var p2 = sql.Parser.init(ba, q) catch continue;
+            const st2 = p2.parseStatement() catch continue;
+            const res = engine.exec(ba, st2) catch |e| {
+                std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
+                best = -1;
+                break;
+            };
+            const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
+            const ns: i64 = if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @intCast(raw_ns) else 0;
+            const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+            if (ms < best) best = ms;
+            rows = res.rows.len;
+            if (res.rows.len > 0) {
+                const dump_all = std.c.getenv("ZHDB_DUMP_ALL") != null;
+                const nprint: usize = if (dump_all) res.rows.len else 1;
+                for (res.rows[0..nprint]) |row| {
+                    var line = std.ArrayList(u8).empty;
+                    defer line.deinit(ba);
+                    for (row, 0..) |v, ci2| {
+                        if (ci2 > 0) try line.append(ba, '\t');
+                        try line.appendSlice(ba, try engine_mod.formatValue(ba, v));
+                    }
+                    std.debug.print("   -> {s}\n", .{line.items});
+                }
+            }
+        }
+        std.debug.print("q{d}\t{d:.3} ms\t{d} rows\n", .{ idx, best, rows });
+        if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("[mem] q{d} rss={d} hwm={d} MB\n", .{ idx, rssLine(io, "VmRSS:") / 1024, rssLine(io, "VmHWM:") / 1024 });
+        ar.deinit();
+        std.heap.page_allocator.destroy(ar);
+        qarena.deinit();
+    }
+}
+
 fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, repeat: usize) !void {
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024));
     defer gpa.free(src);

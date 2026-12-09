@@ -362,13 +362,15 @@ pub const Db = struct {
                         const dlen = try rdr.readU32(&pos);
                         const off = pos;
                         var raw_len: u32 = dlen;
-                        if (cb[0] == 1) {
+                        if (cb[0] == 1 or cb[0] == 3) {
                             if (dlen < 4) return error.BadSnapshot;
                             var lb: [4]u8 = undefined;
                             try rdr.read(&lb, off);
                             raw_len = std.mem.readInt(u32, &lb, .little);
                         }
-                        blocks[bi] = .{ .off = off, .dlen = dlen, .rows = rows, .min = 0, .max = 0, .enc = if (cb[0] == 1) 249 else 250, .raw_len = raw_len, .aux = wb[0] };
+                        var code: u8 = 250;
+                        if (cb[0] == 1) code = 249 else if (cb[0] == 3) code = 254;
+                        blocks[bi] = .{ .off = off, .dlen = dlen, .rows = rows, .min = 0, .max = 0, .enc = code, .raw_len = raw_len, .aux = wb[0] };
                         pos += dlen;
                     }
                     c.blocks = blocks;
@@ -600,17 +602,22 @@ pub const Db = struct {
     }
     pub fn readBlockBytes(self: *Db, ci: usize, bi: usize, out: []u8) ![]const u8 {
         const b = self.cols[ci].blocks[bi];
-        if (b.enc == 249 or b.enc == 250) {
+        if (b.enc == 249 or b.enc == 250 or b.enc == 254) {
             try self.ensureDict(ci);
             const tmp = try self.alloc.alloc(u8, b.dlen);
             defer self.alloc.free(tmp);
             try self.pool.readRange(tmp, b.off);
             var owned: ?[]u8 = null;
             var raw: []const u8 = tmp;
-            if (b.enc == 249) {
+            if (b.enc == 249 or b.enc == 254) {
                 if (tmp.len < 4) return error.BadSnapshot;
                 const ul: usize = @intCast(std.mem.readInt(u32, tmp[0..4], .little));
-                owned = try inflateLen(self.alloc, tmp[4..], ul);
+                if (b.enc == 254) {
+                    owned = try self.alloc.alloc(u8, ul);
+                    zstdDecodeInto(owned.?, tmp[4..]) catch return error.BadSnapshot;
+                } else {
+                    owned = try inflateLen(self.alloc, tmp[4..], ul);
+                }
                 raw = owned.?;
             }
             defer if (owned) |od| self.alloc.free(od);
@@ -660,7 +667,7 @@ pub const Db = struct {
     pub fn maxBlockLen(self: *Db, ci: usize) !usize {
         var m: usize = 0;
         for (self.cols[ci].blocks) |b| {
-            if (b.enc == 249 or b.enc == 250) {
+            if (b.enc == 249 or b.enc == 250 or b.enc == 254) {
                 try self.ensureDict(ci);
                 const rows: usize = b.rows;
                 m = @max(m, rows * (@as(usize, self.cols[ci].dict_maxlen) + 4) + 4);
