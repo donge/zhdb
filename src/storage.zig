@@ -655,17 +655,40 @@ pub const Db = struct {
             dist: []u64 = &.{},
         };
         const newState = struct {
-            fn mk(al: std.mem.Allocator, key: []const u8, n: usize) !G {
-                const counts = try al.alloc(i128, n);
-                const sums = try al.alloc(i128, n);
-                const minmax = try al.alloc(i64, n);
-                const dist = try al.alloc(u64, n);
-                for (0..n) |i| {
-                    counts[i] = 0;
-                    sums[i] = 0;
-                    minmax[i] = 0;
-                    dist[i] = 0;
+            fn mk(al: std.mem.Allocator, key: []const u8, sps: []const AggSpec) !G {
+                const n = sps.len;
+                var need_counts = false;
+                var need_sums = false;
+                var need_minmax = false;
+                var need_dist = false;
+                for (sps) |sp| {
+                    if (sp.distinct) {
+                        need_dist = true;
+                        continue;
+                    }
+                    need_counts = true;
+                    switch (sp.kind) {
+                        .sum => need_sums = true,
+                        .min, .max => need_minmax = true,
+                        .count => {},
+                    }
                 }
+                const counts: []i128 = if (need_counts) try al.alloc(i128, n) else &.{};
+                const sums: []i128 = if (need_sums) try al.alloc(i128, n) else &.{};
+                const minmax: []i64 = if (need_minmax) try al.alloc(i64, n) else &.{};
+                const dist: []u64 = if (need_dist) try al.alloc(u64, n) else &.{};
+                if (need_counts) for (0..n) |i| {
+                    counts[i] = 0;
+                };
+                if (need_sums) for (0..n) |i| {
+                    sums[i] = 0;
+                };
+                if (need_minmax) for (0..n) |i| {
+                    minmax[i] = 0;
+                };
+                if (need_dist) for (0..n) |i| {
+                    dist[i] = 0;
+                };
                 return .{ .key = key, .counts = counts, .sums = sums, .minmax = minmax, .dist = dist };
             }
         }.mk;
@@ -724,10 +747,7 @@ pub const Db = struct {
                 keybuf.clearRetainingCapacity();
                 if (key_cols.len == 0) {
                     try keybuf.append(arena, 0);
-                } else if (int_key) {
-                    const t = try std.fmt.allocPrint(arena, "{d}", .{int_bufs[0][ri]});
-                    try keybuf.appendSlice(arena, t);
-                } else {
+                } else if (!int_key) {
                     for (key_cols, 0..) |kc, i| {
                         if (i > 0) try keybuf.append(arena, 0x1f);
                         if (self.cols[kc].kind == .int) {
@@ -746,7 +766,8 @@ pub const Db = struct {
                     if (!gop.found_existing) {
                         gi = @intCast(rows.items.len);
                         gop.value_ptr.* = gi;
-                        try rows.append(arena, try newState(arena, try arena.dupe(u8, keybuf.items), specs.len));
+                        const ktxt = try std.fmt.allocPrint(arena, "{d}", .{kv});
+                        try rows.append(arena, try newState(arena, ktxt, specs));
                     } else {
                         gi = gop.value_ptr.*;
                     }
@@ -757,7 +778,7 @@ pub const Db = struct {
                         gop.key_ptr.* = kc;
                         gi = @intCast(rows.items.len);
                         gop.value_ptr.* = gi;
-                        try rows.append(arena, try newState(arena, kc, specs.len));
+                        try rows.append(arena, try newState(arena, kc, specs));
                     } else {
                         gi = gop.value_ptr.*;
                     }
@@ -839,6 +860,169 @@ pub const Db = struct {
         std.mem.sort(GroupRow, out.items, Ctx{ .idx = order_spec, .desc = desc }, Ctx.lessThan);
         return out.items[0..@min(limit, out.items.len)];
     }
+    pub const LazyGroupPlan = struct {
+        key_cols: []usize,
+        specs: []AggSpec,
+        item_key: []?usize,
+        item_spec: []?usize,
+        order_spec: usize = 0,
+        desc: bool = false,
+        limit: usize = std.math.maxInt(usize),
+        filter: ?ScanFilter = null,
+        str_filter: ?StrFilter = null,
+    };
+
+    fn exprColumnIdx(self: *Db, e: *sql.Expr) ?usize {
+        return switch (e.*) {
+            .column => |n| self.findColumn(n),
+            .column_idx => |c| @as(usize, c.idx),
+            else => null,
+        };
+    }
+
+    fn callIs(c: sql.Call, name: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(c.name, name);
+    }
+
+    fn parseSimpleFilter(self: *Db, w: *sql.Expr) !struct { int: ?ScanFilter, str: ?StrFilter } {
+        if (w.* != .binary) return error.NotLazyEligible;
+        const b = w.binary;
+        const col_e = if (b.lhs.* == .int or b.lhs.* == .string) b.rhs else b.lhs;
+        const val_e = if (col_e == b.lhs) b.rhs else b.lhs;
+        const cname = switch (col_e.*) {
+            .column => |n| n,
+            .column_idx => |c| c.name,
+            else => return error.NotLazyEligible,
+        };
+        const fci = self.findColumn(cname) orelse return error.UnknownColumn;
+        const op: Op = switch (b.op) {
+            .eq => .eq,
+            .neq => .neq,
+            .lt => .lt,
+            .gt => .gt,
+            .le => .le,
+            .ge => .ge,
+            else => return error.NotLazyEligible,
+        };
+        if (val_e.* == .int) {
+            if (self.cols[fci].kind != .int) return error.NotLazyEligible;
+            return .{ .int = .{ .ci = fci, .op = op, .k = val_e.int }, .str = null };
+        }
+        if (val_e.* == .string) {
+            if (self.cols[fci].kind != .str) return error.NotLazyEligible;
+            if (op != .eq and op != .neq) return error.NotLazyEligible;
+            return .{ .int = null, .str = .{ .ci = fci, .want = val_e.string, .negated = op == .neq } };
+        }
+        return error.NotLazyEligible;
+    }
+
+    pub fn planLazyGroup(self: *Db, arena: std.mem.Allocator, sel: *sql.Select) !LazyGroupPlan {
+        if (sel.join != null or sel.having != null or sel.offset != null) return error.NotLazyEligible;
+        if (sel.more_joins.len != 0 or sel.extra_from.len != 0 or sel.union_all != null) return error.NotLazyEligible;
+        const from = sel.from orelse return error.NotLazyEligible;
+        if (from != .table) return error.NotLazyEligible;
+        if (sel.distinct) return error.NotLazyEligible;
+        const keys = try arena.alloc(usize, sel.group_by.len);
+        for (sel.group_by, 0..) |e, i| keys[i] = self.exprColumnIdx(e) orelse return error.NotLazyEligible;
+        const nitems = sel.items.len;
+        if (nitems == 0) return error.NotLazyEligible;
+        const item_key = try arena.alloc(?usize, nitems);
+        const item_spec = try arena.alloc(?usize, nitems);
+        var specs: std.ArrayList(AggSpec) = .empty;
+        for (sel.items, 0..) |it, i| {
+            item_key[i] = null;
+            item_spec[i] = null;
+            switch (it.expr.*) {
+                .column, .column_idx => {
+                    const ci = self.exprColumnIdx(it.expr) orelse return error.NotLazyEligible;
+                    var found: ?usize = null;
+                    for (keys, 0..) |k, ki| {
+                        if (k == ci) {
+                            found = ki;
+                            break;
+                        }
+                    }
+                    if (found == null) return error.NotLazyEligible;
+                    item_key[i] = found;
+                },
+                .call => |c| {
+                    var avg = false;
+                    const kind: Agg = if (callIs(c, "count"))
+                        .count
+                    else if (callIs(c, "sum"))
+                        .sum
+                    else if (callIs(c, "avg")) blk: {
+                        avg = true;
+                        break :blk .sum;
+                    } else if (callIs(c, "min"))
+                        .min
+                    else if (callIs(c, "max"))
+                        .max
+                    else
+                        return error.NotLazyEligible;
+                    var col: ?usize = null;
+                    if (!c.star) {
+                        if (c.args.len != 1) return error.NotLazyEligible;
+                        col = self.exprColumnIdx(c.args[0]) orelse return error.NotLazyEligible;
+                    }
+                    try specs.append(arena, .{ .kind = kind, .col = col, .distinct = c.distinct, .avg = avg });
+                    item_spec[i] = specs.items.len - 1;
+                },
+                else => return error.NotLazyEligible,
+            }
+        }
+        if (specs.items.len == 0) return error.NotLazyEligible;
+        var order_spec: usize = 0;
+        var desc = false;
+        if (sel.order_by.len > 0) {
+            const o = sel.order_by[0];
+            desc = o.desc;
+            var target: ?usize = null;
+            switch (o.expr.*) {
+                .int => |n| {
+                    if (n >= 1 and @as(usize, @intCast(n)) <= nitems) target = @intCast(n - 1);
+                },
+                .column => |name| {
+                    for (sel.items, 0..) |it, i| {
+                        if (it.alias) |al| {
+                            if (std.ascii.eqlIgnoreCase(al, name)) {
+                                target = i;
+                                break;
+                            }
+                        }
+                    }
+                },
+                .call => |c| {
+                    for (sel.items, 0..) |it, i| {
+                        if (it.expr.* == .call) {
+                            const ic = it.expr.call;
+                            if (std.ascii.eqlIgnoreCase(ic.name, c.name) and ic.distinct == c.distinct and ic.star == c.star and ic.args.len == c.args.len) {
+                                target = i;
+                                break;
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+            const ti = target orelse return error.NotLazyEligible;
+            order_spec = item_spec[ti] orelse return error.NotLazyEligible;
+        }
+        var limit: usize = std.math.maxInt(usize);
+        if (sel.limit) |le| {
+            if (le.* != .int or le.int < 0) return error.NotLazyEligible;
+            limit = @intCast(le.int);
+        }
+        var filter: ?ScanFilter = null;
+        var str_filter: ?StrFilter = null;
+        if (sel.where) |w| {
+            const f = try self.parseSimpleFilter(w);
+            filter = f.int;
+            str_filter = f.str;
+        }
+        return .{ .key_cols = keys, .specs = specs.items, .item_key = item_key, .item_spec = item_spec, .order_spec = order_spec, .desc = desc, .limit = limit, .filter = filter, .str_filter = str_filter };
+    }
+
     pub fn planLazy(self: *Db, sel: *sql.Select) !LazyPlan {
         if (sel.join != null or sel.group_by.len != 0 or sel.items.len != 1) return error.NotLazyEligible;
         const from = sel.from orelse return error.NotLazyEligible;

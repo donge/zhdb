@@ -807,21 +807,76 @@ fn substituteParams(alloc: std.mem.Allocator, q: []const u8, params: []const ?[]
     }
     return out.toOwnedSlice(alloc);
 }
-fn lazyAggregate(db: *storage.Db, stmt: sql.Stmt) !value.Value {
-    if (stmt != .select) return error.LazyModeOnlyAggregates;
-    const plan = try db.planLazy(stmt.select);
-    const r = try db.streamAgg(plan.ci, plan.agg, plan.filter, null);
-    if (plan.avg) {
-        const avg = if (r.count > 0) @as(f64, @floatFromInt(r.sum)) / @as(f64, @floatFromInt(r.count)) else 0;
-        return .{ .float = avg };
+const LazyResult = struct {
+    names: [][]const u8,
+    rows: [][]Value,
+};
+
+fn lazyKeyPart(key: []const u8, idx: usize) []const u8 {
+    var it = std.mem.splitScalar(u8, key, 0x1f);
+    var i: usize = 0;
+    while (it.next()) |p| : (i += 1) {
+        if (i == idx) return p;
     }
-    return switch (plan.agg) {
-        .count => .{ .int = @intCast(r.count) },
-        .sum => .{ .int = @intCast(r.sum) },
-        .min => .{ .int = r.min },
-        .max => .{ .int = r.max },
-    };
+    return "";
 }
+
+fn lazyQuery(db: *storage.Db, stmt: sql.Stmt, arena: std.mem.Allocator) !LazyResult {
+    if (stmt != .select) return error.LazyModeOnlyAggregates;
+    const sel = stmt.select;
+    if (db.planLazy(sel)) |plan| {
+        const r = try db.streamAgg(plan.ci, plan.agg, plan.filter, null);
+        const v: Value = if (plan.avg)
+            .{ .float = if (r.count > 0) @as(f64, @floatFromInt(r.sum)) / @as(f64, @floatFromInt(r.count)) else 0 }
+        else switch (plan.agg) {
+            .count => .{ .int = @intCast(r.count) },
+            .sum => .{ .int = @intCast(r.sum) },
+            .min => .{ .int = r.min },
+            .max => .{ .int = r.max },
+        };
+        const names = try arena.alloc([]const u8, 1);
+        names[0] = "?column?";
+        const row = try arena.alloc(Value, 1);
+        row[0] = v;
+        const rows = try arena.alloc([]Value, 1);
+        rows[0] = row;
+        return .{ .names = names, .rows = rows };
+    } else |e| {
+        if (e != error.NotLazyEligible) return e;
+    }
+    const p = try db.planLazyGroup(arena, sel);
+    const grows = try db.streamGroupMulti(arena, p.key_cols, p.specs, p.filter, p.str_filter, p.limit, p.order_spec, p.desc);
+    const names = try arena.alloc([]const u8, sel.items.len);
+    for (sel.items, 0..) |it, i| {
+        names[i] = it.alias orelse switch (it.expr.*) {
+            .column => |n| n,
+            .column_idx => |c| c.name,
+            .call => |c| c.name,
+            else => "?column?",
+        };
+    }
+    const rows = try arena.alloc([]Value, grows.len);
+    for (grows, 0..) |g, ri| {
+        const row = try arena.alloc(Value, sel.items.len);
+        for (sel.items, 0..) |_, i| {
+            if (p.item_key[i]) |ki| {
+                const txt = lazyKeyPart(g.key, ki);
+                const ci = p.key_cols[ki];
+                row[i] = if (db.cols[ci].kind == .int)
+                    .{ .int = std.fmt.parseInt(i64, txt, 10) catch 0 }
+                else
+                    .{ .text = txt };
+            } else if (p.item_spec[i]) |si| {
+                row[i] = if (p.specs[si].avg) .{ .float = g.fl[si] } else .{ .int = @intCast(g.vals[si]) };
+            } else {
+                row[i] = .null;
+            }
+        }
+        rows[ri] = row;
+    }
+    return .{ .names = names, .rows = rows };
+}
+
 const SpinLock = struct {
     flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fn lock(self: *SpinLock) void {
@@ -1255,15 +1310,16 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             return;
         }
         if (server.lazy_db) |ldb| {
-            const v = lazyAggregate(ldb, stmt) catch |e| {
+            const res = lazyQuery(ldb, stmt, a) catch |e| {
                 try sendError(alloc, writer, "0A000", @errorName(e));
                 continue;
             };
-            var cols = [_][]const u8{"?column?"};
-            try sendRowDescription(alloc, writer, &cols, &[_]value.Value{v}, null, null);
-            var row = [_]value.Value{v};
-            try sendDataRow(alloc, writer, &row, &.{}, false);
-            try writeCommandComplete(writer, "SELECT 1");
+            var sample: []const Value = &.{};
+            if (res.rows.len > 0) sample = res.rows[0];
+            try sendRowDescription(alloc, writer, res.names, sample, null, null);
+            for (res.rows) |row| try sendDataRow(alloc, writer, row, &.{}, false);
+            const tag = try std.fmt.allocPrint(alloc, "SELECT {d}", .{res.rows.len});
+            try writeCommandComplete(writer, tag);
             continue;
         }
         const wt = writeTable(stmt);
