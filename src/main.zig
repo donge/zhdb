@@ -2803,6 +2803,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
             wmax[ci] = std.math.maxInt(i64);
         }
     }
+    const t_parse0 = std.Io.Clock.now(.awake, io).nanoseconds;
     const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
     const approx = if (size > hdr_end) (size - hdr_end) / T else 0;
     var bounds: [17]usize = undefined;
@@ -2985,6 +2986,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         if (ths[i] == null) W.run(&ws[i]);
     }
     for (0..T) |i| if (ths[i]) |th| th.join();
+    if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] parse {d:.2} s\n", .{@as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t_parse0)) / 1e9});
     var rows: usize = 0;
     for (ws) |*w| {
         if (w.err) |e| {
@@ -3059,9 +3061,14 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         gpa.free(w.imin);
         gpa.free(w.imax);
     }
+    if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] merge done\n", .{});
+    const tf0 = std.Io.Clock.now(.awake, io).nanoseconds;
     try ct.finalizeLoad();
+    const tf1 = std.Io.Clock.now(.awake, io).nanoseconds;
+    if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] finalize {d:.2} s\n", .{@as(f64, @floatFromInt(tf1 - tf0)) / 1e9});
     try ct.narrowIntColumns();
     try engine.installColumnarForLoad("hits", ct);
+    if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] install done\n", .{});
 }
 
 fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
