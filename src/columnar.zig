@@ -118,6 +118,21 @@ pub const ChunkArena = struct {
     }
 };
 
+pub inline fn utf8Len(s: []const u8) i64 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i + 8 <= s.len) : (i += 8) {
+        const w = std.mem.readInt(u64, s[i..][0..8], .little);
+        const t = w & 0xC0C0C0C0C0C0C0C0;
+        const cont = (t & 0x8080808080808080) & ~((t & 0x4040404040404040) << 1);
+        n += 8 - @popCount(cont);
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] & 0xC0 != 0x80) n += 1;
+    }
+    return @intCast(n);
+}
+
 pub const LikeEntry = struct { ci: u32, lit: []u8, neg: bool, rows: []u32 };
 pub const GrpLenVal = struct { count: u64 = 0, sum: i128 = 0 };
 pub const GrpLenCache = struct { gci: usize, sci: usize, want: bool, map: std.AutoHashMap(i64, GrpLenVal) };
@@ -1453,7 +1468,7 @@ for (sel.group_by) |g| { switch (g.*) { .int, .float, .string, .null_lit => cont
 if (sel.where) |w| mask |= exprStrMask(t, w); for (sel.group_by) |g| mask |= exprStrMask(t, g); for (sel.order_by) |o| mask |= exprStrMask(t, o.expr); if (sel.having) |h| mask |= exprStrMask(t, h);
 const nstr: u32 = @intCast(@popCount(mask)); const dp = if (sel.where) |w| exprDictSafe(t, w) else true; last_query_nstr = nstr; last_query_dict = dp; const nf: f64 = @floatFromInt(nstr);
 cal_query_str = nf * (if (dp) cal_str_dict else cal_str_raw); } if (uniqueGroupSelect(t, alloc, sel)) |sel2| { return tryRunScratch(t, alloc, sel2, s); } if (try tryCounterLenAgg(t, alloc, sel)) |r| return r; var specs = std.ArrayList(AggSpec).empty; defer specs.deinit(alloc); for (sel.items) |it| try collectAggs(t, alloc, it.expr, &specs);
-if (sel.having) |h| try collectAggs(t, alloc, h, &specs); var selection = std.ArrayList(u32).empty; defer selection.deinit(alloc); if (sel.where) |w| try filter(t, alloc, w, &selection);
+if (sel.having) |h| try collectAggs(t, alloc, h, &specs); var selection = std.ArrayList(u32).empty; defer selection.deinit(alloc); const skip_where = (sel.group_by.len == 0 and sel.having == null and specs.items.len == 0 and canDictOrderedTake(t, sel)); if (sel.where) |w| if (!skip_where) try filter(t, alloc, w, &selection);
 const grouped = sel.group_by.len > 0 or specs.items.len > 0 or sel.having != null;
     if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [scratch] grouped={} gb={d} nspec={d} nsel={d}\n", .{ grouped, sel.group_by.len, specs.items.len, selection.items.len }); if (t.tomb != null) { var w: usize = 0; for (selection.items) |ri| { if (!t.isDeleted(ri)) { selection.items[w] = ri; w += 1;
 } } selection.items.len = w; if (sel.where == null) { try selection.ensureTotalCapacity(alloc, t.nrows); var i: usize = 0; while (i < t.nrows) : (i += 1) { if (!t.isDeleted(i)) selection.appendAssumeCapacity(@intCast(i));
@@ -1742,11 +1757,105 @@ for (spec.ids) |id| { if (id >= 0 and id < ndict) keep[@intCast(id)] = if (spec.
 var ri: usize = 0; while (ri < ids.len) : (ri += 1) { if (has_nulls and t.isNull(spec.ci, ri)) continue; const id = ids[ri]; if (id < 0) continue; if (keep[@intCast(id)] == 0) continue; out.appendAssumeCapacity(@intCast(ri));
 } } fn filterDictEq(t: *Table, alloc: std.mem.Allocator, ci: usize, id: i64, out: *std.ArrayList(u32)) !void { if (id < 0) return; const ids = t.enc[ci].?.ids; const has_nulls = t.valid.len > ci and t.valid[ci] != null;
 try out.ensureTotalCapacity(alloc, ids.len); var ri: usize = 0; while (ri < ids.len) : (ri += 1) { if (ids[ri] != id) continue; if (has_nulls and t.isNull(ci, ri)) continue; out.appendAssumeCapacity(@intCast(ri));
-} } fn filter(t: *Table, alloc: std.mem.Allocator, e: *sql.Expr, out: *std.ArrayList(u32)) !void { if (semi_mask) |mask| { if (isSemiNode(e)) { try filterSemi(t, alloc, mask, out); return;
+} } fn nonemptySpec(t: *Table, e: *sql.Expr) ?struct { ci: u32, want: bool } {
+    if (e.* != .binary) return null;
+    const b = e.binary;
+    if (b.op != .neq and b.op != .eq) return null;
+    var ci: ?usize = null;
+    if (b.rhs.* == .string and b.rhs.string.len == 0) {
+        ci = orderColIndex(t, b.lhs);
+    } else if (b.lhs.* == .string and b.lhs.string.len == 0) {
+        ci = orderColIndex(t, b.rhs);
+    }
+    const c = ci orelse return null;
+    if (c >= t.data.len or t.data[c] != .strs) return null;
+    return .{ .ci = @intCast(c), .want = b.op == .neq };
+}
+
+fn filterNonemptyCached(t: *Table, alloc: std.mem.Allocator, spec: anytype, out: *std.ArrayList(u32)) !void {
+    if (t.like_cache_valid) {
+        while (t.like_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        for (t.like_cache.items) |e| {
+            if (e.ci == spec.ci and e.lit.len == 0 and e.neg == spec.want) {
+                t.like_lock.store(false, .release);
+                try out.appendSlice(alloc, e.rows);
+                return;
+            }
+        }
+        t.like_lock.store(false, .release);
+    }
+    const n = t.nrows;
+    const sd = t.data[spec.ci].strs;
+    const nthreads = filterThreads();
+    const W = struct {
+        sd: StrData,
+        want: bool,
+        start: usize,
+        end: usize,
+        out: std.ArrayList(u32) = .empty,
+        alloc: std.mem.Allocator,
+        fn run(self: *@This()) void {
+            var i = self.start;
+            while (i < self.end) : (i += 1) {
+                const nonempty = self.sd.at(i).len != 0;
+                if (nonempty != self.want) continue;
+                self.out.append(self.alloc, @intCast(i)) catch return;
+            }
+        }
+    };
+    const chunk = (n + nthreads - 1) / nthreads;
+    var arenas = try alloc.alloc(std.heap.ArenaAllocator, nthreads);
+    defer alloc.free(arenas);
+    var workers = try alloc.alloc(W, nthreads);
+    defer alloc.free(workers);
+    var threads = try alloc.alloc(?std.Thread, nthreads);
+    defer alloc.free(threads);
+    for (0..nthreads) |i| {
+        const s0 = i * chunk;
+        const e0 = @min(s0 + chunk, n);
+        arenas[i] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        workers[i] = .{ .sd = sd, .want = spec.want, .start = s0, .end = e0, .alloc = arenas[i].allocator() };
+        threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[i]}) catch null;
+        if (threads[i] == null and s0 < e0) W.run(&workers[i]);
+    }
+    for (0..nthreads) |i| if (threads[i]) |th| th.join();
+    for (workers, 0..) |*w, i| {
+        try out.appendSlice(alloc, w.out.items);
+        arenas[i].deinit();
+    }
+    if (t.like_cache_valid and out.items.len <= 8_000_000) {
+        while (t.like_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        var dup = false;
+        for (t.like_cache.items) |e| {
+            if (e.ci == spec.ci and e.lit.len == 0 and e.neg == spec.want) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup and t.like_cache.items.len < 8) {
+            const rows = t.heap.dupe(u32, out.items) catch {
+                t.like_lock.store(false, .release);
+                return;
+            };
+            const lit = t.heap.dupe(u8, "") catch {
+                t.heap.free(rows);
+                t.like_lock.store(false, .release);
+                return;
+            };
+            t.like_cache.append(t.heap, .{ .ci = spec.ci, .lit = lit, .neg = spec.want, .rows = rows }) catch {
+                t.heap.free(rows);
+                t.heap.free(lit);
+            };
+        }
+        t.like_lock.store(false, .release);
+    }
+}
+
+fn filter(t: *Table, alloc: std.mem.Allocator, e: *sql.Expr, out: *std.ArrayList(u32)) !void { if (semi_mask) |mask| { if (isSemiNode(e)) { try filterSemi(t, alloc, mask, out); return;
 } if (hasInSubquery(e)) { if (e.* == .binary and e.binary.op == .and_op and semiUnderAnd(e) != null) { try filterSemiAnd(t, alloc, e, out); } else { try filterSemiScan(t, alloc, e, out);
 } return; } } if (try filterIndexedConjunct(t, alloc, e, out)) return; if (std.c.getenv("ZHDB_NO_DICT_FILTER") == null) { if (dictEqSpec(t, e)) |spec| { try filterDictEq(t, alloc, spec.ci, spec.id, out); return;
 } if (try dictInSpec(t, e, alloc)) |spec| { try filterDictIn(t, alloc, spec, out); return; } } if (intCmpSpec(t, e)) |spec| { try filterIntCmp(t, alloc, spec.ci, spec.op, spec.k, out); return;
-} if (fastLikeSpec(t, e)) |spec| { try filterLikeConst(t, alloc, spec, out); return; } { var preds = std.ArrayList(FastPred).empty; defer preds.deinit(alloc); if (try collectFastPreds(t, e, &preds, alloc)) {
+} if (fastLikeSpec(t, e)) |spec| { try filterLikeConst(t, alloc, spec, out); return; } if (nonemptySpec(t, e)) |spec| { try filterNonemptyCached(t, alloc, spec, out); return; } { var preds = std.ArrayList(FastPred).empty; defer preds.deinit(alloc); if (try collectFastPreds(t, e, &preds, alloc)) {
 if (preds.items.len > 0) { std.mem.sort(FastPred, preds.items, {}, struct { fn rank(p: FastPred) u8 { return switch (p) { .int_cmp, .dict_eq => 0, .int_in => 1, .dict_rank => 1, .nonempty => 2,
 .like => 3, }; } fn less(_: void, a: FastPred, b: FastPred) bool { return rank(a) < rank(b); } }.less); try filterPredChain(t, alloc, preds.items, out); return; } } } const n = t.nrows;
 const nthreads = filterThreads(); if (n < 100_000) { var i: usize = 0; while (i < n) : (i += 1) { if (evalBool(t, e, i)) try out.append(alloc, @intCast(i)); } return; } const Worker = struct {
@@ -1828,6 +1937,18 @@ fn dictPredEval(t: *Table, ci: usize, id: u32, e: *sql.Expr) bool {
     const lit: []const u8 = switch (b.rhs.*) { .string => |x| x, else => switch (b.lhs.*) { .string => |x| x, else => "" } };
     const eq = std.mem.eql(u8, s, lit);
     return if (b.op == .eq) eq else !eq;
+}
+
+fn canDictOrderedTake(t: *Table, sel: *sql.Select) bool {
+    if (sel.order_by.len != 1 or sel.limit == null) return false;
+    const ci = orderColIndex(t, sel.order_by[0].expr) orelse return false;
+    if (ci >= t.data.len or t.data[ci] != .strs) return false;
+    if (ci >= t.enc.len or t.enc[ci] == null) return false;
+    if (sel.where) |w| if (!dictPredShape(t, ci, w)) return false;
+    if (!ensureRankLazy(t, ci)) return false;
+    const e = t.enc[ci].?;
+    if (t.dord.len == 0 or e.counts.len != e.first.len) return false;
+    return true;
 }
 
 fn dictOrderedTake(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, rows: *std.ArrayList(u32), k: usize) !bool {
@@ -2700,7 +2821,7 @@ vals[si] = .{ .float = (s + @as(f64, @floatFromInt(delta))) / @as(f64, @floatFro
             const gop = try c.map.getOrPut(key);
             if (!gop.found_existing) gop.value_ptr.* = .{};
             gop.value_ptr.count += 1;
-            gop.value_ptr.sum += sv.len;
+            gop.value_ptr.sum += utf8Len(sv);
         }
     }
     const Row = struct { key: i64, avg: f64, count: u64 };
