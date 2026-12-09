@@ -1379,6 +1379,25 @@ fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
     const dt = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t0)) / 1e9;
     std.debug.print("snapshot loaded: {s} ({d} rows) in {d:.3} s\n", .{ path, t.nrows, dt });
 }
+fn parseIntStrict(s: []const u8) ?i64 {
+    if (s.len == 0) return null;
+    var i: usize = 0;
+    var neg = false;
+    if (s[0] == '-') {
+        neg = true;
+        i = 1;
+        if (s.len == 1) return null;
+    }
+    var v: i64 = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c < '0' or c > '9') return null;
+        if (v > 922337203685477580) return null;
+        v = v * 10 + (c - '0');
+    }
+    return if (neg) -v else v;
+}
+
 fn parseIntFast(s: []const u8) i64 {
     if (s.len == 0) return 0;
     var i: usize = 0;
@@ -1443,7 +1462,123 @@ fn textColumnBytes(io: std.Io, path: []const u8, defs: anytype, gpa: std.mem.All
         imin: []i64,
         imax: []i64,
         rows: usize = 0,
+        fn runVec(self: *@This()) void {
+            var col: usize = 0;
+            var last: usize = 0;
+            var carry_len: usize = 0;
+            var carry_buf: [72]u8 = undefined;
+            var carry_n: usize = 0;
+            var pos = self.start;
+            const V = @Vector(16, u8);
+            const vtab: V = @splat('\t');
+            const vnl: V = @splat('\n');
+            while (pos < self.end) {
+                const want = @min(self.buf.len, self.end - pos);
+                const got = self.file.readPositionalAll(self.io, self.buf[0..want], pos) catch return;
+                if (got == 0) break;
+                pos += got;
+                const chunk = self.buf[0..got];
+                var i: usize = 0;
+                while (i + 16 <= got) : (i += 16) {
+                    const v: V = chunk[i..][0..16].*;
+                    const m = (v == vtab) | (v == vnl);
+                    var bits: u16 = @bitCast(m);
+                    while (bits != 0) {
+                        const bit: usize = @ctz(bits);
+                        const p = i + bit;
+                        const is_nl = chunk[p] == '\n';
+                        const flen = carry_len + (p - last);
+                        if (col < self.ncols) {
+                            self.caps[col] += flen;
+                            if (self.isint[col]) {
+                                if (carry_n == 0) {
+                                    if (parseIntStrict(chunk[last..p])) |vv| {
+                                        if (vv < self.imin[col]) self.imin[col] = vv;
+                                        if (vv > self.imax[col]) self.imax[col] = vv;
+                                    }
+                                } else {
+                                    var tmp: [80]u8 = undefined;
+                                    if (carry_n + (p - last) <= tmp.len) {
+                                        @memcpy(tmp[0..carry_n], carry_buf[0..carry_n]);
+                                        @memcpy(tmp[carry_n..][0 .. p - last], chunk[last..p]);
+                                        if (parseIntStrict(tmp[0 .. carry_n + (p - last)])) |vv| {
+                                            if (vv < self.imin[col]) self.imin[col] = vv;
+                                            if (vv > self.imax[col]) self.imax[col] = vv;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (is_nl) {
+                            self.rows += 1;
+                            col = 0;
+                        } else col += 1;
+                        carry_len = 0;
+                        carry_n = 0;
+                        last = p + 1;
+                        bits &= bits - 1;
+                    }
+                }
+                while (i < got) : (i += 1) {
+                    if (chunk[i] == '\t' or chunk[i] == '\n') {
+                        const is_nl = chunk[i] == '\n';
+                        const flen = carry_len + (i - last);
+                        if (col < self.ncols) {
+                            self.caps[col] += flen;
+                            if (self.isint[col]) {
+                                if (carry_n == 0) {
+                                    if (parseIntStrict(chunk[last..i])) |vv| {
+                                        if (vv < self.imin[col]) self.imin[col] = vv;
+                                        if (vv > self.imax[col]) self.imax[col] = vv;
+                                    }
+                                } else {
+                                    var tmp: [80]u8 = undefined;
+                                    if (carry_n + (i - last) <= tmp.len) {
+                                        @memcpy(tmp[0..carry_n], carry_buf[0..carry_n]);
+                                        @memcpy(tmp[carry_n..][0 .. i - last], chunk[last..i]);
+                                        if (parseIntStrict(tmp[0 .. carry_n + (i - last)])) |vv| {
+                                            if (vv < self.imin[col]) self.imin[col] = vv;
+                                            if (vv > self.imax[col]) self.imax[col] = vv;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (is_nl) {
+                            self.rows += 1;
+                            col = 0;
+                        } else col += 1;
+                        carry_len = 0;
+                        carry_n = 0;
+                        last = i + 1;
+                    }
+                }
+                carry_len += got - last;
+                if (col < self.ncols and self.isint[col]) {
+                    const t = got - last;
+                    if (carry_n + t <= carry_buf.len) {
+                        @memcpy(carry_buf[carry_n..][0..t], chunk[last..got]);
+                        carry_n += t;
+                    } else carry_n = 0;
+                }
+                last = 0;
+            }
+            if (carry_len > 0 and col < self.ncols) {
+                self.caps[col] += carry_len;
+                if (self.isint[col]) {
+                    if (parseIntStrict(carry_buf[0..carry_n])) |vv| {
+                        if (vv < self.imin[col]) self.imin[col] = vv;
+                        if (vv > self.imax[col]) self.imax[col] = vv;
+                    }
+                }
+                self.rows += 1;
+            }
+        }
         fn run(self: *@This()) void {
+            if (std.c.getenv("ZHDB_STATS_SCALAR") == null) {
+                self.runVec();
+                return;
+            }
             var col: usize = 0;
             var seg: usize = 0;
             var cur: u64 = 0;
