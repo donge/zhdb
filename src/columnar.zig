@@ -503,7 +503,7 @@ pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols
 if (encSkipped(c.name)) continue;
 if (self.dataLen(ci) < self.nrows) continue;
 if (ci < self.dict_ndv.len and self.dict_ndv[ci] > 0 and (proj_mode or self.dict_ndv[ci] > @as(u32, @intCast(self.nrows / 4)))) continue;
-if (std.c.getenv("ZHDB_NO_INTENC") != null or self.nrows > 20_000_000) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
+if (std.c.getenv("ZHDB_NO_INTENC") != null) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
 for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) continue;
 } }
 if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)) {
