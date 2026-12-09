@@ -1,5 +1,12 @@
 const std = @import("std");
 const lz4 = @import("lz4");
+extern "c" fn ZSTD_decompress(dst: [*]u8, dst_capacity: usize, src: [*]const u8, compressed_size: usize) usize;
+extern "c" fn ZSTD_isError(code: usize) c_uint;
+fn zstdDecodeInto(dst: []u8, src: []const u8) !void {
+    const n = ZSTD_decompress(dst.ptr, dst.len, src.ptr, src.len);
+    if (ZSTD_isError(n) != 0 or n != dst.len) return error.BadSnapshot;
+}
+
 const sql = @import("sql.zig");
 pub const page_size: usize = 64 * 1024;
 pub const Op = enum { eq, neq, lt, gt, le, ge };
@@ -251,7 +258,7 @@ pub const Column = struct {
     dict_off: u64 = 0,
     dict_ulen: u32 = 0,
     dict_clen: u32 = 0,
-    dict_comp: bool = false,
+    dict_comp: u8 = 0,
     dict_ndv: u32 = 0,
     dict_bytes: ?[]u8 = null,
     dict_offs: ?[]u32 = null,
@@ -339,9 +346,9 @@ pub const Db = struct {
                     var db: [1]u8 = undefined;
                     try rdr.read(&db, pos);
                     pos += 1;
-                    c.dict_comp = db[0] == 1;
+                    c.dict_comp = db[0];
                     c.dict_ulen = try rdr.readU32(&pos);
-                    c.dict_clen = if (c.dict_comp) try rdr.readU32(&pos) else c.dict_ulen;
+                    c.dict_clen = if (c.dict_comp != 0) try rdr.readU32(&pos) else c.dict_ulen;
                     c.dict_off = pos;
                     pos += c.dict_clen;
                     for (0..nblocks) |bi| {
@@ -534,11 +541,19 @@ pub const Db = struct {
         if (c.dict_bytes != null) return;
         var coded: []u8 = undefined;
         var owned: ?[]u8 = null;
-        if (c.dict_comp) {
+        if (c.dict_comp != 0) {
             const tmp = try self.alloc.alloc(u8, c.dict_clen);
             defer self.alloc.free(tmp);
             try self.pool.readRange(tmp, c.dict_off);
-            owned = try inflateLen(self.alloc, tmp, c.dict_ulen);
+            if (c.dict_comp == 1) {
+                owned = try inflateLen(self.alloc, tmp, c.dict_ulen);
+            } else {
+                owned = try self.alloc.alloc(u8, c.dict_ulen);
+                zstdDecodeInto(owned.?, tmp) catch {
+                    self.alloc.free(owned.?);
+                    return error.BadSnapshot;
+                };
+            }
             coded = owned.?;
         } else {
             coded = try self.alloc.alloc(u8, c.dict_clen);
@@ -567,7 +582,7 @@ pub const Db = struct {
         c.dict_bytes = try bytes.toOwnedSlice(self.alloc);
         c.dict_offs = try offs.toOwnedSlice(self.alloc);
         c.dict_maxlen = maxlen;
-        if (!c.dict_comp) self.alloc.free(coded);
+        if (c.dict_comp == 0) self.alloc.free(coded);
     }
     pub fn readBlockBytes(self: *Db, ci: usize, bi: usize, out: []u8) ![]const u8 {
         const b = self.cols[ci].blocks[bi];

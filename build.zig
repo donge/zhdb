@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+    const zstd_lib = b.option([]const u8, "zstd-lib", "path to libzstd for cross builds") orelse "";
 
     const exe = b.addExecutable(.{
         .name = "zhdb",
@@ -13,7 +14,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.link_libc = true;
-    linkPlatformLibs(b, exe.root_module, target.result.os.tag);
+    exe.linker_allow_shlib_undefined = true;
+    linkPlatformLibs(b, exe.root_module, target.result.os.tag, zstd_lib);
     const support = b.dependency("zhdb_support", .{ .target = target, .optimize = optimize });
     exe.root_module.addImport("btree", support.module("btree"));
     exe.root_module.addImport("lz4", support.module("lz4"));
@@ -49,7 +51,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     unit.root_module.link_libc = true;
-    linkPlatformLibs(b, unit.root_module, target.result.os.tag);
+    unit.linker_allow_shlib_undefined = true;
+    linkPlatformLibs(b, unit.root_module, target.result.os.tag, zstd_lib);
     unit.root_module.addImport("btree", support.module("btree"));
     unit.root_module.addImport("lz4", support.module("lz4"));
     unit.root_module.addImport("regex", support.module("regex"));
@@ -76,13 +79,15 @@ pub fn build(b: *std.Build) void {
 /// iconv lives in glibc on Linux and in libiconv/libicucore on macOS. Linking
 /// them unconditionally breaks Linux builds (and CI), so only request the
 /// platform libraries that actually exist.
-fn linkPlatformLibs(b: *std.Build, mod: *std.Build.Module, os: std.Target.Os.Tag) void {
+fn linkPlatformLibs(b: *std.Build, mod: *std.Build.Module, os: std.Target.Os.Tag, zstd_lib: []const u8) void {
     switch (os) {
         .macos, .ios, .tvos, .watchos, .visionos => {
             mod.linkSystemLibrary("iconv", .{});
             mod.linkSystemLibrary("icucore", .{});
         },
         .linux => {
+            if (zstd_lib.len > 0) mod.addLibraryPath(.{ .cwd_relative = zstd_lib });
+            mod.linkSystemLibrary("zstd", .{});
             mod.linkSystemLibrary("icuuc", .{});
             mod.addCSourceFile(.{
                 .file = b.path("src/icu_shim.c"),
