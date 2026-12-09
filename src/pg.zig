@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sql = @import("sql.zig");
 const storage = @import("storage.zig");
 const tls_mod = @import("tls");
@@ -6,6 +7,7 @@ const lockmgr = @import("lockmgr");
 const engine_mod = @import("engine.zig");
 const value = @import("value");
 const Value = @import("value").Value;
+extern "c" fn malloc_trim(pad: usize) c_int;
 pub const Server = struct {
     engine: *engine_mod.Engine,
     tls: bool = false,
@@ -1320,6 +1322,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             for (res.rows) |row| try sendDataRow(alloc, writer, row, &.{}, false);
             const tag = try std.fmt.allocPrint(alloc, "SELECT {d}", .{res.rows.len});
             try writeCommandComplete(writer, tag);
+            if (comptime builtin.os.tag == .linux) _ = malloc_trim(0);
             continue;
         }
         const wt = writeTable(stmt);

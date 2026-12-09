@@ -619,7 +619,24 @@ pub const Db = struct {
                 return error.MissingAggColumn;
             }
         }
-        const nslots = key_cols.len + specs.len + 2;
+        const nspec = specs.len;
+        var want_counts = false;
+        var want_sums = false;
+        var want_minmax = false;
+        var want_dist = false;
+        for (specs) |sp| {
+            if (sp.distinct) {
+                want_dist = true;
+                continue;
+            }
+            want_counts = true;
+            switch (sp.kind) {
+                .sum => want_sums = true,
+                .min, .max => want_minmax = true,
+                .count => {},
+            }
+        }
+        const nslots = key_cols.len + nspec + 2;
         const int_bufs = try arena.alloc([]i64, nslots);
         const raw_bufs = try arena.alloc([]u8, nslots);
         for (0..nslots) |i| {
@@ -643,62 +660,77 @@ pub const Db = struct {
                 }
             }
         }
-        const filter_slot = key_cols.len + specs.len;
+        const filter_slot = key_cols.len + nspec;
         if (filter != null) int_bufs[filter_slot] = try arena.alloc(i64, max_block_rows);
-        const str_slot = key_cols.len + specs.len + 1;
+        const str_slot = key_cols.len + nspec + 1;
         if (str_filter) |sf| raw_bufs[str_slot] = try arena.alloc(u8, try self.maxBlockLen(sf.ci));
-        const G = struct {
-            key: []const u8 = "",
-            counts: []i128 = &.{},
-            sums: []i128 = &.{},
-            minmax: []i64 = &.{},
-            dist: []u64 = &.{},
-        };
-        const newState = struct {
-            fn mk(al: std.mem.Allocator, key: []const u8, sps: []const AggSpec) !G {
-                const n = sps.len;
-                var need_counts = false;
-                var need_sums = false;
-                var need_minmax = false;
-                var need_dist = false;
-                for (sps) |sp| {
-                    if (sp.distinct) {
-                        need_dist = true;
-                        continue;
-                    }
-                    need_counts = true;
-                    switch (sp.kind) {
-                        .sum => need_sums = true,
-                        .min, .max => need_minmax = true,
-                        .count => {},
-                    }
+
+        const one_int = key_cols.len == 1 and self.cols[key_cols[0]].kind == .int;
+        const two_int = key_cols.len == 2 and self.cols[key_cols[0]].kind == .int and self.cols[key_cols[1]].kind == .int;
+        const gpa = self.alloc;
+        var imap = std.AutoHashMap(i64, u32).init(gpa);
+        defer imap.deinit();
+        var imap2 = std.AutoHashMap(u128, u32).init(gpa);
+        defer imap2.deinit();
+        var smap = std.StringHashMap(u32).init(gpa);
+        defer smap.deinit();
+        var pairs = std.StringHashMap(void).init(gpa);
+        defer pairs.deinit();
+        var pairs_int = std.AutoHashMap(u128, void).init(gpa);
+        defer pairs_int.deinit();
+        var has_int_distinct = false;
+        for (specs) |sp| {
+            if (sp.distinct) {
+                if (sp.col) |c| {
+                    if (self.cols[c].kind == .int) has_int_distinct = true;
                 }
-                const counts: []i128 = if (need_counts) try al.alloc(i128, n) else &.{};
-                const sums: []i128 = if (need_sums) try al.alloc(i128, n) else &.{};
-                const minmax: []i64 = if (need_minmax) try al.alloc(i64, n) else &.{};
-                const dist: []u64 = if (need_dist) try al.alloc(u64, n) else &.{};
-                if (need_counts) for (0..n) |i| {
-                    counts[i] = 0;
-                };
-                if (need_sums) for (0..n) |i| {
-                    sums[i] = 0;
-                };
-                if (need_minmax) for (0..n) |i| {
-                    minmax[i] = 0;
-                };
-                if (need_dist) for (0..n) |i| {
-                    dist[i] = 0;
-                };
-                return .{ .key = key, .counts = counts, .sums = sums, .minmax = minmax, .dist = dist };
             }
-        }.mk;
-        const int_key = key_cols.len == 1 and self.cols[key_cols[0]].kind == .int;
-        var imap = std.AutoHashMap(i64, u32).init(arena);
-        var smap = std.StringHashMap(u32).init(arena);
-        var rows = std.ArrayList(G).empty;
-        var pairs = std.StringHashMap(void).init(arena);
+        }
+        if (has_int_distinct and self.nrows <= 32 * 1024 * 1024) {
+            try pairs_int.ensureTotalCapacity(@intCast(self.nrows));
+        }
         var keybuf = std.ArrayList(u8).empty;
         var pairbuf = std.ArrayList(u8).empty;
+        var key1 = std.ArrayList(i64).empty;
+        defer key1.deinit(gpa);
+        var key2 = std.ArrayList(i64).empty;
+        defer key2.deinit(gpa);
+        var kstr = std.ArrayList([]const u8).empty;
+        defer kstr.deinit(gpa);
+        var counts = std.ArrayList(u32).empty;
+        defer counts.deinit(gpa);
+        var sums = std.ArrayList(i128).empty;
+        defer sums.deinit(gpa);
+        var minmax = std.ArrayList(i64).empty;
+        defer minmax.deinit(gpa);
+        var dist = std.ArrayList(u64).empty;
+        defer dist.deinit(gpa);
+        const sum_slot = try arena.alloc(i32, nspec);
+        const mm_slot = try arena.alloc(i32, nspec);
+        @memset(sum_slot, -1);
+        @memset(mm_slot, -1);
+        var sum_n: usize = 0;
+        var mm_n: usize = 0;
+        for (specs, 0..) |sp, j| {
+            if (sp.distinct) continue;
+            switch (sp.kind) {
+                .sum => {
+                    sum_slot[j] = @intCast(sum_n);
+                    sum_n += 1;
+                },
+                .min, .max => {
+                    mm_slot[j] = @intCast(mm_n);
+                    mm_n += 1;
+                },
+                .count => {},
+            }
+        }
+        if (two_int) {
+            try imap2.ensureTotalCapacity(@intCast(self.nrows));
+            try key1.ensureTotalCapacity(gpa, self.nrows);
+            try key2.ensureTotalCapacity(gpa, self.nrows);
+        }
+        var ng: u32 = 0;
         const nblocks = if (key_cols.len > 0) self.cols[key_cols[0]].blocks.len else self.cols[specs[0].col orelse 0].blocks.len;
         for (0..nblocks) |bi| {
             if (filter) |f| {
@@ -744,122 +776,201 @@ pub const Db = struct {
                     const eq = std.mem.eql(u8, txt, sf.want);
                     if (eq == sf.negated) continue;
                 }
-                keybuf.clearRetainingCapacity();
-                if (key_cols.len == 0) {
-                    try keybuf.append(arena, 0);
-                } else if (!int_key) {
-                    for (key_cols, 0..) |kc, i| {
-                        if (i > 0) try keybuf.append(arena, 0x1f);
-                        if (self.cols[kc].kind == .int) {
-                            var num: [24]u8 = undefined;
-                            const t = std.fmt.bufPrint(&num, "{d}", .{int_bufs[i][ri]}) catch "?";
-                            try keybuf.appendSlice(arena, t);
-                        } else {
-                            try keybuf.appendSlice(arena, strAt(raw_bufs[i], nrows, ri));
-                        }
-                    }
-                }
-                var gi: u32 = undefined;
-                if (int_key) {
+                var gi: u32 = 0;
+                var fresh = false;
+                if (one_int) {
                     const kv = int_bufs[0][ri];
                     const gop = try imap.getOrPut(kv);
                     if (!gop.found_existing) {
-                        gi = @intCast(rows.items.len);
+                        gi = ng;
                         gop.value_ptr.* = gi;
-                        const ktxt = try std.fmt.allocPrint(arena, "{d}", .{kv});
-                        try rows.append(arena, try newState(arena, ktxt, specs));
-                    } else {
-                        gi = gop.value_ptr.*;
-                    }
+                        try key1.append(gpa, kv);
+                        fresh = true;
+                    } else gi = gop.value_ptr.*;
+                } else if (two_int) {
+                    const k1 = int_bufs[0][ri];
+                    const k2 = int_bufs[1][ri];
+                    const pk: u128 = (@as(u128, @as(u64, @bitCast(k1))) << 64) | @as(u128, @as(u64, @bitCast(k2)));
+                    const gop = try imap2.getOrPut(pk);
+                    if (!gop.found_existing) {
+                        gi = ng;
+                        gop.value_ptr.* = gi;
+                        try key1.append(gpa, k1);
+                        try key2.append(gpa, k2);
+                        fresh = true;
+                    } else gi = gop.value_ptr.*;
                 } else {
+                    keybuf.clearRetainingCapacity();
+                    if (key_cols.len == 0) {
+                        try keybuf.append(arena, 0);
+                    } else {
+                        for (key_cols, 0..) |kc, i| {
+                            if (i > 0) try keybuf.append(arena, 0x1f);
+                            if (self.cols[kc].kind == .int) {
+                                var num: [24]u8 = undefined;
+                                const t = std.fmt.bufPrint(&num, "{d}", .{int_bufs[i][ri]}) catch "?";
+                                try keybuf.appendSlice(arena, t);
+                            } else {
+                                try keybuf.appendSlice(arena, strAt(raw_bufs[i], nrows, ri));
+                            }
+                        }
+                    }
                     const gop = try smap.getOrPut(keybuf.items);
                     if (!gop.found_existing) {
-                        const kc = try arena.dupe(u8, keybuf.items);
+                        const kc = try gpa.dupe(u8, keybuf.items);
                         gop.key_ptr.* = kc;
-                        gi = @intCast(rows.items.len);
+                        gi = ng;
                         gop.value_ptr.* = gi;
-                        try rows.append(arena, try newState(arena, kc, specs));
-                    } else {
-                        gi = gop.value_ptr.*;
-                    }
+                        try kstr.append(gpa, kc);
+                        fresh = true;
+                    } else gi = gop.value_ptr.*;
                 }
-                const st = &rows.items[gi];
+                if (fresh) {
+                    if (want_counts) {
+                        try counts.resize(gpa, counts.items.len + 1);
+                        counts.items[counts.items.len - 1] = 0;
+                    }
+                    if (want_sums) {
+                        const old = sums.items.len;
+                        try sums.resize(gpa, old + sum_n);
+                        @memset(sums.items[old..], 0);
+                    }
+                    if (want_minmax) {
+                        const old = minmax.items.len;
+                        try minmax.resize(gpa, old + mm_n);
+                        @memset(minmax.items[old..], 0);
+                    }
+                    if (want_dist) {
+                        const old = dist.items.len;
+                        try dist.resize(gpa, old + nspec);
+                        @memset(dist.items[old..], 0);
+                    }
+                    ng += 1;
+                }
+                const base: usize = @as(usize, gi) * nspec;
+                if (want_counts) counts.items[gi] += 1;
                 for (specs, 0..) |sp, j| {
                     const slot = key_cols.len + j;
                     if (sp.distinct) {
-                        pairbuf.clearRetainingCapacity();
-                        try pairbuf.appendSlice(arena, st.key);
-                        try pairbuf.append(arena, 0x1f);
                         if (sp.col) |c| {
                             if (self.cols[c].kind == .int) {
-                                var b: [8]u8 = undefined;
-                                std.mem.writeInt(i64, &b, int_bufs[slot][ri], .little);
-                                try pairbuf.appendSlice(arena, &b);
-                            } else {
-                                try pairbuf.appendSlice(arena, strAt(raw_bufs[slot], nrows, ri));
+                                const vv = int_bufs[slot][ri];
+                                const pk: u128 = (@as(u128, gi) << 64) | @as(u64, @bitCast(vv));
+                                const pg = try pairs_int.getOrPut(pk);
+                                if (!pg.found_existing) dist.items[base + j] += 1;
+                                continue;
                             }
                         }
-                        const pg = try pairs.getOrPut(try arena.dupe(u8, pairbuf.items));
-                        if (!pg.found_existing) st.dist[j] += 1;
+                        pairbuf.clearRetainingCapacity();
+                        try pairbuf.appendSlice(arena, std.mem.asBytes(&gi)[0..]);
+                        if (sp.col != null) {
+                            try pairbuf.appendSlice(arena, strAt(raw_bufs[slot], nrows, ri));
+                        }
+                        const pg = try pairs.getOrPut(try gpa.dupe(u8, pairbuf.items));
+                        if (!pg.found_existing) dist.items[base + j] += 1;
                         continue;
                     }
-                    if (sp.kind == .count) {
-                        st.counts[j] += 1;
-                        continue;
+                    switch (sp.kind) {
+                        .count => {},
+                        .sum => {
+                            var v: i64 = 0;
+                            if (sp.col) |c| {
+                                if (self.cols[c].kind == .int) v = int_bufs[slot][ri];
+                            }
+                            sums.items[@as(usize, gi) * sum_n + @as(usize, @intCast(sum_slot[j]))] += v;
+                        },
+                        .min, .max => {
+                            var v: i64 = 0;
+                            if (sp.col != null) v = int_bufs[slot][ri];
+                            const si = @as(usize, gi) * mm_n + @as(usize, @intCast(mm_slot[j]));
+                            if (counts.items[gi] == 1) {
+                                minmax.items[si] = v;
+                            } else if (sp.kind == .min) {
+                                minmax.items[si] = @min(minmax.items[si], v);
+                            } else {
+                                minmax.items[si] = @max(minmax.items[si], v);
+                            }
+                        },
                     }
-                    const v: i64 = if (sp.col) |c| blk: {
-                        if (self.cols[c].kind == .int) break :blk int_bufs[slot][ri];
-                        break :blk 0;
-                    } else 0;
-                    if (sp.avg) {
-                        st.sums[j] += v;
-                        st.counts[j] += 1;
-                        continue;
-                    }
-                    st.sums[j] += v;
-                    if (st.counts[j] == 0) {
-                        st.minmax[j] = v;
-                    } else if (sp.kind == .min) {
-                        st.minmax[j] = @min(st.minmax[j], v);
-                    } else {
-                        st.minmax[j] = @max(st.minmax[j], v);
-                    }
-                    st.counts[j] += 1;
                 }
             }
         }
-        var out = std.ArrayList(GroupRow).empty;
-        for (rows.items) |st| {
-            const vals = try arena.alloc(i128, specs.len);
-            const fls = try arena.alloc(f64, specs.len);
+        if (ng == 0) return &.{};
+        const better = struct {
+            fn f(a: i128, b: i128, d: bool) bool {
+                return if (d) a > b else a < b;
+            }
+        }.f;
+        const sortVal = struct {
+            fn f(counts_: []const u32, sums_: []const i128, minmax_: []const i64, dist_: []const u64, sum_slot_: []const i32, mm_slot_: []const i32, sum_n_: usize, mm_n_: usize, specs_: []const AggSpec, nspec_: usize, g: usize, os: usize) i128 {
+                const sp = specs_[os];
+                if (sp.distinct) return @intCast(dist_[g * nspec_ + os]);
+                return switch (sp.kind) {
+                    .count => counts_[g],
+                    .sum => sums_[g * sum_n_ + @as(usize, @intCast(sum_slot_[os]))],
+                    .min, .max => minmax_[g * mm_n_ + @as(usize, @intCast(mm_slot_[os]))],
+                };
+            }
+        }.f;
+        const lim = @min(limit, @as(usize, ng));
+        const C = struct { v: i128, gi: u32 };
+        var cand = std.ArrayList(C).empty;
+        for (0..@as(usize, ng)) |g| {
+            const v = sortVal(counts.items, sums.items, minmax.items, dist.items, sum_slot, mm_slot, sum_n, mm_n, specs, nspec, g, order_spec);
+            if (cand.items.len < lim) {
+                var i: usize = 0;
+                while (i < cand.items.len and better(cand.items[i].v, v, desc)) i += 1;
+                try cand.insert(arena, i, .{ .v = v, .gi = @intCast(g) });
+            } else if (cand.items.len > 0 and better(v, cand.items[cand.items.len - 1].v, desc)) {
+                var i: usize = 0;
+                while (i < cand.items.len and better(cand.items[i].v, v, desc)) i += 1;
+                if (i >= cand.items.len) continue;
+                _ = cand.pop();
+                try cand.insert(arena, i, .{ .v = v, .gi = @intCast(g) });
+            }
+        }
+        const out = try arena.alloc(GroupRow, cand.items.len);
+        for (cand.items, 0..) |c, oi| {
+            const gi = c.gi;
+            const base: usize = @as(usize, gi) * nspec;
+            const vals = try arena.alloc(i128, nspec);
+            const fls = try arena.alloc(f64, nspec);
             for (specs, 0..) |sp, j| {
                 fls[j] = 0;
-                if (sp.avg) {
-                    vals[j] = st.sums[j];
-                    fls[j] = if (st.counts[j] > 0) @as(f64, @floatFromInt(st.sums[j])) / @as(f64, @floatFromInt(st.counts[j])) else 0;
-                } else if (sp.distinct) {
-                    vals[j] = @intCast(st.dist[j]);
+                if (sp.distinct) {
+                    vals[j] = @intCast(dist.items[base + j]);
                 } else if (sp.kind == .count) {
-                    vals[j] = st.counts[j];
+                    vals[j] = counts.items[gi];
                 } else if (sp.kind == .sum) {
-                    vals[j] = st.sums[j];
+                    const si = @as(usize, gi) * sum_n + @as(usize, @intCast(sum_slot[j]));
+                    vals[j] = sums.items[si];
+                    if (sp.avg and counts.items[gi] > 0) {
+                        fls[j] = @as(f64, @floatFromInt(sums.items[si])) / @as(f64, @floatFromInt(counts.items[gi]));
+                    }
                 } else {
-                    vals[j] = st.minmax[j];
+                    const mi = @as(usize, gi) * mm_n + @as(usize, @intCast(mm_slot[j]));
+                    vals[j] = minmax.items[mi];
                 }
             }
-            try out.append(arena, .{ .key = st.key, .vals = vals, .fl = fls });
+            const key: []const u8 = if (key_cols.len == 0)
+                ""
+            else if (one_int)
+                try std.fmt.allocPrint(arena, "{d}", .{key1.items[@as(usize, gi)]})
+            else if (two_int)
+                try std.fmt.allocPrint(arena, "{d}\x1f{d}", .{ key1.items[@as(usize, gi)], key2.items[@as(usize, gi)] })
+            else
+                try arena.dupe(u8, kstr.items[@as(usize, gi)]);
+            out[oi] = .{ .key = key, .vals = vals, .fl = fls };
         }
-        const Ctx = struct {
-            idx: usize,
-            desc: bool,
-            fn lessThan(ctx: @This(), a: GroupRow, b: GroupRow) bool {
-                if (ctx.idx >= a.vals.len or ctx.idx >= b.vals.len) return false;
-                return if (ctx.desc) a.vals[ctx.idx] > b.vals[ctx.idx] else a.vals[ctx.idx] < b.vals[ctx.idx];
-            }
-        };
-        std.mem.sort(GroupRow, out.items, Ctx{ .idx = order_spec, .desc = desc }, Ctx.lessThan);
-        return out.items[0..@min(limit, out.items.len)];
+        {
+            var kit = smap.keyIterator();
+            while (kit.next()) |k| gpa.free(k.*);
+            var pit = pairs.keyIterator();
+            while (pit.next()) |k| gpa.free(k.*);
+        }
+        return out;
     }
+
     pub const LazyGroupPlan = struct {
         key_cols: []usize,
         specs: []AggSpec,
