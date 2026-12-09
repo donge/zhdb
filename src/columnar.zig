@@ -276,9 +276,20 @@ h = (h ^ v) *% 0x100000001B3; h ^= h >> 29; } seen.put(h, {}) catch return 0; } 
 std.debug.print("[stats] multi_ndv", .{}); for (key.cols[0..key.n]) |c| std.debug.print(" c{d}", .{c}); std.debug.print(" -> {d}\n", .{ndv}); } return ndv; } pub fn setTomb(self: *Table, a: std.mem.Allocator, ri: usize, deleted: bool) !void {
 if (ri >= self.nrows) return; if (self.tomb == null) { if (!deleted) return; const words = (self.nrows + 7) / 8; const bits = try a.alloc(u8, words); @memset(bits, 0); self.tomb = bits;
 } const tb = self.tomb.?; if (deleted) { tb[ri / 8] |= @as(u8, 1) << @intCast(ri % 8); } else { tb[ri / 8] &= ~(@as(u8, 1) << @intCast(ri % 8)); } } pub fn computeStats(self: *Table, a: std.mem.Allocator, ci: usize) !void {
-if (!self.data[ci].isInt()) return; const nb = (self.nrows + self.block_rows - 1) / self.block_rows; if (nb == 0) return; const st = try a.alloc(BlockStat, nb); var b: usize = 0; while (b < nb) : (b += 1) {
-const r0 = b * self.block_rows; const r1 = @min(r0 + self.block_rows, self.nrows); var mn = self.data[ci].intAt(r0); var mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
-mx = @max(mx, v); } st[b] = .{ .min = mn, .max = mx }; } self.stats[ci] = st; } pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
+if (!self.data[ci].isInt()) return; const nb = (self.nrows + self.block_rows - 1) / self.block_rows; if (nb == 0) return; const st = try a.alloc(BlockStat, nb);
+const S = struct {
+fn run(comptime T: type, arr: []const T, out: []BlockStat, nblk: usize, br: usize, nrows: usize) void {
+var b: usize = 0; while (b < nblk) : (b += 1) { const r0 = b * br; const r1 = @min(r0 + br, nrows); var mn: i64 = arr[r0]; var mx: i64 = mn; for (arr[r0..r1]) |v| { const x: i64 = v; if (x < mn) mn = x; if (x > mx) mx = x; } out[b] = .{ .min = mn, .max = mx }; }
+}
+};
+switch (self.data[ci]) {
+.ints => |arr| S.run(i64, arr, st, nb, self.block_rows, self.nrows),
+.ints8 => |arr| S.run(i8, arr, st, nb, self.block_rows, self.nrows),
+.ints16 => |arr| S.run(i16, arr, st, nb, self.block_rows, self.nrows),
+.ints32 => |arr| S.run(i32, arr, st, nb, self.block_rows, self.nrows),
+else => {},
+}
+self.stats[ci] = st; } pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
 if (std.c.getenv("ZHDB_NO_INTENC") != null or self.nrows > 20_000_000) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
 for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) continue;
 } } const limit: usize = @max(1024, self.nrows / 4); const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
