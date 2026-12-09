@@ -1407,91 +1407,7 @@ const TextStats = struct {
     part_rows: []usize = &.{},
     part_caps: []usize = &.{},
 };
-fn rowCountStats(io: std.Io, path: []const u8, defs: anytype, gpa: std.mem.Allocator) !TextStats {
-    const caps = try gpa.alloc(usize, defs.len);
-    @memset(caps, 0);
-    const isint = try gpa.alloc(bool, defs.len);
-    const imin = try gpa.alloc(i64, defs.len);
-    const imax = try gpa.alloc(i64, defs.len);
-    for (defs, 0..) |d, i| {
-        isint[i] = switch (engine_mod.mapType(d.type_name)) {
-            .int, .boolean => true,
-            else => false,
-        };
-        imin[i] = std.math.minInt(i64);
-        imax[i] = std.math.maxInt(i64);
-    }
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const size: usize = @intCast((try file.stat(io)).size);
-    if (size == 0) return .{ .caps = caps, .rows = 0, .isint = isint, .imin = imin, .imax = imax };
-    var probe: [1 << 16]u8 = undefined;
-    const hdr_n = try file.readPositionalAll(io, &probe, 0);
-    const nl0 = std.mem.indexOfScalar(u8, probe[0..hdr_n], '\n') orelse return .{ .caps = caps, .rows = 0, .isint = isint, .imin = imin, .imax = imax };
-    const hdr_end: usize = nl0 + 1;
-    const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
-    const approx = (size - hdr_end) / T;
-    var bounds: [17]usize = undefined;
-    bounds[0] = hdr_end;
-    for (1..T) |i| {
-        var b = hdr_end + i * approx;
-        var win: [1 << 16]u8 = undefined;
-        while (b < size) {
-            const n = file.readPositionalAll(io, &win, b) catch 0;
-            if (n == 0) break;
-            if (std.mem.indexOfScalar(u8, win[0..n], '\n')) |k| {
-                b += k + 1;
-                break;
-            }
-            b += n;
-        }
-        bounds[i] = b;
-    }
-    bounds[T] = size;
-    const W = struct {
-        file: std.Io.File,
-        io: std.Io,
-        buf: []u8,
-        start: usize,
-        end: usize,
-        rows: usize = 0,
-        fn run(self: *@This()) void {
-            var pos = self.start;
-            while (pos < self.end) {
-                const want = @min(self.buf.len, self.end - pos);
-                const got = self.file.readPositionalAll(self.io, self.buf[0..want], pos) catch return;
-                if (got == 0) break;
-                self.rows += std.mem.count(u8, self.buf[0..got], "\n");
-                pos += got;
-            }
-        }
-    };
-    var workers: [16]W = undefined;
-    var threads: [16]?std.Thread = undefined;
-    var bufs: [16][]u8 = undefined;
-    for (0..T) |i| {
-        bufs[i] = try gpa.alloc(u8, 1 << 20);
-        workers[i] = .{ .file = file, .io = io, .buf = bufs[i], .start = bounds[i], .end = bounds[i + 1] };
-        threads[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[i]}) catch null;
-        if (threads[i] == null) W.run(&workers[i]);
-    }
-    for (0..T) |i| if (threads[i]) |th| th.join();
-    var rows: usize = 0;
-    const part_starts = try gpa.alloc(usize, T + 1);
-    const part_rows = try gpa.alloc(usize, T);
-    const part_caps = try gpa.alloc(usize, T * defs.len);
-    @memset(part_caps, 0);
-    for (0..T + 1) |i| part_starts[i] = bounds[i];
-    for (0..T) |i| {
-        part_rows[i] = workers[i].rows;
-        rows += workers[i].rows;
-        gpa.free(bufs[i]);
-    }
-    return .{ .caps = caps, .rows = rows, .isint = isint, .imin = imin, .imax = imax, .nparts = T, .part_starts = part_starts, .part_rows = part_rows, .part_caps = part_caps };
-}
-
 fn textColumnBytes(io: std.Io, path: []const u8, defs: anytype, gpa: std.mem.Allocator) !TextStats {
-    if (std.c.getenv("ZHDB_ROWCOUNT_STATS") != null) return rowCountStats(io, path, defs, gpa);
     const caps = try gpa.alloc(usize, defs.len);
     @memset(caps, 0);
     const isint = try gpa.alloc(bool, defs.len);
@@ -1982,7 +1898,6 @@ fn loadFileColumnarSharded(io: std.Io, gpa: std.mem.Allocator, path: []const u8,
         }
     }
     try ct.finalizeLoad();
-    if (std.c.getenv("ZHDB_ROWCOUNT_STATS") != null) try ct.narrowIntColumns();
     return ct;
 }
 
@@ -2936,7 +2851,6 @@ fn buildPartTableFast(gpa: std.mem.Allocator, bytes: []const u8, start: usize, e
         if (!ct.appendRow(ct.arena.allocator(), vals)) return error.OutOfMemory;
     }
     try ct.finalizeLoad();
-    if (std.c.getenv("ZHDB_ROWCOUNT_STATS") != null) try ct.narrowIntColumns();
     return ct;
 }
 
