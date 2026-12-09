@@ -282,7 +282,7 @@ pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, dord_col: u32 = 0xFFFF_FFFF, dord: []u32 = &.{}, uniq_state: []u8 = &.{},
-keyidx: []?*KeyIndex = &.{}, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, col_sum: []i128 = &.{}, col_sum_ready: []bool = &.{}, col_sum_lock: std.atomic.Value(bool) = .init(false), grp_len_cache: ?*GrpLenCache = null, grp_len_lock: std.atomic.Value(bool) = .init(false), scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, save_perm_ready: bool = false, dict_ndv: []u32 = &.{}, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
+keyidx: []?*KeyIndex = &.{}, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, col_sum: []i128 = &.{}, col_sum_ready: []bool = &.{}, col_sum_lock: std.atomic.Value(bool) = .init(false), grp_len_cache: ?*GrpLenCache = null, grp_len_lock: std.atomic.Value(bool) = .init(false), scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, save_perm_ready: bool = false, dict_ndv: []u32 = &.{}, near_ci: u32 = 0xFFFF_FFFF, near_state: u8 = 0, near_rows: []const u32 = &.{}, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
 const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
 t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len); @memset(t.valid, null); for (cols, 0..) |c, ci| {
@@ -2032,6 +2032,297 @@ fn orderIsCount(sel: *const sql.Select, e: *sql.Expr) bool {
     return false;
 }
 
+fn nearUniqueRows(t: *Table, ci: usize) []const u32 {
+    if (std.c.getenv("ZHDB_NEAR") == null) return &.{};
+    if (t.near_ci == ci and t.near_state != 0) return t.near_rows;
+    if (ci >= t.data.len or !t.data[ci].isInt()) return &.{};
+    if (t.valid.len > ci and t.valid[ci] != null) return &.{};
+    if (ci < t.dict_ndv.len and t.dict_ndv[ci] != 0) return &.{};
+    if (ci < t.stats.len) {
+        if (t.stats[ci]) |st| {
+            if (st.len > 0) {
+                var lo: i64 = std.math.maxInt(i64);
+                var hi: i64 = std.math.minInt(i64);
+                for (st) |b| {
+                    lo = @min(lo, b.min);
+                    hi = @max(hi, b.max);
+                }
+                const span: u64 = @bitCast(hi -% lo);
+                if (span < (1 << 40)) return &.{};
+            }
+        } else return &.{};
+    }
+    const n = t.nrows;
+    if (n < 500_000) return &.{};
+    const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
+    const mask = T - 1;
+    var cnt: [16]usize = @splat(0);
+    var i: usize = 0;
+    while (i < n) : (i += 1) cnt[@intCast(fibHash(3, t.data[ci].intAt(i)) & mask)] += 1;
+    const off = t.heap.alloc(usize, T + 1) catch return &.{};
+    defer t.heap.free(off);
+    off[0] = 0;
+    for (0..T) |k| off[k + 1] = off[k] + cnt[k];
+    const order = t.heap.alloc(u32, n) catch return &.{};
+    defer t.heap.free(order);
+    var cur: [16]usize = @splat(0);
+    @memcpy(cur[0..T], off[0..T]);
+    i = 0;
+    while (i < n) : (i += 1) {
+        const v = t.data[ci].intAt(i);
+        const b: usize = @intCast(fibHash(3, v) & mask);
+        order[cur[b]] = @intCast(i);
+        cur[b] += 1;
+    }
+    const W = struct {
+        t: *Table,
+        ci: usize,
+        rows: []const u32,
+        out: std.ArrayList(u32) = .empty,
+        alloc: std.mem.Allocator,
+        fn run(w: *@This()) void {
+            var map = std.AutoHashMap(i64, u32).init(w.alloc);
+            defer map.deinit();
+            for (w.rows) |ri| {
+                const v = w.t.data[w.ci].intAt(ri);
+                const gop = map.getOrPut(v) catch return;
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = ri;
+                } else {
+                    w.out.append(w.alloc, gop.value_ptr.*) catch return;
+                    w.out.append(w.alloc, ri) catch return;
+                    if (w.out.items.len > 8192) return;
+                }
+            }
+        }
+    };
+    var ws = std.heap.page_allocator.alloc(W, T) catch return &.{};
+    defer std.heap.page_allocator.free(ws);
+    var ths = std.heap.page_allocator.alloc(?std.Thread, T) catch return &.{};
+    defer std.heap.page_allocator.free(ths);
+    for (0..T) |ti| {
+        ws[ti] = .{ .t = t, .ci = ci, .rows = order[off[ti]..off[ti + 1]], .alloc = std.heap.page_allocator };
+        ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&ws[ti]}) catch null;
+        if (ths[ti] == null) ws[ti].run();
+    }
+    for (0..T) |ti| if (ths[ti]) |th| th.join();
+    var total: usize = 0;
+    for (ws) |*w| total += w.out.items.len;
+    const arena = t.arena.allocator();
+    const rows = arena.alloc(u32, total) catch {
+        for (ws) |*w| w.out.deinit(w.alloc);
+        return &.{};
+    };
+    var p: usize = 0;
+    const too_many = total > 8192;
+    for (ws) |*w| {
+        defer w.out.deinit(w.alloc);
+        @memcpy(rows[p..][0..w.out.items.len], w.out.items);
+        p += w.out.items.len;
+    }
+    t.near_ci = @intCast(ci);
+    if (too_many) {
+        t.near_state = 2;
+        return &.{};
+    }
+    t.near_state = 1;
+    t.near_rows = rows;
+    return rows;
+}
+
+fn specIsCount(sp: AggSpec) bool {
+    return sp.kind == .count_all or (sp.kind == .count and sp.col < 0);
+}
+
+fn tryNearUniqueTopK(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) !?QueryResult {
+    if (std.c.getenv("ZHDB_NO_NEAR") != null) return null;
+    if (sel.having != null or sel.group_by.len == 0 or sel.group_by.len > 4) return null;
+    if (sel.order_by.len != 1 or !sel.order_by[0].desc or sel.limit == null) return null;
+    const lim = switch (sel.limit.?.*) {
+        .int => |v| if (v > 0 and v <= 65536) @as(usize, @intCast(v)) else return null,
+        else => return null,
+    };
+    const off = if (sel.offset) |o| switch (o.*) {
+        .int => |v| if (v >= 0 and v <= 1_000_000) @as(usize, @intCast(v)) else return null,
+        else => return null,
+    } else 0;
+    var gcols: [4]usize = undefined;
+    for (sel.group_by, 0..) |g, k| gcols[k] = colIndex(t, g) orelse return null;
+    var nu_col: ?usize = null;
+    for (gcols[0..sel.group_by.len]) |ci| {
+        const rows = nearUniqueRows(t, ci);
+        if (rows.len > 0) {
+            nu_col = ci;
+            break;
+        }
+    }
+    const nci = nu_col orelse return null;
+    var specs = std.ArrayList(AggSpec).empty;
+    defer specs.deinit(alloc);
+    for (sel.items) |it| try collectAggs(t, alloc, it.expr, &specs);
+    const nspec = specs.items.len;
+    if (nspec == 0 or nspec > 16) return null;
+    // order must be by a COUNT aggregate
+    var order_ok = false;
+    switch (sel.order_by[0].expr.*) {
+        .call => |c| order_ok = std.ascii.eqlIgnoreCase(c.name, "count"),
+        .column => |nm| {
+            for (sel.items) |it| {
+                if (it.alias) |al| {
+                    if (std.ascii.eqlIgnoreCase(al, nm)) {
+                        var tmp = std.ArrayList(AggSpec).empty;
+                        defer tmp.deinit(alloc);
+                        try collectAggs(t, alloc, it.expr, &tmp);
+                        if (tmp.items.len == 1 and specIsCount(tmp.items[0])) order_ok = true;
+                    }
+                }
+            }
+        },
+        .int => |n| {
+            if (n >= 1 and @as(usize, @intCast(n)) <= sel.items.len) {
+                var tmp = std.ArrayList(AggSpec).empty;
+                defer tmp.deinit(alloc);
+                try collectAggs(t, alloc, sel.items[@intCast(n - 1)].expr, &tmp);
+                if (tmp.items.len == 1 and specIsCount(tmp.items[0])) order_ok = true;
+            }
+        },
+        else => {},
+    }
+    if (!order_ok) return null;
+    for (specs.items) |sp| {
+        switch (sp.kind) {
+            .count_all => {},
+            .count => {
+                if (sp.col >= 0) {
+                    const ci: usize = @intCast(sp.col);
+                    if (t.valid.len > ci and t.valid[ci] != null) return null;
+                }
+            },
+            .sum, .avg => {
+                if (sp.col < 0) return null;
+                const ci: usize = @intCast(sp.col);
+                if (!t.data[ci].isInt()) return null;
+                if (t.valid.len > ci and t.valid[ci] != null) return null;
+            },
+            else => return null,
+        }
+    }
+    const nu_rows = nearUniqueRows(t, nci);
+    if (nu_rows.len == 0) return null;
+    const Special = struct { rep: u32, cnt: u64, sums: [16]i128 };
+    var list = std.ArrayList(Special).empty;
+    defer list.deinit(alloc);
+    var keymap = std.StringHashMap(usize).init(alloc);
+    defer {
+        var kit = keymap.iterator();
+        while (kit.next()) |e| alloc.free(e.key_ptr.*);
+        keymap.deinit();
+    }
+    var keybuf = std.ArrayList(u8).empty;
+    defer keybuf.deinit(alloc);
+    for (nu_rows) |ri| {
+        keybuf.clearRetainingCapacity();
+        for (gcols[0..sel.group_by.len]) |ci| {
+            const v = t.data[ci].intAt(ri);
+            try keybuf.appendSlice(alloc, std.mem.asBytes(&v));
+        }
+        if (keymap.get(keybuf.items)) |gi| {
+            try addSpecialRow(t, &list.items[gi], specs.items, ri);
+        } else {
+            const key_copy = try alloc.dupe(u8, keybuf.items);
+            try keymap.put(key_copy, list.items.len);
+            try list.append(alloc, .{ .rep = ri, .cnt = 0, .sums = @splat(0) });
+            try addSpecialRow(t, &list.items[list.items.len - 1], specs.items, ri);
+        }
+    }
+    const Ctx = struct {
+        fn less(_: void, a: Special, b: Special) bool {
+            return a.cnt > b.cnt;
+        }
+    };
+    std.mem.sort(Special, list.items, {}, Ctx.less);
+    const total_want = lim + off;
+    var chosen = std.ArrayList(Special).empty;
+    defer chosen.deinit(alloc);
+    for (list.items) |sp| {
+        if (chosen.items.len >= total_want) break;
+        try chosen.append(alloc, sp);
+    }
+    if (chosen.items.len < total_want) {
+        const sorted_dup = try alloc.dupe(u32, nu_rows);
+        defer alloc.free(sorted_dup);
+        std.mem.sort(u32, sorted_dup, {}, std.sort.asc(u32));
+        var ri: usize = 0;
+        while (ri < t.nrows and chosen.items.len < total_want) : (ri += 1) {
+            const Cmp = struct {
+                fn cmp(key: u32, item: u32) std.math.Order {
+                    return std.math.order(key, item);
+                }
+            };
+            if (std.sort.binarySearch(u32, sorted_dup, @as(u32, @intCast(ri)), Cmp.cmp) != null) continue;
+            try chosen.append(alloc, .{ .rep = @intCast(ri), .cnt = 1, .sums = @splat(0) });
+        }
+    }
+    var rows = std.ArrayList([]Value).empty;
+    defer rows.deinit(alloc);
+    var cols = std.ArrayList([]const u8).empty;
+    defer cols.deinit(alloc);
+    for (sel.items) |it| try cols.append(alloc, it.alias orelse exprLabel(it.expr));
+    var outi: usize = off;
+    while (outi < chosen.items.len and rows.items.len < lim) : (outi += 1) {
+        const sp = chosen.items[outi];
+        const row = try alloc.alloc(Value, sel.items.len);
+        for (sel.items, 0..) |it, ii| {
+            if (colIndex(t, it.expr)) |ci| {
+                row[ii] = cellValue(t, ci, sp.rep);
+                continue;
+            }
+            if (it.expr.* != .call) {
+                row[ii] = .null;
+                continue;
+            }
+            const si = findSpecIndex(specs.items, t, it.expr) orelse {
+                row[ii] = .null;
+                continue;
+            };
+            const spx = specs.items[si];
+            switch (spx.kind) {
+                .count_all, .count => row[ii] = .{ .int = @intCast(sp.cnt) },
+                .sum => {
+                    if (sp.cnt == 1) {
+                        var acc = Acc{};
+                        try accUpdate(&acc, spx, t, sp.rep, alloc);
+                        row[ii] = finalize(&acc, spx);
+                    } else {
+                        row[ii] = .{ .int = @intCast(sp.sums[si]) };
+                    }
+                },
+                .avg => {
+                    if (sp.cnt == 1) {
+                        var acc = Acc{};
+                        try accUpdate(&acc, spx, t, sp.rep, alloc);
+                        row[ii] = finalize(&acc, spx);
+                    } else {
+                        row[ii] = .{ .float = @as(f64, @floatFromInt(sp.sums[si])) / @as(f64, @floatFromInt(sp.cnt)) };
+                    }
+                },
+                else => row[ii] = .null,
+            }
+        }
+        try rows.append(alloc, row);
+    }
+    return QueryResult{ .columns = try cols.toOwnedSlice(alloc), .rows = try rows.toOwnedSlice(alloc) };
+}
+
+fn addSpecialRow(t: *Table, sp: anytype, specs: []const AggSpec, ri: u32) !void {
+    sp.cnt += 1;
+    for (specs, 0..) |spec, si| {
+        if (spec.kind == .sum or spec.kind == .avg) {
+            if (spec.col >= 0) sp.sums[si] += t.data[@intCast(spec.col)].intAt(ri);
+        }
+    }
+}
+
 fn uniqueGroupSelect(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) ?*sql.Select {
     if (std.c.getenv("ZHDB_NO_UNIQUE") != null) return null;
     if (sel.having != null or sel.group_by.len == 0 or sel.order_by.len == 0 or sel.limit == null) return null;
@@ -2071,7 +2362,7 @@ for (sel.group_by) |g| { switch (g.*) { .int, .float, .string, .null_lit => cont
 } if (sel.having) |h| if (!supportedExpr(h)) return null; for (sel.order_by) |o| if (!supportedExpr(o.expr)) return null; { var mask: u32 = 0; for (sel.items) |it| mask |= exprStrMask(t, it.expr);
 if (sel.where) |w| mask |= exprStrMask(t, w); for (sel.group_by) |g| mask |= exprStrMask(t, g); for (sel.order_by) |o| mask |= exprStrMask(t, o.expr); if (sel.having) |h| mask |= exprStrMask(t, h);
 const nstr: u32 = @intCast(@popCount(mask)); const dp = if (sel.where) |w| exprDictSafe(t, w) else true; last_query_nstr = nstr; last_query_dict = dp; const nf: f64 = @floatFromInt(nstr);
-cal_query_str = nf * (if (dp) cal_str_dict else cal_str_raw); } if (uniqueGroupSelect(t, alloc, sel)) |sel2| { return tryRunScratch(t, alloc, sel2, s); } if (try tryCounterLenAgg(t, alloc, sel)) |r| return r; var specs = std.ArrayList(AggSpec).empty; defer specs.deinit(alloc); for (sel.items) |it| try collectAggs(t, alloc, it.expr, &specs);
+cal_query_str = nf * (if (dp) cal_str_dict else cal_str_raw); } if (try tryNearUniqueTopK(t, alloc, sel)) |r| return r; if (uniqueGroupSelect(t, alloc, sel)) |sel2| { return tryRunScratch(t, alloc, sel2, s); } if (try tryCounterLenAgg(t, alloc, sel)) |r| return r; var specs = std.ArrayList(AggSpec).empty; defer specs.deinit(alloc); for (sel.items) |it| try collectAggs(t, alloc, it.expr, &specs);
 if (sel.having) |h| try collectAggs(t, alloc, h, &specs); var selection = std.ArrayList(u32).empty; defer selection.deinit(alloc); const skip_where = (sel.group_by.len == 0 and sel.having == null and specs.items.len == 0 and canDictOrderedTake(t, sel)); if (sel.where) |w| if (!skip_where) try filter(t, alloc, w, &selection);
 const grouped = sel.group_by.len > 0 or specs.items.len > 0 or sel.having != null;
     if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [scratch] grouped={} gb={d} nspec={d} nsel={d}\n", .{ grouped, sel.group_by.len, specs.items.len, selection.items.len }); if (t.tomb != null) { var w: usize = 0; for (selection.items) |ri| { if (!t.isDeleted(ri)) { selection.items[w] = ri; w += 1;
