@@ -584,8 +584,118 @@ while (nbits >= 8) { try bits.append(alloc, @truncate(acc)); acc >>= 8; nbits -=
 try appendBytes(out, alloc, &w); var used = false; if (try deflateAlloc(alloc, bits.items)) |c3| { defer alloc.free(c3); if (c3.len + 4 < bits.items.len) { const one: u8 = 1; try appendBytes(out, alloc, &one);
 try appendBytes(out, alloc, &@as(u32, @intCast(c3.len + 4))); try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len))); try out.appendSlice(alloc, c3); used = true; } } if (!used) {
 const zero: u8 = 0; try appendBytes(out, alloc, &zero); try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len))); try out.appendSlice(alloc, bits.items); } } } 
+const IntDictPlan = struct {
+    vals: []i64,
+    map: std.AutoHashMap(i64, u32),
+    w: u8,
+};
+
+fn buildIntDict(self: *Table, alloc: std.mem.Allocator, ci: usize) !?IntDictPlan {
+    const n = self.nrows;
+    if (n == 0) return null;
+    const d0 = self.data[ci];
+    var mn: i64 = d0.intAt(0);
+    var mx: i64 = mn;
+    for (0..n) |ri| {
+        const v = d0.intAt(ri);
+        mn = @min(mn, v);
+        mx = @max(mx, v);
+    }
+    const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn));
+    const width: u8 = if (du == 0) 0 else @intCast(64 - @clz(du));
+    if (width <= 28) return null;
+    var map = std.AutoHashMap(i64, u32).init(alloc);
+    var vals = std.ArrayList(i64).empty;
+    const cap = n * 3 / 5;
+    var ok = true;
+    for (0..n) |ri| {
+        const v = d0.intAt(ri);
+        const gop = map.getOrPut(v) catch {
+            ok = false;
+            break;
+        };
+        if (!gop.found_existing) {
+            if (vals.items.len >= cap) {
+                ok = false;
+                break;
+            }
+            gop.value_ptr.* = @intCast(vals.items.len);
+            vals.append(alloc, v) catch {
+                ok = false;
+                break;
+            };
+        }
+    }
+    if (!ok) {
+        map.deinit();
+        vals.deinit(alloc);
+        return null;
+    }
+    const ndv = vals.items.len;
+    const w: u8 = if (ndv <= 1) 0 else @intCast(32 - @clz(@as(u32, @intCast(ndv - 1))));
+    const new_bytes: usize = ndv * 8 + (n * @as(usize, w) + 7) / 8 + 64;
+    const old_bytes: usize = (n * @as(usize, width) + 7) / 8;
+    if (new_bytes >= old_bytes) {
+        map.deinit();
+        vals.deinit(alloc);
+        return null;
+    }
+    return .{ .vals = try vals.toOwnedSlice(alloc), .map = map, .w = w };
+}
+
+fn saveIntDictColumn(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), ci: usize, nblocks: usize) !bool {
+    if (std.c.getenv("ZHDB_NO_INTDICT") != null) return false;
+    var plan = (try buildIntDict(self, alloc, ci)) orelse return false;
+    defer alloc.free(plan.vals);
+    defer plan.map.deinit();
+    const n = self.nrows;
+    const ndv = plan.vals.len;
+    const flag: u32 = @as(u32, @intCast(nblocks)) | 0x8000_0000;
+    try appendBytes(out, alloc, &flag);
+    try appendBytes(out, alloc, &@as(u32, @intCast(ndv)));
+    try out.appendSlice(alloc, std.mem.sliceAsBytes(plan.vals));
+    const d = self.data[ci];
+    var b: usize = 0;
+    while (b < nblocks) : (b += 1) {
+        const r0 = b * snapshot_block_rows;
+        const r1 = @min(r0 + snapshot_block_rows, n);
+        const rows = r1 - r0;
+        var mn = d.intAt(r0);
+        var mx = mn;
+        var bits = std.ArrayList(u8).empty;
+        defer bits.deinit(alloc);
+        try bits.ensureTotalCapacity(alloc, (rows * @as(usize, plan.w) + 7) / 8 + 1);
+        var acc: u64 = 0;
+        var nbits: u32 = 0;
+        for (r0..r1) |ri| {
+            const v = d.intAt(ri);
+            mn = @min(mn, v);
+            mx = @max(mx, v);
+            const id = plan.map.get(v).?;
+            acc |= @as(u64, id) << @intCast(nbits);
+            nbits += plan.w;
+            while (nbits >= 8) {
+                try bits.append(alloc, @truncate(acc));
+                acc >>= 8;
+                nbits -= 8;
+            }
+        }
+        if (nbits > 0) try bits.append(alloc, @truncate(acc));
+        try appendBytes(out, alloc, &@as(u32, @intCast(rows)));
+        try appendBytes(out, alloc, &mn);
+        try appendBytes(out, alloc, &mx);
+        const e: u8 = 251;
+        try appendBytes(out, alloc, &e);
+        try appendBytes(out, alloc, &@as(u32, @intCast(bits.items.len)));
+        try out.appendSlice(alloc, bits.items);
+    }
+    return true;
+}
+
 fn encodeColumnBuf(self: *Table, alloc: std.mem.Allocator, ci: usize, out: *std.ArrayList(u8)) !void {
- const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows; try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
+ const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows;
+ if (self.cols[ci].kind == .int) { if (try self.saveIntDictColumn(alloc, out, ci, nblocks)) return; }
+ try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
 if (self.cols[ci].kind == .str) { const one: u8 = 1; try appendBytes(out, alloc, &one); try self.saveStringColumn(alloc, out, ci); return; } var b: usize = 0; while (b < nblocks) : (b += 1) {
 const r0 = b * snapshot_block_rows; const r1 = @min(r0 + snapshot_block_rows, self.nrows); const rows = r1 - r0; var mn: i64 = 0; var mx: i64 = 0; var data = std.ArrayList(u8).empty; defer data.deinit(alloc);
 var enc: u8 = 0; switch (self.data[ci]) { .ints, .ints8, .ints16, .ints32 => { mn = self.data[ci].intAt(r0); mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
@@ -979,7 +1089,7 @@ try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 9)); t
 for (self.cols, 0..) |c, ci| { try appendBytes(out, alloc, &@as(u16, @intCast(c.name.len))); try out.appendSlice(alloc, c.name); const k: u8 = switch (c.kind) { .int => 0, .float => 1,
 .str => 2, }; try appendBytes(out, alloc, &k); const has_nulls: u8 = if (ci_has_nulls(self, ci)) 1 else 0; try appendBytes(out, alloc, &has_nulls); } for (0..self.cols.len) |ci| {
 if (!ci_has_nulls(self, ci)) continue; const words = (self.nrows + 7) / 8; const buf = try alloc.alloc(u8, words); defer alloc.free(buf); const flags = self.valid[ci].?; @memcpy(buf, flags[0..words]);
-try out.appendSlice(alloc, buf); } var ci: usize = 0; while (ci < self.cols.len) : (ci += 1) { const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows; try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
+try out.appendSlice(alloc, buf); } var ci: usize = 0; while (ci < self.cols.len) : (ci += 1) { const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows; if (self.cols[ci].kind == .int) { if (try self.saveIntDictColumn(alloc, out, ci, nblocks)) continue; } try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
 if (self.cols[ci].kind == .str) { const one: u8 = 1; try appendBytes(out, alloc, &one); try self.saveStringColumn(alloc, out, ci); continue; } var b: usize = 0; while (b < nblocks) : (b += 1) {
 const r0 = b * snapshot_block_rows; const r1 = @min(r0 + snapshot_block_rows, self.nrows); const rows = r1 - r0; var mn: i64 = 0; var mx: i64 = 0; var data = std.ArrayList(u8).empty; defer data.deinit(alloc);
 var enc: u8 = 0; switch (self.data[ci]) { .ints, .ints8, .ints16, .ints32 => { mn = self.data[ci].intAt(r0); mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
@@ -1034,7 +1144,18 @@ t.valid = try a.alloc(?[]u8, ncols); @memset(t.valid, null); for (0..ncols) |ci|
 if (pos + nlen + 1 > bytes.len) return error.BadSnapshot; const name = try a.dupe(u8, bytes[pos .. pos + nlen]); pos += nlen; const k = bytes[pos]; pos += 1; t.cols[ci] = .{ .name = name, .kind = switch (k) {
 0 => .int, 1 => .float, else => .str, } }; if (version >= 2) { if (pos >= bytes.len) return error.BadSnapshot; has_nulls[ci] = bytes[pos] != 0; pos += 1; } } for (0..ncols) |ci| {
 if (!has_nulls[ci]) continue; const words = (nrows + 7) / 8; if (pos + words > bytes.len) return error.BadSnapshot; const flags = try a.alloc(u8, words); @memcpy(flags, bytes[pos .. pos + words]); pos += words;
-t.valid[ci] = flags; } for (0..ncols) |ci| { const nblocks: usize = @intCast(try rd.u32at(bytes, &pos)); switch (t.cols[ci].kind) { .int => {
+t.valid[ci] = flags; } for (0..ncols) |ci| { const nblocks_word = try rd.u32at(bytes, &pos); const int_dict_mode = (nblocks_word & 0x8000_0000) != 0; const nblocks: usize = @intCast(nblocks_word & 0x7FFFFFFF); switch (t.cols[ci].kind) { .int => {
+    var dict_vals: []const i64 = &.{};
+    var dict_w: u8 = 0;
+    if (int_dict_mode) {
+        const ndv: usize = @intCast(try rd.u32at(bytes, &pos));
+        if (pos + ndv * 8 > bytes.len) return error.BadSnapshot;
+        const dv = try a.alloc(i64, ndv);
+        @memcpy(std.mem.sliceAsBytes(dv), bytes[pos .. pos + ndv * 8]);
+        pos += ndv * 8;
+        dict_vals = dv;
+        dict_w = if (ndv <= 1) 0 else @intCast(32 - @clz(@as(u32, @intCast(ndv - 1))));
+    }
     const gb = (nrows + 8191) / 8192;
     const gstats = try a.alloc(BlockStat, @max(gb, 1));
     for (gstats) |*b| b.* = .{ .min = std.math.maxInt(i64), .max = std.math.minInt(i64) };
@@ -1117,6 +1238,26 @@ t.valid[ci] = flags; } for (0..ncols) |ci| { const nblocks: usize = @intCast(try
             @memcpy(std.mem.sliceAsBytes(tv), src[0 .. rows * 8]);
         } else if (enc == 64) {
             for (tv) |*v| v.* = mn;
+        } else if (enc == 251) {
+            if (dict_vals.len == 0 and dict_w != 0) return error.BadSnapshot;
+            const w: u32 = dict_w;
+            var bitpos: usize = 0;
+            for (tv) |*v| {
+                var d: u64 = 0;
+                var got: u32 = 0;
+                while (got < w) {
+                    if (bitpos / 8 >= src.len) return error.BadSnapshot;
+                    const byte = src[bitpos / 8];
+                    const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8));
+                    const take = @min(w - got, avail);
+                    const chunk: u64 = (@as(u64, byte) >> @intCast(bitpos % 8)) & ((@as(u64, 1) << @intCast(take)) - 1);
+                    d |= chunk << @intCast(got);
+                    got += take;
+                    bitpos += take;
+                }
+                if (d >= dict_vals.len) return error.BadSnapshot;
+                v.* = dict_vals[@intCast(d)];
+            }
         } else {
             const w: u32 = enc;
             var bitpos: usize = 0;

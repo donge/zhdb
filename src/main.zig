@@ -198,6 +198,24 @@ pub fn main(init: std.process.Init) !void {
             return;
         };
         try loadFile(&engine, io, gpa, path);
+    } else if (std.mem.eql(u8, cmd, "resave")) {
+        const src = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        const dst = args.next() orelse {
+            try stdout.writeStreamingAll(io, usage);
+            return;
+        };
+        try loadSnapshot(&engine, io, gpa, src, null);
+        const rt = engine.columnarTable("hits") orelse return error.TableNotFound;
+        var rbuf = std.ArrayList(u8).empty;
+        defer rbuf.deinit(gpa);
+        const rt0 = std.Io.Clock.now(.awake, io).nanoseconds;
+        try rt.save(gpa, &rbuf);
+        const rt1 = std.Io.Clock.now(.awake, io).nanoseconds;
+        try writeFileChunked(io, dst, rbuf.items);
+        std.debug.print("resaved {s} -> {s}: {d} bytes, encode {d:.3} s\n", .{ src, dst, rbuf.items.len, @as(f64, @floatFromInt(rt1 - rt0)) / 1e9 });
     } else if (std.mem.eql(u8, cmd, "copy")) {
         const src = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
@@ -438,6 +456,7 @@ pub fn main(init: std.process.Init) !void {
             var data_bytes: u64 = 0;
             for (c.blocks) |b| data_bytes += b.dlen;
             if (c.kind == .str) data_bytes += c.dict_clen;
+            if (c.int_dict) |d| data_bytes += d.len * 8;
             const kind: []const u8 = switch (c.kind) {
                 .int => "int",
                 .float => "float",

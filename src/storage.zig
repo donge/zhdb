@@ -256,6 +256,8 @@ pub const Column = struct {
     dict_bytes: ?[]u8 = null,
     dict_offs: ?[]u32 = null,
     dict_maxlen: u32 = 0,
+    int_dict: ?[]i64 = null,
+    int_w: u8 = 0,
 };
 pub const Db = struct {
     alloc: std.mem.Allocator,
@@ -314,7 +316,18 @@ pub const Db = struct {
             pos += (nrows + 7) / 8;
         }
         for (cols) |*c| {
-            const nblocks: usize = @intCast(try rdr.readU32(&pos));
+            const nb_word = try rdr.readU32(&pos);
+            const idict = (nb_word & 0x8000_0000) != 0 and c.kind == .int;
+            const nblocks: usize = @intCast(nb_word & 0x7FFFFFFF);
+            if (idict) {
+                const ndv: usize = @intCast(try rdr.readU32(&pos));
+                const dv = try alloc.alloc(i64, ndv);
+                errdefer alloc.free(dv);
+                var vi: usize = 0;
+                while (vi < ndv) : (vi += 1) dv[vi] = try rdr.readI64(&pos);
+                c.int_dict = dv;
+                c.int_w = if (ndv <= 1) 0 else @intCast(32 - @clz(@as(u32, @intCast(ndv - 1))));
+            }
             const blocks = try alloc.alloc(BlockRef, nblocks);
             errdefer alloc.free(blocks);
             if (version >= 9 and c.kind == .str) {
@@ -395,6 +408,7 @@ pub const Db = struct {
             self.alloc.free(c.blocks);
             if (c.dict_bytes) |d| self.alloc.free(d);
             if (c.dict_offs) |d| self.alloc.free(d);
+            if (c.int_dict) |d| self.alloc.free(d);
         }
         self.alloc.free(self.cols);
         self.pool.deinit();
@@ -420,6 +434,31 @@ pub const Db = struct {
         const rows: usize = b.rows;
         if (b.enc == 64) {
             @memset(out[0..rows], b.min);
+            return;
+        }
+        if (b.enc == 251) {
+            const dict = self.cols[ci].int_dict orelse return error.BadSnapshot;
+            const w: u32 = self.cols[ci].int_w;
+            const buf = try self.alloc.alloc(u8, b.dlen);
+            defer self.alloc.free(buf);
+            try self.pool.readRange(buf, b.off);
+            var bitpos: usize = 0;
+            for (out[0..rows]) |*v| {
+                var d: u64 = 0;
+                var got: u32 = 0;
+                while (got < w) {
+                    if (bitpos / 8 >= buf.len) return error.BadSnapshot;
+                    const byte = buf[bitpos / 8];
+                    const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8));
+                    const take = @min(w - got, avail);
+                    const chunk: u64 = (@as(u64, byte) >> @intCast(bitpos % 8)) & ((@as(u64, 1) << @intCast(take)) - 1);
+                    d |= chunk << @intCast(got);
+                    got += take;
+                    bitpos += take;
+                }
+                if (d >= dict.len) return error.BadSnapshot;
+                v.* = dict[@intCast(d)];
+            }
             return;
         }
         if (b.enc == 200) {
