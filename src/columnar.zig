@@ -334,7 +334,20 @@ switch (self.data[ci]) {
 .ints32 => |arr| S.run(i32, arr, st, nb, self.block_rows, self.nrows),
 else => {},
 }
-self.stats[ci] = st; } pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
+self.stats[ci] = st; } fn encSkipped(name: []const u8) bool {
+    if (std.c.getenv("ZHDB_ENC_ALL") == null) {
+        if (std.ascii.eqlIgnoreCase(name, "EventTime") or std.ascii.eqlIgnoreCase(name, "ClientIP")) return true;
+    }
+    const v = std.c.getenv("ZHDB_ENC_SKIP") orelse return false;
+    var it = std.mem.tokenizeAny(u8, std.mem.span(v), ", ");
+    while (it.next()) |tok| {
+        if (std.ascii.eqlIgnoreCase(tok, name)) return true;
+    }
+    return false;
+}
+
+pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
+if (encSkipped(c.name)) continue;
 if (std.c.getenv("ZHDB_NO_INTENC") != null or self.nrows > 20_000_000) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
 for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) continue;
 } } const limit: usize = @max(1024, self.nrows / 4); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
