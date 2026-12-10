@@ -4633,6 +4633,7 @@ fn dictGroupAgg(
     gcol: u32,
     specs: []const AggSpec,
     selection: Sel,
+    min_cnt: u64,
 ) !?ShardedGroups {
     const map = t.dgroup_map orelse return null;
     if (t.dgroup_col != gcol) return null;
@@ -4757,7 +4758,8 @@ fn dictGroupAgg(
     }
     var present: usize = 0;
     for (0..nh) |h| {
-        if (recs[(h % T) * per + h / T].count != 0) present += 1;
+        const c0 = recs[(h % T) * per + h / T].count;
+        if (c0 != 0 and c0 >= min_cnt) present += 1;
     }
     if (present == 0) return .{ .groups = try alloc.alloc(Group, 0), .accs = try alloc.alloc(Acc, 0) };
     const groups = try alloc.alloc(Group, present);
@@ -4767,7 +4769,7 @@ fn dictGroupAgg(
     var pos: usize = 0;
     for (0..nh) |h| {
         const rec = recs[(h % T) * per + h / T];
-        if (rec.count == 0) continue;
+        if (rec.count == 0 or rec.count < min_cnt) continue;
         groups[pos] = .{ .first = ge.first[h], .acc_off = pos * nspec };
         for (specs, 0..) |sp, si| {
             var acc = Acc{};
@@ -4818,8 +4820,21 @@ fn fastGroupAgg(
     }
     const nspec = specs.len;
     if (nspec == 0 or nspec > 8) return null;
+    var min_cnt: u64 = 0;
+    if (sel_q.having) |h| {
+        if (h.* == .binary) {
+            const b = h.binary;
+            const is_gt = b.op == .gt;
+            const is_ge = b.op == .ge;
+            if ((is_gt or is_ge) and b.rhs.* == .int and b.rhs.int >= 0) {
+                if (b.lhs.* == .call and std.ascii.eqlIgnoreCase(b.lhs.call.name, "count")) {
+                    min_cnt = @intCast(b.rhs.int + (if (is_gt) @as(i64, 1) else 0));
+                }
+            }
+        }
+    }
     if (kc == 1 and group_cols[0] != no_col and t.dgroup_map != null and t.dgroup_col == group_cols[0] and std.c.getenv("ZHDB_NO_DGROUP") == null) {
-        if (try dictGroupAgg(t, alloc, group_cols[0], specs, selection)) |sg| return sg;
+        if (try dictGroupAgg(t, alloc, group_cols[0], specs, selection, min_cnt)) |sg| return sg;
     }
     const sum_idx = try alloc.alloc(i8, nspec);
     defer alloc.free(sum_idx);
@@ -5056,19 +5071,6 @@ fn fastGroupAgg(
     for (ws[0..SH]) |w| if (w.err) |e| return e;
     var total: usize = 0;
     for (ws[0..SH]) |w| total += w.ng;
-    var min_cnt: u64 = 0;
-    if (sel_q.having) |h| {
-        if (h.* == .binary) {
-            const b = h.binary;
-            const is_gt = b.op == .gt;
-            const is_ge = b.op == .ge;
-            if ((is_gt or is_ge) and b.rhs.* == .int and b.rhs.int >= 0) {
-                if (b.lhs.* == .call and std.ascii.eqlIgnoreCase(b.lhs.call.name, "count")) {
-                    min_cnt = @intCast(b.rhs.int + (if (is_gt) @as(i64, 1) else 0));
-                }
-            }
-        }
-    }
     var keep_si: ?usize = null;
     var keep_desc = false;
     var keep_k: usize = 0;
