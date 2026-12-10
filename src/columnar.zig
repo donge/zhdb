@@ -203,12 +203,25 @@ pub const ChunkArena = struct {
     child: std.mem.Allocator,
     nodes: ?*Node = null,
     req: usize = 0,
+    mu: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pub const Node = struct {
         prev: ?*Node,
         len: usize,
     };
     pub fn init(child: std.mem.Allocator) ChunkArena {
         return .{ .child = child };
+    }
+    pub fn nodeCount(self: *const ChunkArena) usize {
+        return self.nodeProbe(std.math.maxInt(usize));
+    }
+    pub fn nodeProbe(self: *const ChunkArena, limit: usize) usize {
+        var n: usize = 0;
+        var it = self.nodes;
+        while (it) |nd| : (it = nd.prev) {
+            n += 1;
+            if (n >= limit) break;
+        }
+        return n;
     }
     pub fn allocator(self: *ChunkArena) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = a, .resize = r, .remap = m, .free = f } };
@@ -218,6 +231,8 @@ pub const ChunkArena = struct {
         const self: *ChunkArena = @ptrCast(@alignCast(ctx));
         const al = alignment.toByteUnits();
         const total = @sizeOf(Node) + len + al;
+        while (self.mu.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.mu.store(false, .release);
         self.req += len;
         const mem = self.child.alloc(u8, total) catch return null;
         const node: *Node = @ptrCast(@alignCast(mem.ptr));
@@ -322,7 +337,14 @@ byrank = ord; } } self.enc[ci] = .{ .ids = dl.ids[0..nrows], .first = first, .ra
 if (dl.offs.len > offs.len) { if (a.alloc(u32, offs.len)) |sh| { @memcpy(sh, offs); if (dl.offs.len > 0) self.heap.free(dl.offs.ptr[0..dl.offs.len]); offs = sh; } else |_| {} } var bytes: []u8 = dl.bytes[0..dl.used];
 if (dl.bytes.len > bytes.len + 65536) { if (self.heap.remap(dl.bytes[0..dl.bytes.len], bytes.len)) |nb| bytes = nb; } self.data[ci] = .{ .strs = .{ .offsets = offs, .bytes = bytes,
 .dict_ids = dl.ids[0..nrows], } }; dl.deinit(); dlp.* = null; } } pub fn finalizeLoad(self: *Table) !void { try self.finishDictLoad(); self.compactStrings(); const a = self.arena.allocator();
-for (self.cols, 0..) |c, ci| { if (c.kind == .int) try self.computeStats(a, ci); } try self.buildEncodings(a); self.dictEncodeStrings(); if (self.row_cap > self.nrows) { for (self.data) |*d| switch (d.*) {
+{
+        const SCtx = struct { t: *Table, a: std.mem.Allocator };
+        try parColumns(SCtx{ .t = self, .a = a }, struct {
+            fn run(c: SCtx, ci: usize) anyerror!void {
+                try c.t.computeStats(c.a, ci);
+            }
+        }.run);
+    } try self.buildEncodings(a); self.dictEncodeStrings(); if (self.row_cap > self.nrows) { for (self.data) |*d| switch (d.*) {
 .ints => |x| d.* = .{ .ints = x[0..self.nrows] }, .ints8 => |x| d.* = .{ .ints8 = x[0..self.nrows] }, .ints16 => |x| d.* = .{ .ints16 = x[0..self.nrows] }, .ints32 => |x| d.* = .{ .ints32 = x[0..self.nrows] },
 .floats => |x| d.* = .{ .floats = x[0..self.nrows] }, else => {}, }; self.row_cap = self.nrows; } } pub fn dictEncodeStrings(self: *Table) void { const a = self.arena.allocator();
 for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (ci >= self.enc.len) continue; const e = self.enc[ci] orelse continue; const sd = &self.data[ci].strs; if (sd.dict_ids.len != 0 or sd.row_ref != null) continue;
@@ -367,9 +389,13 @@ if (maybe == null and ci < vals.len and vals[ci] == .null) { const words = (self
 } } for (0..self.cols.len) |ci| { if (ci >= self.stats.len) continue; if (self.stats[ci] == null) continue; if (!self.data[ci].isInt()) continue; const nb = (self.nrows + self.block_rows - 1) / self.block_rows;
 const st = self.stats[ci].?; if (st.len < nb) { const ns = a.alloc(BlockStat, nb) catch return false; @memcpy(ns[0..st.len], st); self.stats[ci] = ns; } self.refreshBlockStats(ci, ri);
 } for (self.keyidx, 0..) |maybe, ci| { const idx = maybe orelse continue; if (idx.tree) |*tr| { if (ci < vals.len and vals[ci] == .int) tr.insert(vals[ci].int, @intCast(ri)) catch return false;
-} } return true; } pub fn dropPatches(self: *Table) usize { var freed: usize = 0; for (self.data) |*slot| { switch (slot.*) { .strs => |*sd| { if (sd.patched_owner) |o| { if (sd.patched_cap > 0) {
-o.free(sd.patched.ptr[0..sd.patched_cap]); freed += sd.patched_cap; } } if (sd.bytes_owner) |o| { if (sd.bytes.len > 0) { o.free(sd.bytes.ptr[0..sd.bytes.len]); freed += sd.bytes.len;
-sd.bytes = &.{}; } sd.bytes_owner = null; } sd.patched = &.{}; sd.patched_cap = 0; sd.patched_owner = null; if (sd.refs_owner) |o| { if (sd.row_ref) |rr| o.free(rr); if (sd.row_len) |rl| o.free(rl);
+} } return true; } pub fn dropPatches(self: *Table) usize { var freed: usize = 0;
+    const tr = std.c.getenv("ZHDB_LOAD_TRACE") != null;
+    for (self.data, 0..) |*slot, dci| { switch (slot.*) { .strs => |*sd| {
+      if (tr) std.debug.print("[lt] patch ci={d} len={d} cap={d} owner={d} off_owner={d} dict={d}\n", .{ dci, sd.bytes.len, sd.bytes_cap, @intFromBool(sd.bytes_owner != null), @intFromBool(sd.offsets_owner != null), sd.dict_ids.len });
+      if (sd.patched_owner) |o| { if (sd.patched_cap > 0) {
+o.free(sd.patched.ptr[0..sd.patched_cap]); freed += sd.patched_cap; } } if (sd.bytes_owner) |o| { const blen = if (sd.bytes_cap > 0) sd.bytes_cap else sd.bytes.len; if (blen > 0) { o.free(sd.bytes.ptr[0..blen]); freed += blen;
+sd.bytes = &.{}; } sd.bytes_owner = null; sd.bytes_cap = 0; } sd.patched = &.{}; sd.patched_cap = 0; sd.patched_owner = null; if (sd.refs_owner) |o| { if (sd.row_ref) |rr| o.free(rr); if (sd.row_len) |rl| o.free(rl);
 sd.refs_owner = null; } sd.row_ref = null; sd.row_len = null; }, else => {}, } } return freed; } pub fn truncateRows(self: *Table, nrows: usize) void { if (nrows >= self.nrows) return; self.nrows = nrows;
 if (self.tomb) |tb| { var i = nrows; const words = (self.row_cap + 7) / 8; while (i < words * 8) : (i += 1) { if (i / 8 < tb.len) tb[i / 8] &= ~(@as(u8, 1) << @intCast(i % 8)); } }
 for (0..self.cols.len) |ci| { if (ci >= self.stats.len) continue; if (self.stats[ci] == null) continue; if (!self.data[ci].isInt()) continue; const nb = (self.nrows + self.block_rows - 1) / self.block_rows;
@@ -499,12 +525,14 @@ fn dataLen(self: *Table, ci: usize) usize {
     };
 }
 
-pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void { for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue;
-if (encSkipped(c.name)) continue;
-if (self.dataLen(ci) < self.nrows) continue;
-if (ci < self.dict_ndv.len and self.dict_ndv[ci] > 0 and (proj_mode or self.dict_ndv[ci] > @as(u32, @intCast(self.nrows / 4)))) continue;
-if (std.c.getenv("ZHDB_NO_INTENC") != null) continue; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
-for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) continue;
+pub fn buildIntEncoding(self: *Table, a: std.mem.Allocator, ci: usize) !void {
+    const c = self.cols[ci];
+    if (c.kind != .int) return;
+if (encSkipped(c.name)) return;
+if (self.dataLen(ci) < self.nrows) return;
+if (ci < self.dict_ndv.len and self.dict_ndv[ci] > 0 and (proj_mode or self.dict_ndv[ci] > @as(u32, @intCast(self.nrows / 4)))) return;
+if (std.c.getenv("ZHDB_NO_INTENC") != null) return; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
+for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) return;
 } }
 if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)) {
     var uniq = std.AutoHashMap(i64, void).init(self.heap);
@@ -517,13 +545,57 @@ if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)
         uniq.put(self.data[ci].intAt(si), {}) catch break;
         taken += 1;
     }
-    if (taken > 1000 and uniq.count() * 100 > taken * 98) continue;
+    if (taken > 1000 and uniq.count() * 100 > taken * 98) return;
 }
 const limit: usize = @max(1024, self.nrows / 4); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } } const ids: []u32 = if (ok) try a.alloc(u32, self.nrows) else try a.alloc(u32, 0); if (ok) { for (0..self.nrows) |ri| { ids[ri] = map.get(self.data[ci].intAt(ri)).?; }
 const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
-for (ids, 0..) |id, ri| { if (has_nulls and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } self.enc[ci] = .{ .ids = ids, .first = first.items, .counts = counts }; } }
+for (ids, 0..) |id, ri| { if (has_nulls and self.isNull(ci, ri)) return; counts[@intCast(id)] += 1; } self.enc[ci] = .{ .ids = ids, .first = first.items, .counts = counts }; }
+}
+
+fn parColumns(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {
+    const CtxT = @TypeOf(ctx);
+    // Thread spawn only pays off on bulk loads; keep small tables sequential.
+    if (ctx.t.nrows < 200_000) {
+        for (0..ctx.t.cols.len) |ci| run(ctx, ci) catch return error.OutOfMemory;
+        return;
+    }
+    const T = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+    const S = struct {
+        ctx: CtxT,
+        next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        err: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn work(s: *@This()) void {
+            const n = s.ctx.t.cols.len;
+            while (true) {
+                const ci = s.next.fetchAdd(1, .monotonic);
+                if (ci >= n) return;
+                if (s.err.load(.monotonic)) return;
+                run(s.ctx, ci) catch {
+                    s.err.store(true, .monotonic);
+                    return;
+                };
+            }
+        }
+    };
+    var st = S{ .ctx = ctx };
+    var ths: [16]?std.Thread = undefined;
+    for (0..T) |i| {
+        ths[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, S.work, .{&st}) catch null;
+        if (ths[i] == null) S.work(&st);
+    }
+    for (0..T) |i| if (ths[i]) |th| th.join();
+    if (st.err.load(.monotonic)) return error.OutOfMemory;
+}
+
+pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void {
+    const ICtx = struct { t: *Table, a: std.mem.Allocator };
+    try parColumns(ICtx{ .t = self, .a = a }, struct {
+        fn run(c: ICtx, ci: usize) anyerror!void {
+            try c.t.buildIntEncoding(c.a, ci);
+        }
+    }.run);
 for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len < self.nrows and strs0.offsets.len < self.nrows + 1) continue; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 64 * 1024 * 1024) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
 var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); for (0..self.nrows) |ri| { const gop = try map.getOrPut(strs.at(ri)); if (!gop.found_existing) { gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
@@ -1942,7 +2014,25 @@ pub fn widenIntColumn(self: *Table, a: std.mem.Allocator, ci: usize) bool {
 if (self.data[ci].i64Slice() != null) return true; const n = self.nrows; const out = a.alloc(i64, n) catch return false; for (0..n) |i| out[i] = self.data[ci].intAt(i); self.data[ci] = .{ .ints = out };
 return true; } pub fn intsView(self: *const Table, alloc: std.mem.Allocator, ci: usize) ![]const i64 { if (self.data[ci].i64Slice()) |a| return a; const n = self.nrows; const out = try alloc.alloc(i64, n);
 for (0..n) |i| out[i] = self.data[ci].intAt(i); return out; } pub inline fn keyAt(self: *Table, ci: usize, ri: usize) i64 { if (self.enc[ci]) |e| return e.ids[ri]; return self.data[ci].intAt(ri);
-} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = gpa; for (self.like_cache.items) |e| { self.heap.free(e.lit); self.heap.free(e.rows); } self.like_cache.deinit(self.heap); if (self.col_sum.len > 0) { self.heap.free(self.col_sum); self.heap.free(self.col_sum_ready); } if (self.grp_len_cache) |c| { c.map.deinit(); self.heap.destroy(c); } _ = self.dropPatches(); self.arena.deinit(); self.heap.destroy(self); } pub fn find(self: *const Table, name: []const u8) ?usize {
+} pub fn destroy(self: *Table, gpa: std.mem.Allocator) void { _ = gpa;
+    const tr = std.c.getenv("ZHDB_LOAD_TRACE") != null;
+    if (tr) std.debug.print("[lt] destroy-like rows={d} cols={d} like={d} colsum={d} grp={d}\n", .{ self.nrows, self.cols.len, self.like_cache.items.len, self.col_sum.len, @intFromBool(self.grp_len_cache != null) });
+    for (self.like_cache.items) |e| { self.heap.free(e.lit); self.heap.free(e.rows); }
+    if (tr) std.debug.print("[lt] destroy-like-items\n", .{});
+    self.like_cache.deinit(self.heap);
+    if (tr) std.debug.print("[lt] destroy-like-map\n", .{});
+    if (self.col_sum.len > 0) { self.heap.free(self.col_sum); self.heap.free(self.col_sum_ready); }
+    if (tr) std.debug.print("[lt] destroy-colsum\n", .{});
+    if (self.grp_len_cache) |c| { c.map.deinit(); self.heap.destroy(c); }
+    if (tr) std.debug.print("[lt] destroy-grp\n", .{});
+    if (tr) std.debug.print("[lt] destroy-patches head={*} req={d}MB probe={d}\n", .{ self.arena.nodes, self.arena.req / (1 << 20), self.arena.nodeProbe(1 << 16) });
+    _ = self.dropPatches();
+    if (tr) std.debug.print("[lt] destroy-arena\n", .{});
+    self.arena.deinit();
+    if (tr) std.debug.print("[lt] destroy-heap\n", .{});
+    self.heap.destroy(self);
+    if (tr) std.debug.print("[lt] destroy-done\n", .{});
+} pub fn find(self: *const Table, name: []const u8) ?usize {
 for (self.cols, 0..) |c, i| { if (std.ascii.eqlIgnoreCase(c.name, name)) return i; if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| { if (std.ascii.eqlIgnoreCase(c.name, name[dot + 1 ..])) return i;
 } } return null; } }; fn asInt(v: Value) i64 { return switch (v) { .int => |x| x, .uint => |x| if (x > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(x), .float => |f| @intFromFloat(f),
 .boolean => |b| @intFromBool(b), .text => |s| std.fmt.parseInt(i64, s, 10) catch 0, .null => 0, }; } fn asFloat(v: Value) f64 { return switch (v) { .float => |f| f, .int => |x| @floatFromInt(x),

@@ -590,6 +590,10 @@ pub fn deinit(self: *Engine) void {
     var sit = self.shadowed_tables.valueIterator();
     while (sit.next()) |t| t.*.destroy(self.gpa);
     self.shadowed_tables.deinit();
+    if (std.c.getenv("ZHDB_LOAD_TRACE") != null) {
+        var kit = self.columnar.iterator();
+        while (kit.next()) |e| std.debug.print("[lt] colmap key={s} rows={d}\n", .{ e.key_ptr.*, e.value_ptr.*.nrows });
+    }
     var cit = self.columnar.valueIterator();
     while (cit.next()) |t| {
         t.*.destroy(self.gpa);

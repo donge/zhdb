@@ -50,7 +50,11 @@ pub fn main(init: std.process.Init) !void {
     defer if (serve_mm) |m| m.deinit();
     var engine = engine_mod.Engine.init(if (std.c.getenv("ZHDB_SMP_ENGINE") != null) gpa else engine_gpa);
     engine.io = io;
-    defer engine.deinit();
+    defer {
+        ltrace(io, "engine-deinit-start");
+        engine.deinit();
+        ltrace(io, "engine-deinit-done");
+    }
     if (std.mem.eql(u8, cmd, "serve")) {
         var port: u16 = 5432;
         var load_path: ?[]const u8 = null;
@@ -441,7 +445,9 @@ pub fn main(init: std.process.Init) !void {
             }
             if (std.c.getenv("ZHDB_BENCH_DROP_ROWS") != null) engine.dropRowsForBench("hits");
         }
+        ltrace(io, "bench-start");
         try benchFile(&engine, io, gpa, path.?, repeat);
+        ltrace(io, "bench-done");
     } else if (std.mem.eql(u8, cmd, "stat")) {
         const path = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
@@ -1090,6 +1096,7 @@ pub fn main(init: std.process.Init) !void {
     } else {
         try stdout.writeStreamingAll(io, usage);
     }
+    ltrace(io, "main-end");
 }
 fn runScript(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, src: []const u8, force_json: bool, out: *std.ArrayList(u8)) !bool {
     const stmts = try sql.splitStatements(gpa, src);
@@ -1253,6 +1260,17 @@ fn parseSchemaDefs(a: std.mem.Allocator, line: []const u8) ![]engine_mod.ColumnD
         });
     }
     return list.toOwnedSlice(a);
+}
+fn arenaTrace(ct: *engine_mod.columnar.Table, tag: []const u8) void {
+    if (std.c.getenv("ZHDB_LOAD_TRACE") == null) return;
+    const A = engine_mod.columnar.ChunkArena;
+    const ar: *const A = &ct.arena;
+    std.debug.print("[lt] arena {s} head={?*} req={d}MB probe={d} nrows={d}\n", .{ tag, ar.nodes, ar.req / (1 << 20), ar.nodeProbe(1 << 16), ct.nrows });
+}
+fn ltrace(io: std.Io, tag: []const u8) void {
+    if (std.c.getenv("ZHDB_LOAD_TRACE") == null) return;
+    const ns: u64 = @intCast(std.Io.Clock.now(.real, io).nanoseconds);
+    std.debug.print("[lt] {s} t={d}\n", .{ tag, ns / 1_000_000 });
 }
 fn rssNow() usize {
     const ru = std.posix.getrusage(std.posix.rusage.SELF);
@@ -2804,6 +2822,33 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         if (rows == 0) return error.BadHeader;
         avg_row = @max((pos - hdr_end) / rows, 32);
     }
+    // The head of the file is not representative (SearchPhrase density
+    // changes), so estimate the global row length from 32 spread windows.
+    {
+        const total = size - hdr_end;
+        const win: usize = 4 << 20;
+        const nsamp: usize = 32;
+        var bytes_seen: usize = 0;
+        var nls: usize = 0;
+        var mbuf: [1 << 20]u8 = undefined;
+        var k: usize = 0;
+        while (k < nsamp) : (k += 1) {
+            const off = hdr_end + total * k / nsamp;
+            const end = @min(off + win, size);
+            var p2 = off;
+            while (p2 < end) {
+                const want = @min(mbuf.len, end - p2);
+                const got = try file.readPositionalAll(io, mbuf[0..want], p2);
+                if (got == 0) break;
+                p2 += got;
+                bytes_seen += got;
+                for (mbuf[0..got]) |b| {
+                    if (b == '\n') nls += 1;
+                }
+            }
+        }
+        if (nls > 0) avg_row = @max(bytes_seen / nls, 32);
+    }
     const widths = try gpa.alloc(u8, ncols);
     defer gpa.free(widths);
     const wmin = try gpa.alloc(i64, ncols);
@@ -2834,7 +2879,17 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
             wmin[ci] = std.math.minInt(i64);
             wmax[ci] = std.math.maxInt(i64);
         }
+        // The 64 MB head sample can miss rare wide values (100M CounterID hits
+        // 245438 outside the sampled window). Floor staging at i32 so the
+        // single pass cannot overflow; exact per-column ranges are applied to
+        // the final table after the parse, so this costs only transient memory.
+        if (widths[ci] < 3 and std.c.getenv("ZHDB_OP2_NO_I32FLOOR") == null) {
+            widths[ci] = 3;
+            wmin[ci] = std.math.minInt(i32);
+            wmax[ci] = std.math.maxInt(i32);
+        }
     }
+    ltrace(io, "op2-sampled");
     const t_parse0 = std.Io.Clock.now(.awake, io).nanoseconds;
     const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
     const approx = if (size > hdr_end) (size - hdr_end) / T else 0;
@@ -2879,13 +2934,62 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         imax: []i64,
         rows_est: usize,
         rows: usize = 0,
+        bad_col: i32 = -1,
         err: ?anyerror = null,
         fn run(self: *@This()) void {
             self.runInner() catch |e| {
                 self.err = e;
             };
         }
+        fn growRows(self: *@This()) !void {
+            self.rows_est = self.rows_est * 13 / 10 + 65536;
+            for (0..self.ncols) |ci| {
+                switch (self.bufs[ci]) {
+                    .i8 => |old| self.bufs[ci] = .{ .i8 = try self.gpa.realloc(old, self.rows_est + 1) },
+                    .i16 => |old| self.bufs[ci] = .{ .i16 = try self.gpa.realloc(old, self.rows_est + 1) },
+                    .i32 => |old| self.bufs[ci] = .{ .i32 = try self.gpa.realloc(old, self.rows_est + 1) },
+                    .i64 => |old| self.bufs[ci] = .{ .i64 = try self.gpa.realloc(old, self.rows_est + 1) },
+                    .ids => |old| self.bufs[ci] = .{ .ids = try self.gpa.realloc(old, self.rows_est + 1) },
+                }
+            }
+        }
+        fn widenBad(self: *@This()) !void {
+            const ci: usize = @intCast(self.bad_col);
+            if (ci >= self.ncols) return error.BadColumn;
+            switch (self.bufs[ci]) {
+                .i8 => |old| {
+                    if (old.len > 0) self.gpa.free(old);
+                    self.bufs[ci] = .{ .i64 = try self.gpa.alloc(i64, self.rows_est + 1) };
+                },
+                .i16 => |old| {
+                    if (old.len > 0) self.gpa.free(old);
+                    self.bufs[ci] = .{ .i64 = try self.gpa.alloc(i64, self.rows_est + 1) };
+                },
+                .i32 => |old| {
+                    if (old.len > 0) self.gpa.free(old);
+                    self.bufs[ci] = .{ .i64 = try self.gpa.alloc(i64, self.rows_est + 1) };
+                },
+                .i64, .ids => return error.Overflow,
+            }
+        }
         fn runInner(self: *@This()) !void {
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                self.runOnce() catch |e| {
+                    if (e == error.OverflowRows and attempt < 8) {
+                        try self.growRows();
+                        continue;
+                    }
+                    if (e == error.Overflow and attempt < 10) {
+                        try self.widenBad();
+                        continue;
+                    }
+                    return e;
+                };
+                return;
+            }
+        }
+        fn runOnce(self: *@This()) !void {
             var col: usize = 0;
             var last: usize = 0;
             var carry: [4096]u8 = undefined;
@@ -2914,7 +3018,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
                         try self.doField(col, chunk[last..p], carry[0..cn], ri);
                         if (is_nl) {
                             ri += 1;
-                            if (ri > self.rows_est) return error.OverflowRows;
+                            if (ri > self.rows_est) try self.growRows();
                             col = 0;
                         } else col += 1;
                         cn = 0;
@@ -2928,7 +3032,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
                         try self.doField(col, chunk[last..i], carry[0..cn], ri);
                         if (is_nl) {
                             ri += 1;
-                            if (ri > self.rows_est) return error.OverflowRows;
+                            if (ri > self.rows_est) try self.growRows();
                             col = 0;
                         } else col += 1;
                         cn = 0;
@@ -2944,7 +3048,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
             if (cn > 0) {
                 try self.doField(col, "", carry[0..cn], ri);
                 ri += 1;
-                if (ri > self.rows_est) return error.OverflowRows;
+                if (ri > self.rows_est) try self.growRows();
             }
             self.rows = ri;
         }
@@ -2960,15 +3064,24 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
                     const v: i64 = if (self.kinds[col] == .float) @intFromFloat(std.fmt.parseFloat(f64, bytes) catch 0) else parseIntFast(bytes);
                     switch (b) {
                         .i8 => |a| {
-                            if (v < std.math.minInt(i8) or v > std.math.maxInt(i8)) return error.Overflow;
+                            if (v < std.math.minInt(i8) or v > std.math.maxInt(i8)) {
+                                self.bad_col = @intCast(col);
+                                return error.Overflow;
+                            }
                             a[ri] = @intCast(v);
                         },
                         .i16 => |a| {
-                            if (v < std.math.minInt(i16) or v > std.math.maxInt(i16)) return error.Overflow;
+                            if (v < std.math.minInt(i16) or v > std.math.maxInt(i16)) {
+                                self.bad_col = @intCast(col);
+                                return error.Overflow;
+                            }
                             a[ri] = @intCast(v);
                         },
                         .i32 => |a| {
-                            if (v < std.math.minInt(i32) or v > std.math.maxInt(i32)) return error.Overflow;
+                            if (v < std.math.minInt(i32) or v > std.math.maxInt(i32)) {
+                                self.bad_col = @intCast(col);
+                                return error.Overflow;
+                            }
                             a[ri] = @intCast(v);
                         },
                         .i64 => |a| a[ri] = v,
@@ -2997,7 +3110,10 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
     defer gpa.free(ths);
     for (0..T) |i| {
         const shard_bytes = bounds[i + 1] - bounds[i];
-        const rows_est = shard_bytes / avg_row * 13 / 10 + 4096;
+        // Per-shard density: row length varies by region (early ClickBench rows
+        // carry long SearchPhrase values), so a global average mis-sizes shards
+        // and forces a full shard re-read on overflow.
+        const rows_est = shard_bytes / avg_row + 4096;
         const bufs = try gpa.alloc(Buf, ncols);
         for (0..ncols) |ci| {
             bufs[ci] = .{ .ids = &.{} };
@@ -3018,7 +3134,12 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         if (ths[i] == null) W.run(&ws[i]);
     }
     for (0..T) |i| if (ths[i]) |th| th.join();
-    if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] parse {d:.2} s\n", .{@as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t_parse0)) / 1e9});
+    if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) {
+        std.debug.print("[op2] parse {d:.2} s\n", .{@as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t_parse0)) / 1e9});
+        var est_sum: usize = 0;
+        for (ws) |*w| est_sum += w.rows_est;
+        std.debug.print("[op2] avg_row={d} rows_est_total={d}\n", .{ avg_row, est_sum });
+    }
     var rows: usize = 0;
     for (ws) |*w| {
         if (w.err) |e| {
@@ -3034,39 +3155,79 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
                 gpa.free(w2.imin);
                 gpa.free(w2.imax);
             }
+            for (strs) |ms| {
+                if (ms) |sh| {
+                    sh.deinit(gpa);
+                    gpa.destroy(sh);
+                }
+            }
             return e;
         }
         rows += w.rows;
     }
-    const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, rows + 1, null, isint, wmin, wmax);
+    // Exact ranges measured by the workers: build the flat table at its final
+    // narrow width so the merge never holds a wide copy.
+    const gmin = try gpa.alloc(i64, ncols);
+    defer gpa.free(gmin);
+    const gmax = try gpa.alloc(i64, ncols);
+    defer gpa.free(gmax);
+    for (0..ncols) |ci| {
+        var lo: i64 = std.math.maxInt(i64);
+        var hi: i64 = std.math.minInt(i64);
+        for (ws) |*w| {
+            lo = @min(lo, w.imin[ci]);
+            hi = @max(hi, w.imax[ci]);
+        }
+        gmin[ci] = lo;
+        gmax[ci] = hi;
+    }
+    const t_merge0 = std.Io.Clock.now(.awake, io).nanoseconds;
+    const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, rows + 1, null, isint, gmin, gmax);
     ct.nrows = rows;
     ct.row_cap = rows + 1;
-    var off: usize = 0;
-    for (ws) |*w| {
-        for (0..ncols) |ci| {
-            if (cols[ci].kind == .str) continue;
+    for (0..ncols) |ci| {
+        if (cols[ci].kind == .str) continue;
+        var off: usize = 0;
+        for (ws) |*w| {
+            const n = w.rows;
+            // Destination drives the write: buildEmpty already picked the final
+            // narrow width from the exact column range, while staging is i32/i64.
+            switch (ct.data[ci]) {
+                .ints8 => |dst| switch (w.bufs[ci]) {
+                    .i32 => |src| { for (0..n) |k| dst[off + k] = @intCast(src[k]); },
+                    .i64 => |src| { for (0..n) |k| dst[off + k] = @intCast(src[k]); },
+                    else => {},
+                },
+                .ints16 => |dst| switch (w.bufs[ci]) {
+                    .i32 => |src| { for (0..n) |k| dst[off + k] = @intCast(src[k]); },
+                    .i64 => |src| { for (0..n) |k| dst[off + k] = @intCast(src[k]); },
+                    else => {},
+                },
+                .ints32 => |dst| switch (w.bufs[ci]) {
+                    .i32 => |src| @memcpy(dst[off .. off + n], src[0..n]),
+                    .i64 => |src| { for (0..n) |k| dst[off + k] = @intCast(src[k]); },
+                    else => {},
+                },
+                .ints => |dst| switch (w.bufs[ci]) {
+                    .i64 => |src| @memcpy(dst[off .. off + n], src[0..n]),
+                    .i32 => |src| { for (0..n) |k| dst[off + k] = src[k]; },
+                    else => {},
+                },
+                else => {},
+            }
+            // Release this part of the wide staging right away.
             switch (w.bufs[ci]) {
-                .i8 => |src| {
-                    const dst = ct.data[ci].ints8;
-                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
-                },
-                .i16 => |src| {
-                    const dst = ct.data[ci].ints16;
-                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
-                },
-                .i32 => |src| {
-                    const dst = ct.data[ci].ints32;
-                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
-                },
-                .i64 => |src| {
-                    const dst = ct.data[ci].ints;
-                    @memcpy(dst[off .. off + w.rows], src[0..w.rows]);
-                },
+                .i8 => |src| if (src.len > 0) gpa.free(src),
+                .i16 => |src| if (src.len > 0) gpa.free(src),
+                .i32 => |src| if (src.len > 0) gpa.free(src),
+                .i64 => |src| if (src.len > 0) gpa.free(src),
                 .ids => {},
             }
+            w.bufs[ci] = .{ .ids = &.{} };
+            off += n;
         }
-        off += w.rows;
     }
+    if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] merge ints {d:.2} s\n", .{@as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t_merge0)) / 1e9});
     for (0..ncols) |ci| {
         if (cols[ci].kind != .str) continue;
         const sh = strs[ci] orelse continue;
@@ -3076,6 +3237,8 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
             const src = w.bufs[ci].ids;
             @memcpy(ids_all[oi .. oi + w.rows], src[0..w.rows]);
             oi += w.rows;
+            if (src.len > 0) gpa.free(src);
+            w.bufs[ci] = .{ .ids = &.{} };
         }
         const f = try sh.finish(gpa, ct.arena.allocator(), rows, ids_all);
         ct.data[ci] = .{ .strs = .{ .offsets = f.offsets, .bytes = f.bytes, .dict_ids = ids_all, .bytes_owner = gpa, .bytes_cap = f.cap } };
@@ -3095,11 +3258,15 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
     }
     if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] merge done\n", .{});
     const tf0 = std.Io.Clock.now(.awake, io).nanoseconds;
+    arenaTrace(ct, "pre-finalize");
     try ct.finalizeLoad();
+    arenaTrace(ct, "post-finalize");
     const tf1 = std.Io.Clock.now(.awake, io).nanoseconds;
     if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] finalize {d:.2} s\n", .{@as(f64, @floatFromInt(tf1 - tf0)) / 1e9});
     try ct.narrowIntColumns();
+    arenaTrace(ct, "post-narrow");
     try engine.installColumnarForLoad("hits", ct);
+    arenaTrace(ct, "post-install");
     if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] install done\n", .{});
 }
 
@@ -3130,8 +3297,10 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
         cap = std.fmt.parseInt(usize, std.mem.span(v), 10) catch cap;
     }
     logRss(io, "load-start");
+    ltrace(io, "load-schema");
     if (std.c.getenv("ZHDB_NO_ONEPASS2") == null) {
         if (loadFileColumnarOnePass2(engine, io, gpa, path, defs)) |_| {
+            ltrace(io, "op2-returned");
             return;
         } else |e| {
             std.debug.print("onepass2 failed: {s}; falling back to two-pass\n", .{@errorName(e)});
