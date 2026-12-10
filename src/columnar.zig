@@ -1881,7 +1881,7 @@ const off = std.mem.readInt(u32, blk[i * 4 ..][0..4], .little); offsets[r + i] =
                     .strs => |sd| std.debug.print("[alloc] col{d} {s} req={d}MB bytes={d}MB offs={d}MB ids={d}MB", .{ ci, t.cols[ci].name, t.arena.req >> 20, sd.bytes.len >> 20, (sd.offsets.len * 4) >> 20, (sd.dict_ids.len * 4) >> 20 }),
                     else => std.debug.print("[alloc] col{d} {s} req={d}MB", .{ ci, t.cols[ci].name, t.arena.req >> 20 }),
                 }
-            } } dropper.to(bytes.len); t.heap = gpa; t.scratch = &.{}; t.scratch_used = 0; try t.buildEncodings(a); if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[alloc] after-enc req={d}MB", .{t.arena.req >> 20}); if (version >= 7) { if (pos >= bytes.len) return error.BadSnapshot; const has_tomb = bytes[pos] != 0; pos += 1;
+            } } dropper.to(bytes.len); t.heap = gpa; t.scratch = &.{}; t.scratch_used = 0; try t.buildEncodings(a); precomputeNearUnique(t); if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[alloc] after-enc req={d}MB", .{t.arena.req >> 20}); if (version >= 7) { if (pos >= bytes.len) return error.BadSnapshot; const has_tomb = bytes[pos] != 0; pos += 1;
 if (has_tomb) { if (pos + 4 > bytes.len) return error.BadSnapshot; const words: usize = @intCast(std.mem.readInt(u32, bytes[pos..][0..4], .little)); pos += 4; if (pos + words > bytes.len) return error.BadSnapshot;
 const bits = try a.alloc(u8, words); @memcpy(bits, bytes[pos .. pos + words]); pos += words; t.tomb = bits; } } if (version >= 6) { if (pos + 4 > bytes.len) return error.BadSnapshot;
 const nidx = std.mem.readInt(u32, bytes[pos..][0..4], .little); pos += 4; if (nidx > 0) { t.keyidx = try a.alloc(?*KeyIndex, ncols); @memset(t.keyidx, null); var k: usize = 0; while (k < nidx) : (k += 1) {
@@ -2032,8 +2032,19 @@ fn orderIsCount(sel: *const sql.Select, e: *sql.Expr) bool {
     return false;
 }
 
+fn precomputeNearUnique(self: *Table) void {
+    if (self.nrows <= 20_000_000) return;
+    for (self.cols, 0..) |c, ci| {
+        if (c.kind != .int) continue;
+        if (self.dataLen(ci) < self.nrows) continue;
+        if (self.valid.len > ci and self.valid[ci] != null) continue;
+        if (ci < self.dict_ndv.len and self.dict_ndv[ci] != 0) continue;
+        _ = nearUniqueRows(self, ci);
+    }
+}
+
 fn nearUniqueRows(t: *Table, ci: usize) []const u32 {
-    if (std.c.getenv("ZHDB_NEAR") == null) return &.{};
+    if (t.nrows <= 20_000_000) return &.{};
     if (t.near_ci == ci and t.near_state != 0) return t.near_rows;
     if (ci >= t.data.len or !t.data[ci].isInt()) return &.{};
     if (t.valid.len > ci and t.valid[ci] != null) return &.{};
