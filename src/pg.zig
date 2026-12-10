@@ -158,7 +158,8 @@ fn handleConnection(server: *Server, io: std.Io, stream: std.Io.net.Stream) void
     defer stream.close(io);
     var out = Out{ .io = io, .stream = stream };
     out.init(io, stream);
-    var conn = Conn{ .stream = stream, .io = io };
+    var conn = Conn{ .stream = stream, .io = io, .qarena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
+    defer conn.qarena.deinit();
     handleSession(server, io, std.heap.page_allocator, &conn, &out) catch |e| {
         std.debug.print("session ended: {s}\n", .{@errorName(e)});
     };
@@ -173,6 +174,7 @@ const Conn = struct {
     pos: usize = 0,
     len: usize = 0,
     txn: engine_mod.TxnCtx = .{},
+    qarena: std.heap.ArenaAllocator = undefined,
     last_error: bool = false,
     aborted_txn: bool = false,
     txn_recovered: bool = false,
@@ -1287,9 +1289,8 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             try writeCommandComplete(writer, "SHOW");
             continue;
         }
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
+        _ = conn.qarena.reset(.retain_capacity);
+        const a = conn.qarena.allocator();
         if (sql.numericError(text)) |ne| {
             const em = sql.numericErrMessage(alloc, ne) catch "numeric literal error";
             try sendError(alloc, writer, "42601", em);

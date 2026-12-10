@@ -3500,74 +3500,53 @@ fn groupedDistinctFast(
         rows: []const u32,
         out: []u64,
         alloc: std.mem.Allocator,
+        const Slot = extern struct {
+            key: u64,
+            gid1: u32,
+            pad: u32,
+            const empty: Slot = .{ .key = 0, .gid1 = 0, .pad = 0 };
+        };
         fn run(d: *@This()) void {
             const m = d.rows.len;
             if (m == 0) return;
             var cap: usize = 1024;
-            while (cap < 16 and cap < m * 2 + 16) cap <<= 1;
-            var keys = d.alloc.alloc(u64, cap) catch return;
-            defer d.alloc.free(keys);
-            var gids = d.alloc.alloc(u32, cap) catch return;
-            defer d.alloc.free(gids);
-            var occ = d.alloc.alloc(u64, cap / 64) catch return;
-            defer d.alloc.free(occ);
-            @memset(keys, 0);
-            @memset(occ, 0);
+            var slots = d.alloc.alloc(Slot, cap) catch return;
+            defer d.alloc.free(slots);
+            @memset(slots, Slot.empty);
             var mask = cap - 1;
             var count: usize = 0;
+            const dat = d.t.data[d.dcol];
+            const i64v: ?[]const i64 = if (dat == .ints) dat.ints else null;
             for (d.rows) |ri| {
-                if ((count + 1) * 2 >= cap) {
+                if ((count + 1) * 4 >= cap * 3) {
                     const ncap = cap * 2;
-                    const nk = d.alloc.alloc(u64, ncap) catch break;
-                    const ng2 = d.alloc.alloc(u32, ncap) catch {
-                        d.alloc.free(nk);
-                        break;
-                    };
-                    const no = d.alloc.alloc(u64, ncap / 64) catch {
-                        d.alloc.free(nk);
-                        d.alloc.free(ng2);
-                        break;
-                    };
-                    @memset(nk, 0);
-                    @memset(no, 0);
+                    const ns = d.alloc.alloc(Slot, ncap) catch break;
+                    @memset(ns, Slot.empty);
                     const nmask = ncap - 1;
-                    var si: usize = 0;
-                    while (si < cap) : (si += 1) {
-                        if (occ[si >> 6] & (@as(u64, 1) << @intCast(si & 63)) == 0) continue;
-                        const kb = keys[si];
-                        const gg = gids[si];
-                        var idx: usize = @intCast(fibHash(32, @as(i64, @bitCast(kb))) & nmask);
-                        while (no[idx >> 6] & (@as(u64, 1) << @intCast(idx & 63)) != 0) idx = (idx + 1) & nmask;
-                        no[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
-                        nk[idx] = kb;
-                        ng2[idx] = gg;
+                    for (slots) |e| {
+                        if (e.gid1 == 0) continue;
+                        var idx: usize = @intCast(fibHash(32, @as(i64, @bitCast(e.key))) & nmask);
+                        while (ns[idx].gid1 != 0) idx = (idx + 1) & nmask;
+                        ns[idx] = e;
                     }
-                    d.alloc.free(keys);
-                    d.alloc.free(gids);
-                    d.alloc.free(occ);
-                    keys = nk;
-                    gids = ng2;
-                    occ = no;
+                    d.alloc.free(slots);
+                    slots = ns;
                     cap = ncap;
                     mask = nmask;
                 }
-                const agg = d.t.data[d.dcol];
-                const v = agg.intAt(ri);
+                const v = if (i64v) |a| a[ri] else dat.intAt(ri);
                 const gid: u32 = if (d.two) @intCast(@as(usize, d.src0.at(ri)) * d.ng1 + d.src1.at(ri)) else @intCast(d.src0.at(ri));
                 const bits: u64 = @bitCast(v);
                 var idx: usize = @intCast(fibHash(32, v) & mask);
                 while (true) {
-                    const w = idx >> 6;
-                    const bit = @as(u64, 1) << @intCast(idx & 63);
-                    if (occ[w] & bit == 0) {
-                        occ[w] |= bit;
-                        keys[idx] = bits;
-                        gids[idx] = gid;
+                    const e = slots[idx];
+                    if (e.gid1 == 0) {
+                        slots[idx] = .{ .key = bits, .gid1 = gid + 1, .pad = 0 };
                         d.out[gid] += 1;
                         count += 1;
                         break;
                     }
-                    if (keys[idx] == bits and gids[idx] == gid) break;
+                    if (e.key == bits and e.gid1 == gid + 1) break;
                     idx = (idx + 1) & mask;
                 }
             }
@@ -4108,7 +4087,7 @@ const FastAggShard = struct {
         const mask = cap - 1;
         var ng: usize = 0;
         var ridx0: usize = 0;
-        const batching = w.kc >= 2 and std.c.getenv("ZHDB_NO_BATCH") == null;
+        const batching = w.kc >= 1 and std.c.getenv("ZHDB_NO_BATCH") == null;
         while (ridx0 < m) {
             const nb: usize = if (batching) @min(@as(usize, 32), m - ridx0) else 1;
             var hb: [32]u64 = undefined;

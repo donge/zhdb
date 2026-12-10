@@ -1272,6 +1272,14 @@ fn ltrace(io: std.Io, tag: []const u8) void {
     const ns: u64 = @intCast(std.Io.Clock.now(.real, io).nanoseconds);
     std.debug.print("[lt] {s} t={d}\n", .{ tag, ns / 1_000_000 });
 }
+fn cpuUs() u64 {
+    if (comptime builtin.os.tag != .linux) return 0;
+    const ru = std.posix.getrusage(std.posix.rusage.SELF);
+    const u: i64 = @as(i64, ru.utime.sec) * 1_000_000 + ru.utime.usec;
+    const k: i64 = @as(i64, ru.stime.sec) * 1_000_000 + ru.stime.usec;
+    const t = u + k;
+    return if (t > 0) @intCast(t) else 0;
+}
 fn rssNow() usize {
     const ru = std.posix.getrusage(std.posix.rusage.SELF);
     return @intCast(@max(ru.maxrss, 0));
@@ -5479,9 +5487,11 @@ fn benchProjected(
         var best: f64 = std.math.inf(f64);
         var rows: usize = 0;
         var attempt: usize = 0;
+        const qtime = std.c.getenv("ZHDB_QTIME") != null;
         while (attempt < repeat) : (attempt += 1) {
             _ = qarena.reset(.retain_capacity);
             const ba = qarena.allocator();
+            const cpu0 = if (qtime) cpuUs() else 0;
             const start = std.Io.Clock.now(.awake, io).nanoseconds;
             var p2 = sql.Parser.init(ba, q) catch continue;
             const st2 = p2.parseStatement() catch continue;
@@ -5493,6 +5503,14 @@ fn benchProjected(
             const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
             const ns: i64 = if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @intCast(raw_ns) else 0;
             const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+            if (qtime) {
+                const dcpu = cpuUs() -| cpu0;
+                std.debug.print("[cpu] q{d} wall={d:.2}ms cpu={d:.0}ms x={d:.2}\n", .{ idx, ms, @as(f64, @floatFromInt(dcpu)) / 1000.0, if (ms > 0) @as(f64, @floatFromInt(dcpu)) / 1000.0 / ms else 0 });
+            }
+            if (qtime) {
+                const dcpu = cpuUs() -| cpu0;
+                std.debug.print("[cpu] q{d} wall={d:.2}ms cpu={d:.0}ms x={d:.2}\n", .{ idx, ms, @as(f64, @floatFromInt(dcpu)) / 1000.0, if (ms > 0) @as(f64, @floatFromInt(dcpu)) / 1000.0 / ms else 0 });
+            }
             if (ms < best) best = ms;
             rows = res.rows.len;
             if (res.rows.len > 0) {
@@ -5532,9 +5550,11 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
         var rows: usize = 0;
         var attempt: usize = 0;
         var qarena = std.heap.ArenaAllocator.init(gpa);
+        const qtime = std.c.getenv("ZHDB_QTIME") != null;
         while (attempt < repeat) : (attempt += 1) {
             _ = qarena.reset(.retain_capacity);
             const a = qarena.allocator();
+            const cpu0 = if (qtime) cpuUs() else 0;
             const start = std.Io.Clock.now(.awake, io).nanoseconds;
             var parser = sql.Parser.init(a, q) catch continue;
             const stmt = parser.parseStatement() catch continue;
@@ -5546,6 +5566,10 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
             const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
             const ns: i64 = if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @intCast(raw_ns) else 0;
             const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+            if (qtime) {
+                const dcpu = cpuUs() -| cpu0;
+                std.debug.print("[cpu] q{d} wall={d:.2}ms cpu={d:.0}ms x={d:.2}\n", .{ idx, ms, @as(f64, @floatFromInt(dcpu)) / 1000.0, if (ms > 0) @as(f64, @floatFromInt(dcpu)) / 1000.0 / ms else 0 });
+            }
             if (ms < best) best = ms;
             rows = res.rows.len;
             if (res.rows.len > 0) {
