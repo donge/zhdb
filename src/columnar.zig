@@ -3517,7 +3517,18 @@ fn groupedDistinctFast(
             var count: usize = 0;
             const dat = d.t.data[d.dcol];
             const i64v: ?[]const i64 = if (dat == .ints) dat.ints else null;
+            const mrows = d.rows.len;
+            const lag: usize = 16;
+            var pos: usize = 0;
             for (d.rows) |ri| {
+                if (pos + lag < mrows) {
+                    const rp = d.rows[pos + lag];
+                    const vp = if (i64v) |a| a[rp] else dat.intAt(rp);
+                    const hp: u64 = fibHash(32, vp) & mask;
+                    @prefetch(&slots[@as(usize, @intCast(hp))], .{ .rw = .read, .locality = 3, .cache = .data });
+                    @prefetch(&slots[@as(usize, @intCast((hp + 1) & mask))], .{ .rw = .read, .locality = 3, .cache = .data });
+                }
+                pos += 1;
                 if ((count + 1) * 4 >= cap * 3) {
                     const ncap = cap * 2;
                     const ns = d.alloc.alloc(Slot, ncap) catch break;
@@ -4107,8 +4118,12 @@ const FastAggShard = struct {
                 } else {
                     hb[u] = fastKeyHash(w.keys, w.kc, ri0);
                 }
-                if (batching) @prefetch(&slots[hb[u] & mask], .{ .rw = .read, .locality = 3, .cache = .data });
+                if (batching) {
+                    @prefetch(&slots[hb[u] & mask], .{ .rw = .read, .locality = 3, .cache = .data });
+                    @prefetch(&slots[(hb[u] + 1) & mask], .{ .rw = .read, .locality = 3, .cache = .data });
+                }
             }
+            var gb: [32]u32 = undefined;
             for (0..nb) |u| {
             const ri: u32 = rib[u];
             const h: u64 = hb[u];
@@ -4160,6 +4175,17 @@ const FastAggShard = struct {
                     }
                 }
                 slot = (slot + 1) & mask;
+            }
+            gb[u] = @intCast(g);
+            }
+            for (0..nb) |u| {
+            const ri: u32 = rib[u];
+            const g: usize = gb[u];
+            if (u + 6 < nb) {
+                const gp: usize = gb[u + 6];
+                @prefetch(&rc[gp], .{ .rw = .read, .locality = 3, .cache = .data });
+                if (w.ns > 0) @prefetch(&rs[gp * w.ns], .{ .rw = .read, .locality = 3, .cache = .data });
+                if (w.nmm > 0) @prefetch(&mi[gp * w.nmm], .{ .rw = .read, .locality = 3, .cache = .data });
             }
             rc[g] += 1;
             for (w.specs, 0..) |sp, si| {
