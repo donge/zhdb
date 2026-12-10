@@ -4895,7 +4895,12 @@ fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path
     const a = arena.allocator();
     const header = (rd.takeDelimiterInclusive('\n') catch return error.BadHeader);
     const schema_line = if (std.mem.startsWith(u8, header, "#schema:")) header["#schema:".len..] else return error.BadHeader;
-    const defs = try parseSchemaDefs(a, schema_line);
+    const defs0 = try parseSchemaDefs(a, schema_line);
+    const defs = try a.alloc(engine_mod.ColumnDef, defs0.len);
+    @memcpy(defs, defs0);
+    for (defs) |*d| {
+        if (std.ascii.eqlIgnoreCase(d.type_name, "int") or std.ascii.eqlIgnoreCase(d.type_name, "integer") or std.ascii.eqlIgnoreCase(d.type_name, "int4")) d.type_name = "bigint";
+    }
     try engine.createIfMissing("hits", defs);
     const start = std.Io.Clock.now(.awake, io).nanoseconds;
     var n: usize = 0;
