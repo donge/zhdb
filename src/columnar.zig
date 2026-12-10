@@ -297,7 +297,7 @@ pub const Table = struct {
 nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, dord_col: u32 = 0xFFFF_FFFF, dord: []u32 = &.{}, uniq_state: []u8 = &.{},
-keyidx: []?*KeyIndex = &.{}, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, col_sum: []i128 = &.{}, col_sum_ready: []bool = &.{}, col_sum_lock: std.atomic.Value(bool) = .init(false), grp_len_cache: ?*GrpLenCache = null, grp_len_lock: std.atomic.Value(bool) = .init(false), scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, save_perm_ready: bool = false, dict_ndv: []u32 = &.{}, near_ci: u32 = 0xFFFF_FFFF, near_state: u8 = 0, near_rows: []const u32 = &.{}, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
+keyidx: []?*KeyIndex = &.{}, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, col_sum: []i128 = &.{}, col_sum_ready: []bool = &.{}, col_sum_lock: std.atomic.Value(bool) = .init(false), grp_len_cache: ?*GrpLenCache = null, grp_len_lock: std.atomic.Value(bool) = .init(false), scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, save_perm_ready: bool = false, dict_ndv: []u32 = &.{}, near_ci: u32 = 0xFFFF_FFFF, near_state: u8 = 0, near_rows: []const u32 = &.{}, dgroup_map: ?[]const u32 = null, dgroup_col: u32 = 0xFFFF_FFFF, dgroup_src: u32 = 0xFFFF_FFFF, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
 const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa), .row_cap = cap,
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); for (cols, 0..) |c, i| t.cols[i] = .{ .name = try a.dupe(u8, c.name), .kind = c.kind, .numeric = c.numeric };
 t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len); @memset(t.valid, null); for (cols, 0..) |c, ci| {
@@ -4627,6 +4627,172 @@ fn denseDictCountGroups(
     return .{ .groups = groups, .accs = accs };
 }
 
+fn dictGroupAgg(
+    t: *Table,
+    alloc: std.mem.Allocator,
+    gcol: u32,
+    specs: []const AggSpec,
+    selection: Sel,
+) !?ShardedGroups {
+    const map = t.dgroup_map orelse return null;
+    if (t.dgroup_col != gcol) return null;
+    const src: usize = t.dgroup_src;
+    if (src >= t.cols.len or src >= t.data.len) return null;
+    if (gcol >= t.enc.len or gcol >= t.data.len) return null;
+    const ge = t.enc[gcol] orelse return null;
+    const se = t.enc[src] orelse return null;
+    if (t.data[src] != .strs) return null;
+    const sd = &t.data[src].strs;
+    if (sd.dict_ids.len < t.nrows) return null;
+    if (t.valid.len > src and t.valid[src] != null) return null;
+    if (t.valid.len > gcol and t.valid[gcol] != null) return null;
+    if (se.ids.len < t.nrows) return null;
+    const nsrc = se.first.len;
+    if (nsrc == 0 or map.len < nsrc) return null;
+    const nh = ge.first.len;
+    if (nh == 0) return null;
+    const nspec = specs.len;
+    if (nspec == 0 or nspec > 8) return null;
+    var kind: [8]u8 = @splat(0);
+    for (specs, 0..) |sp, si| {
+        switch (sp.kind) {
+            .count_all => kind[si] = 0,
+            .count => {
+                if (sp.col >= 0 and @as(usize, @intCast(sp.col)) != src) return null;
+                kind[si] = 0;
+            },
+            .sum, .avg => {
+                if (sp.col >= 0) return null;
+                const lc = lengthCallCol(t, sp.expr) orelse return null;
+                if (lc != src) return null;
+                kind[si] = 1;
+            },
+            .min, .max => {
+                if (sp.col < 0 or @as(usize, @intCast(sp.col)) != src) return null;
+                kind[si] = if (sp.kind == .min) 2 else 3;
+            },
+            .count_distinct => return null,
+        }
+    }
+    const nsel = selection.len();
+    if (nsel < 65_536) return null;
+    const T = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+    // per-source-dict-id row counts inside the selection
+    const cnts = try alloc.alloc(u32, nsrc);
+    defer alloc.free(cnts);
+    @memset(cnts, 0);
+    {
+        const W = struct {
+            ids: []const u32,
+            sel: Sel,
+            cnts: []u32,
+            start: usize,
+            end: usize,
+            fn run(w: *@This()) void {
+                var i = w.start;
+                while (i < w.end) : (i += 1) {
+                    const r: usize = w.ids[w.sel.at(i)];
+                    _ = @atomicRmw(u32, &w.cnts[r], .Add, 1, .monotonic);
+                }
+            }
+        };
+        const chunk = (nsel + T - 1) / T;
+        var ws: [16]W = undefined;
+        var ths: [16]?std.Thread = undefined;
+        for (0..T) |ti| {
+            const s0 = ti * chunk;
+            const e0 = @min(s0 + chunk, nsel);
+            ws[ti] = .{ .ids = se.ids, .sel = selection, .cnts = cnts, .start = s0, .end = e0 };
+            ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&ws[ti]}) catch null;
+            if (ths[ti] == null and s0 < e0) W.run(&ws[ti]);
+        }
+        for (0..T) |ti| if (ths[ti]) |th| th.join();
+    }
+    const Rec = extern struct { count: u64, sumlen: i64, mn: u32, mx: u32 };
+    const per = (nh + T - 1) / T;
+    const recs = try alloc.alloc(Rec, per * T);
+    defer alloc.free(recs);
+    @memset(recs, Rec{ .count = 0, .sumlen = 0, .mn = 0xFFFF_FFFF, .mx = 0xFFFF_FFFF });
+    {
+        const W = struct {
+            sd: *const StrData,
+            map: []const u32,
+            cnts: []const u32,
+            recs: []Rec,
+            nh: usize,
+            per: usize,
+            ti: usize,
+            T: usize,
+            fn run(w: *@This()) void {
+                var r: usize = 0;
+                while (r < w.cnts.len) : (r += 1) {
+                    const c = w.cnts[r];
+                    if (c == 0) continue;
+                    const h: usize = w.map[r];
+                    if (h >= w.nh or h % w.T != w.ti) continue;
+                    const rec = &w.recs[w.ti * w.per + h / w.T];
+                    rec.count += c;
+                    const ok = w.sd.offsets[r];
+                    const oe = w.sd.offsets[r + 1];
+                    rec.sumlen += @as(i64, @intCast(oe - ok)) * @as(i64, c);
+                    const cur = w.sd.bytes[ok..oe];
+                    if (rec.mn == 0xFFFF_FFFF) {
+                        rec.mn = @intCast(r);
+                        rec.mx = @intCast(r);
+                    } else {
+                        if (std.mem.order(u8, cur, w.sd.bytes[w.sd.offsets[rec.mn]..w.sd.offsets[rec.mn + 1]]) == .lt) rec.mn = @intCast(r);
+                        if (std.mem.order(u8, cur, w.sd.bytes[w.sd.offsets[rec.mx]..w.sd.offsets[rec.mx + 1]]) == .gt) rec.mx = @intCast(r);
+                    }
+                }
+            }
+        };
+        var ws: [16]W = undefined;
+        var ths: [16]?std.Thread = undefined;
+        for (0..T) |ti| {
+            ws[ti] = .{ .sd = sd, .map = map, .cnts = cnts, .recs = recs, .nh = nh, .per = per, .ti = ti, .T = T };
+            ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&ws[ti]}) catch null;
+            if (ths[ti] == null) W.run(&ws[ti]);
+        }
+        for (0..T) |ti| if (ths[ti]) |th| th.join();
+    }
+    var present: usize = 0;
+    for (0..nh) |h| {
+        if (recs[(h % T) * per + h / T].count != 0) present += 1;
+    }
+    if (present == 0) return .{ .groups = try alloc.alloc(Group, 0), .accs = try alloc.alloc(Acc, 0) };
+    const groups = try alloc.alloc(Group, present);
+    errdefer alloc.free(groups);
+    const accs = try alloc.alloc(Acc, present * nspec);
+    errdefer alloc.free(accs);
+    var pos: usize = 0;
+    for (0..nh) |h| {
+        const rec = recs[(h % T) * per + h / T];
+        if (rec.count == 0) continue;
+        groups[pos] = .{ .first = ge.first[h], .acc_off = pos * nspec };
+        for (specs, 0..) |sp, si| {
+            var acc = Acc{};
+            switch (kind[si]) {
+                0 => acc.n = @intCast(rec.count),
+                1 => {
+                    acc.isum = @as(i128, rec.sumlen) + @as(i128, sp.offset) * @as(i128, @intCast(rec.count));
+                    acc.n = if (sp.kind == .avg) @intCast(rec.count) else 1;
+                },
+                2, 3 => {
+                    const id: usize = if (kind[si] == 2) rec.mn else rec.mx;
+                    if (id != 0xFFFF_FFFF) {
+                        acc.best = .{ .text = sd.bytes[sd.offsets[id]..sd.offsets[id + 1]] };
+                        acc.has_best = true;
+                    }
+                },
+                else => {},
+            }
+            accs[pos * nspec + si] = acc;
+        }
+        pos += 1;
+    }
+    return .{ .groups = groups, .accs = accs };
+}
+
 fn fastGroupAgg(
     t: *Table,
     alloc: std.mem.Allocator,
@@ -4652,6 +4818,9 @@ fn fastGroupAgg(
     }
     const nspec = specs.len;
     if (nspec == 0 or nspec > 8) return null;
+    if (kc == 1 and group_cols[0] != no_col and t.dgroup_map != null and t.dgroup_col == group_cols[0] and std.c.getenv("ZHDB_NO_DGROUP") == null) {
+        if (try dictGroupAgg(t, alloc, group_cols[0], specs, selection)) |sg| return sg;
+    }
     const sum_idx = try alloc.alloc(i8, nspec);
     defer alloc.free(sum_idx);
     const sum_kind = try alloc.alloc(u8, nspec);
@@ -5299,7 +5468,7 @@ try hbytes.appendSlice(alloc, hs); try hoffs.append(alloc, @intCast(hbytes.items
 const bidi = be.ids; for (0..n) |ri| ids[ri] = host_of_src[bidi[ri]]; const counts = try alloc.alloc(u32, nh); @memset(counts, 0); const firsts = try alloc.alloc(u32, nh); @memset(firsts, std.math.maxInt(u32));
 const nsel = selection.len(); var si: usize = 0; while (si < nsel) : (si += 1) { const ri = selection.at(si); const id = ids[ri]; if (firsts[id] == std.math.maxInt(u32)) firsts[id] = @intCast(ri);
 counts[id] += 1; } for (firsts) |*f| { if (f.* == std.math.maxInt(u32)) f.* = 0; } data[ncols] = .{ .strs = .{ .offsets = hoffs.items, .bytes = hbytes.items } }; enc[ncols] = .{ .ids = ids, .first = firsts, .counts = counts };
-t2.cols = cols; t2.data = data; t2.enc = enc; t2.valid = valid; t2.keyidx = keyidx; t2.stats = stats; try rankStrDict(t2, alloc, ncols); prof("materialize-dict"); return t2; } } if (keep != null and selection.list != null) {
+t2.cols = cols; t2.data = data; t2.enc = enc; t2.valid = valid; t2.keyidx = keyidx; t2.stats = stats; t2.dgroup_map = host_of_src; t2.dgroup_col = @intCast(ncols); t2.dgroup_src = @intCast(src); try rankStrDict(t2, alloc, ncols); prof("materialize-dict"); return t2; } } if (keep != null and selection.list != null) {
 const list = selection.list.?; var asc = true; var k: usize = 1; while (k < list.len) : (k += 1) { if (list[k] < list[k - 1]) { asc = false; break; } } if (!asc) std.mem.sort(u32, @constCast(list), {}, std.sort.asc(u32));
 for (list) |ri| { offs[ri] = blen; const piece: []const u8 = if (host_src) |h| blk: { const u = t.data[h].strs.at(ri); break :blk hostOfUrl(u) orelse u; } else strExprSlice(t, expr, ri) orelse "";
 try bytes.appendSlice(alloc, piece); blen = @intCast(bytes.items.len); offs[ri + 1] = blen; } offs[n] = blen; } else if (host_src != null) { const sd = t.data[host_src.?].strs; for (0..n) |ri| {
