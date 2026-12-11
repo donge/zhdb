@@ -5198,6 +5198,81 @@ fn identChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
 }
 
+fn scanColRefs(e: *sql.Expr, name: []const u8, safe: *bool, unsafe_ref: *bool) void {
+    switch (e.*) {
+        .column => |n| {
+            if (std.ascii.eqlIgnoreCase(n, name)) unsafe_ref.* = true;
+        },
+        .column_idx, .int, .float, .param, .string, .null_lit, .star, .star_table => {},
+        .binary => |b| {
+            scanColRefs(b.lhs, name, safe, unsafe_ref);
+            scanColRefs(b.rhs, name, safe, unsafe_ref);
+        },
+        .negate => |x| scanColRefs(x, name, safe, unsafe_ref),
+        .bitnot => |x| scanColRefs(x, name, safe, unsafe_ref),
+        .not => |x| scanColRefs(x, name, safe, unsafe_ref),
+        .is_null => |x| scanColRefs(x.operand, name, safe, unsafe_ref),
+        .like => |x| {
+            scanColRefs(x.operand, name, safe, unsafe_ref);
+            scanColRefs(x.pattern, name, safe, unsafe_ref);
+        },
+        .in_list => |x| {
+            scanColRefs(x.operand, name, safe, unsafe_ref);
+            for (x.items) |it| scanColRefs(it, name, safe, unsafe_ref);
+        },
+        .between => |x| {
+            scanColRefs(x.operand, name, safe, unsafe_ref);
+            scanColRefs(x.low, name, safe, unsafe_ref);
+            scanColRefs(x.high, name, safe, unsafe_ref);
+        },
+        .call => |c| {
+            for (c.args) |ag| scanColRefs(ag, name, safe, unsafe_ref);
+        },
+        .cast => |x| scanColRefs(x.operand, name, safe, unsafe_ref),
+        .field => |x| scanColRefs(x.base, name, safe, unsafe_ref),
+        .subscript => |x| {
+            scanColRefs(x.operand, name, safe, unsafe_ref);
+            scanColRefs(x.index, name, safe, unsafe_ref);
+        },
+        .row => |xs| {
+            for (xs) |x| scanColRefs(x, name, safe, unsafe_ref);
+        },
+        .case_expr => |c| {
+            for (c.whens) |w| scanColRefs(w.cond, name, safe, unsafe_ref);
+            const else_empty = if (c.else_expr) |el| (el.* == .string and el.string.len == 0) else false;
+            var then_hits = false;
+            for (c.whens) |w| {
+                if (w.then.* == .column and std.ascii.eqlIgnoreCase(w.then.column, name)) {
+                    then_hits = true;
+                } else {
+                    scanColRefs(w.then, name, safe, unsafe_ref);
+                }
+            }
+            if (then_hits) {
+                if (else_empty and c.whens.len == 1) safe.* = true else unsafe_ref.* = true;
+            }
+        },
+        else => {},
+    }
+}
+
+fn sqlIdsOnlyMask(a: std.mem.Allocator, sel: *sql.Select, meta: ProjMeta) ![]bool {
+    const m = try a.alloc(bool, meta.cols.len);
+    @memset(m, false);
+    for (meta.cols, 0..) |c, ci| {
+        if (c.kind == 0 or c.kind == 1) continue;
+        var safe = false;
+        var unsafe_ref = false;
+        for (sel.items) |it| scanColRefs(it.expr, c.name, &safe, &unsafe_ref);
+        for (sel.group_by) |g| scanColRefs(g, c.name, &safe, &unsafe_ref);
+        if (sel.where) |w| scanColRefs(w, c.name, &safe, &unsafe_ref);
+        if (sel.having) |h| scanColRefs(h, c.name, &safe, &unsafe_ref);
+        for (sel.order_by) |o| scanColRefs(o.expr, c.name, &safe, &unsafe_ref);
+        if (safe and !unsafe_ref) m[ci] = true;
+    }
+    return m;
+}
+
 fn sqlKeepMask(a: std.mem.Allocator, text: []const u8, meta: ProjMeta) ![]bool {
     const keep = try a.alloc(bool, meta.cols.len);
     @memset(keep, false);
@@ -5273,12 +5348,80 @@ fn starLateRun(
     sel: *sql.Select,
     out: *std.ArrayList([]Value),
 ) !bool {
-    if (sel.limit == null or sel.order_by.len != 1) return false;
+    if (sel.limit == null) return false;
     const lim = switch (sel.limit.?.*) {
         .int => |v| v,
         else => return false,
     };
     if (lim <= 0 or lim > 1024) return false;
+    var str_name: []const u8 = "";
+    var needle: []const u8 = "";
+    var ci_mode = false;
+    const has_like = likeNeedle(sel, &str_name, &needle, &ci_mode);
+    if (!has_like) {
+        // `SELECT * FROM hits LIMIT n` (no filter, no ORDER BY): read just the
+        // first n rows block-by-block instead of materializing every column.
+        if (sel.order_by.len != 0 or sel.where != null) return false;
+        const f0 = try std.Io.Dir.cwd().openFile(io, db_path, .{});
+        const size0: u64 = (try f0.stat(io)).size;
+        var db0 = try storage.Db.open(gpa, io, f0, size0, 8);
+        defer db0.deinit();
+        defer f0.close(io);
+        const take0 = @min(@as(usize, @intCast(lim)), db0.nrows);
+        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[star] fast-path rows={d}\n", .{take0});
+        const rows_out = try a.alloc([]Value, take0);
+        for (rows_out) |*rr| rr.* = try a.alloc(Value, db0.cols.len);
+        const ibuf0 = try gpa.alloc(i64, 8192);
+        defer gpa.free(ibuf0);
+        var sbuf0 = try gpa.alloc(u8, 1 << 20);
+        defer gpa.free(sbuf0);
+        var fb0 = try gpa.alloc(u8, 8192 * 8);
+        defer gpa.free(fb0);
+        // Column-major fill: read one column's block, then release its
+        // dictionary before moving on, so the peak is one dictionary, not all.
+        for (db0.cols, 0..) |c, ci2| {
+            switch (c.kind) {
+                .int => {
+                    try db0.readIntBlock(ci2, 0, ibuf0);
+                    for (0..take0) |r| rows_out[r][ci2] = .{ .int = ibuf0[r] };
+                },
+                .float => {
+                    const need = db0.cols[ci2].blocks[0].rows * 8;
+                    if (fb0.len < need) {
+                        gpa.free(fb0);
+                        fb0 = try gpa.alloc(u8, need);
+                    }
+                    const raw = try db0.readBlockBytes(ci2, 0, fb0);
+                    for (0..take0) |r| rows_out[r][ci2] = .{ .float = @bitCast(std.mem.readInt(u64, raw[r * 8 ..][0..8], .little)) };
+                },
+                .str => {
+                    const rows2 = db0.cols[ci2].blocks[0].rows;
+                    var blob: []const u8 = undefined;
+                    while (true) {
+                        blob = db0.readBlockBytes(ci2, 0, sbuf0) catch |e| {
+                            if (e == error.BufferTooSmall and sbuf0.len < (1 << 30)) {
+                                gpa.free(sbuf0);
+                                sbuf0 = try gpa.alloc(u8, sbuf0.len * 2);
+                                continue;
+                            }
+                            return e;
+                        };
+                        break;
+                    }
+                    for (0..take0) |r| {
+                        const o0: usize = std.mem.readInt(u32, blob[r * 4 ..][0..4], .little);
+                        const o1: usize = std.mem.readInt(u32, blob[(r + 1) * 4 ..][0..4], .little);
+                        const txt = blob[(rows2 + 1) * 4 + o0 .. (rows2 + 1) * 4 + o1];
+                        rows_out[r][ci2] = .{ .text = try a.dupe(u8, txt) };
+                    }
+                    db0.releaseDicts();
+                },
+            }
+        }
+        for (rows_out) |rr| try out.append(a, rr);
+        return true;
+    }
+    if (sel.order_by.len != 1) return false;
     const ord = sel.order_by[0];
     if (ord.desc) return false;
     const order_name = switch (ord.expr.*) {
@@ -5286,10 +5429,6 @@ fn starLateRun(
         .column_idx => |c| c.name,
         else => return false,
     };
-    var str_name: []const u8 = "";
-    var needle: []const u8 = "";
-    var ci_mode = false;
-    if (!likeNeedle(sel, &str_name, &needle, &ci_mode)) return false;
     const f = try std.Io.Dir.cwd().openFile(io, db_path, .{});
     const size: u64 = (try f.stat(io)).size;
     var db = try storage.Db.open(gpa, io, f, size, 8);
@@ -5341,34 +5480,49 @@ fn starLateRun(
     };
     std.mem.sort(StarHit, hits.items, {}, Ctx.less);
     const take = @min(@as(usize, @intCast(lim)), hits.items.len);
+    const rows_out = try a.alloc([]Value, take);
+    for (rows_out) |*rr| rr.* = try a.alloc(Value, db.cols.len);
     const ibuf = try gpa.alloc(i64, 8192);
     defer gpa.free(ibuf);
     var sbuf = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(sbuf);
     var fb = try gpa.alloc(u8, 8192 * 8);
     defer gpa.free(fb);
-    var k: usize = 0;
-    while (k < take) : (k += 1) {
-        const ri: usize = hits.items[k].ri;
-        const qbi = ri / 8192;
-        const idx = ri % 8192;
-        const row = try a.alloc(Value, db.cols.len);
-        for (db.cols, 0..) |c, ci2| {
-            switch (c.kind) {
-                .int => {
+    // Column-major: one column's blocks at a time, releasing its dictionary
+    // before the next column, so the peak is one dictionary instead of all.
+    for (db.cols, 0..) |c, ci2| {
+        switch (c.kind) {
+            .int => {
+                var kk: usize = 0;
+                while (kk < take) : (kk += 1) {
+                    const ri2: usize = hits.items[kk].ri;
+                    const qbi = ri2 / 8192;
+                    const idx = ri2 % 8192;
                     try db.readIntBlock(ci2, qbi, ibuf);
-                    row[ci2] = .{ .int = ibuf[idx] };
-                },
-                .float => {
+                    rows_out[kk][ci2] = .{ .int = ibuf[idx] };
+                }
+            },
+            .float => {
+                var kk: usize = 0;
+                while (kk < take) : (kk += 1) {
+                    const ri2: usize = hits.items[kk].ri;
+                    const qbi = ri2 / 8192;
+                    const idx = ri2 % 8192;
                     const need = db.cols[ci2].blocks[qbi].rows * 8;
                     if (fb.len < need) {
                         gpa.free(fb);
                         fb = try gpa.alloc(u8, need);
                     }
                     const raw = try db.readBlockBytes(ci2, qbi, fb);
-                    row[ci2] = .{ .float = @bitCast(std.mem.readInt(u64, raw[idx * 8 ..][0..8], .little)) };
-                },
-                .str => {
+                    rows_out[kk][ci2] = .{ .float = @bitCast(std.mem.readInt(u64, raw[idx * 8 ..][0..8], .little)) };
+                }
+            },
+            .str => {
+                var kk: usize = 0;
+                while (kk < take) : (kk += 1) {
+                    const ri2: usize = hits.items[kk].ri;
+                    const qbi = ri2 / 8192;
+                    const idx = ri2 % 8192;
                     const rows2 = db.cols[ci2].blocks[qbi].rows;
                     var blob: []const u8 = undefined;
                     while (true) {
@@ -5385,12 +5539,13 @@ fn starLateRun(
                     const o0: usize = std.mem.readInt(u32, blob[idx * 4 ..][0..4], .little);
                     const o1: usize = std.mem.readInt(u32, blob[(idx + 1) * 4 ..][0..4], .little);
                     const txt = blob[(rows2 + 1) * 4 + o0 .. (rows2 + 1) * 4 + o1];
-                    row[ci2] = .{ .text = try a.dupe(u8, txt) };
-                },
-            }
+                    rows_out[kk][ci2] = .{ .text = try a.dupe(u8, txt) };
+                }
+                db.releaseDicts();
+            },
         }
-        try out.append(a, row);
     }
+    for (rows_out) |rr| try out.append(a, rr);
     return true;
 }
 
@@ -5462,9 +5617,16 @@ fn benchProjected(
             continue;
         }
         const keep = try sqlKeepMask(a, q, meta);
+        const ids_only = try sqlIdsOnlyMask(a, sel, meta);
+        var any_ids = false;
+        for (ids_only) |b| {
+            if (b) any_ids = true;
+        }
         if (std.c.getenv("ZHDB_PROF") != null) {
             std.debug.print("  [proj] q{d} keep:", .{idx});
             for (meta.cols, 0..) |mc, mi| if (keep[mi]) std.debug.print(" {s}", .{mc.name});
+            std.debug.print(" | spill-dict:", .{});
+            for (meta.cols, 0..) |mc, mi| if (ids_only[mi]) std.debug.print(" {s}", .{mc.name});
             std.debug.print("\n", .{});
         }
         // drop previous table before loading the next one
@@ -5472,10 +5634,19 @@ fn benchProjected(
         empty.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .valid = &.{}, .stats = &.{}, .heap = gpa, .arena = columnar_mod.ChunkArena.init(gpa) };
         try engine.adoptColumnar("hits", empty);
         const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
-        const t = columnar_mod.Table.loadBytesKeep(gpa, bytes, keep) catch |e| {
-            std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
-            qarena.deinit();
-            continue;
+        const t = blk: {
+            if (any_ids) {
+                break :blk columnar_mod.Table.loadBytesKeepIds(gpa, bytes, keep, ids_only) catch |e| {
+                    std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
+                    qarena.deinit();
+                    continue;
+                };
+            }
+            break :blk columnar_mod.Table.loadBytesKeep(gpa, bytes, keep) catch |e| {
+                std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
+                qarena.deinit();
+                continue;
+            };
         };
         t.narrowIntColumns() catch {};
         const ar = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
