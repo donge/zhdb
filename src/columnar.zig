@@ -2735,11 +2735,213 @@ const ci: usize = switch (cs.*) { .column_idx => |c| c.idx, .column => |name| t.
 .gt => .lt, .le => .ge, .ge => .le, else => op, }; return .{ .ci = @intCast(ci), .op = op, .k = k }; } fn fastLikeSpec(t: *const Table, e: *sql.Expr) ?struct { ci: u32, lit: []const u8, negated: bool } {
 if (e.* != .like) return null; const l = e.like; if (l.pattern.* != .string) return null; const ci: usize = switch (l.operand.*) { .column_idx => |c| c.idx, .column => |name| t.find(name) orelse return null,
 else => return null, }; if (t.data[ci] != .strs) return null; const lit = l.pattern.string; if (lit.len < 3 or lit[0] != '%' or lit[lit.len - 1] != '%') return null; const inner = lit[1 .. lit.len - 1];
-for (inner) |ch| if (ch == '%' or ch == '_') return null; return .{ .ci = @intCast(ci), .lit = inner, .negated = l.negated }; } fn filterLikeConst(t: *Table, alloc: std.mem.Allocator, spec: anytype, out: *std.ArrayList(u32)) !void {
+for (inner) |ch| if (ch == '%' or ch == '_') return null; return .{ .ci = @intCast(ci), .lit = inner, .negated = l.negated }; } const LikeBitmap = struct { bm: []u64, ndv: usize, matches: usize };
+
+/// Evaluate `%lit%` once per dictionary entry instead of once per row.
+/// Dictionary strings are stored contiguously, so this scans the distinct text
+/// sequentially (URL: 3.2 GB for 17M ids instead of ~19 GB of repeated row
+/// text) and leaves a one-bit-per-id result that the row scan can test.
+fn likeDictBitmap(alloc: std.mem.Allocator, t: *Table, ci: usize, lit: []const u8) !?LikeBitmap {
+    if (ci >= t.data.len or t.data[ci] != .strs) return null;
+    const sd = t.data[ci].strs;
+    if (sd.dict_ids.len < t.nrows or sd.row_ref != null) return null;
+    if (ci >= t.enc.len) return null;
+    const enc = t.enc[ci] orelse return null;
+    const ndv = enc.first.len;
+    if (ndv == 0 or ndv > (64 << 20) or lit.len == 0) return null;
+    const words = (ndv + 63) / 64;
+    const T = filterThreads();
+    const buf = try alloc.alloc(u64, words * T);
+    errdefer alloc.free(buf);
+    @memset(buf, 0);
+    const W = struct {
+        sd: StrData,
+        lit: []const u8,
+        bm: []u64,
+        start: usize,
+        end: usize,
+        matches: usize = 0,
+        fn run(x: *@This()) void {
+            var m: usize = 0;
+            var id = x.start;
+            while (id < x.end) : (id += 1) {
+                const off = x.sd.offsets;
+                const str = x.sd.bytes[off[id]..off[id + 1]];
+                if (containsSub(str, x.lit)) {
+                    x.bm[id >> 6] |= @as(u64, 1) << @intCast(id & 63);
+                    m += 1;
+                }
+            }
+            x.matches = m;
+        }
+    };
+    const per = (ndv + T - 1) / T;
+    var ws: [16]W = undefined;
+    var ths: [16]?std.Thread = undefined;
+    for (0..T) |ti| {
+        const s0 = ti * per;
+        const e0 = @min(s0 + per, ndv);
+        ws[ti] = .{ .sd = sd, .lit = lit, .bm = buf[ti * words .. (ti + 1) * words], .start = s0, .end = e0 };
+        ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&ws[ti]}) catch null;
+        if (ths[ti] == null and s0 < e0) ws[ti].run();
+    }
+    for (0..T) |ti| if (ths[ti]) |th| th.join();
+    var matches: usize = 0;
+    var w: usize = 0;
+    while (w < words) : (w += 1) {
+        var acc: u64 = 0;
+        for (0..T) |ti| acc |= buf[ti * words + w];
+        buf[w] = acc;
+        matches += @popCount(acc);
+    }
+    return .{ .bm = buf[0..words], .ndv = ndv, .matches = matches };
+}
+
+fn likeBitmapRows(t: *Table, alloc: std.mem.Allocator, ci: usize, bm: LikeBitmap, negated: bool, out: *std.ArrayList(u32)) !void {
+    const ids = t.groupKeyIds(ci) orelse return;
+    const n = @min(t.nrows, ids.len);
+    const nthreads = filterThreads();
+    const W = struct {
+        ids: []const u32,
+        bm: []const u64,
+        neg: bool,
+        start: usize,
+        end: usize,
+        out: std.ArrayList(u32) = .empty,
+        alloc: std.mem.Allocator,
+        fn run(x: *@This()) void {
+            var i = x.start;
+            while (i < x.end) : (i += 1) {
+                const id: usize = x.ids[i];
+                const hit = (x.bm[id >> 6] & (@as(u64, 1) << @intCast(id & 63))) != 0;
+                if (hit != x.neg) x.out.append(x.alloc, @intCast(i)) catch return;
+            }
+        }
+    };
+    const chunk = (n + nthreads - 1) / nthreads;
+    var arenas = try alloc.alloc(std.heap.ArenaAllocator, nthreads);
+    defer alloc.free(arenas);
+    var workers = try alloc.alloc(W, nthreads);
+    defer alloc.free(workers);
+    var threads = try alloc.alloc(?std.Thread, nthreads);
+    defer alloc.free(threads);
+    for (0..nthreads) |ti| {
+        const s0 = ti * chunk;
+        const e0 = @min(s0 + chunk, n);
+        arenas[ti] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        workers[ti] = .{ .ids = ids, .bm = bm.bm, .neg = negated, .start = s0, .end = e0, .alloc = arenas[ti].allocator() };
+        threads[ti] = null;
+        threads[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[ti]}) catch null;
+        if (threads[ti] == null and s0 < e0) W.run(&workers[ti]);
+    }
+    for (0..nthreads) |ti| if (threads[ti]) |th| th.join();
+    for (workers, 0..) |*wk, ti| {
+        try out.appendSlice(alloc, wk.out.items);
+        arenas[ti].deinit();
+    }
+}
+
+/// Use a selective dictionary LIKE as the seed of a conjunction: resolve its
+/// matching dictionary ids once, materialize those rows, then evaluate the
+/// remaining conjuncts on that small set.
+fn likeSeedFilter(t: *Table, alloc: std.mem.Allocator, e: *sql.Expr, out: *std.ArrayList(u32)) !bool {
+    if (e.* != .binary or e.binary.op != .and_op) return false;
+    var list = std.ArrayList(*sql.Expr).empty;
+    defer list.deinit(alloc);
+    try gatherAnd(e, &list, alloc);
+    if (list.items.len < 2) return false;
+    var seed_bm: ?LikeBitmap = null;
+    var seed_ci: usize = 0;
+    var seed_neg = false;
+    var seed_est: f64 = 0;
+    const T = filterThreads();
+    for (list.items) |c| {
+        if (c.* != .like) continue;
+        const l = c.like;
+        if (l.pattern.* != .string or l.ci or l.similar) continue;
+        const ci: usize = switch (l.operand.*) {
+            .column_idx => |x| x.idx,
+            .column => |nm| t.find(nm) orelse continue,
+            else => continue,
+        };
+        const lit = l.pattern.string;
+        if (lit.len < 5 or lit[0] != '%' or lit[lit.len - 1] != '%') continue;
+        const inner = lit[1 .. lit.len - 1];
+        var bad = false;
+        for (inner) |ch| {
+            if (ch == '%' or ch == '_' or ch == '\\') bad = true;
+        }
+        if (bad) continue;
+        const bm = (try likeDictBitmap(alloc, t, ci, inner)) orelse continue;
+        const n: f64 = @floatFromInt(@max(t.nrows, 1));
+        // A negated LIKE keeps the complement of the dictionary matches.
+        const sel_ids = if (l.negated) bm.ndv - bm.matches else bm.matches;
+        const est: f64 = @as(f64, @floatFromInt(sel_ids)) * n / @as(f64, @floatFromInt(@max(bm.ndv, 1)));
+        // Only worth seeding when the LIKE leaves a small slice of the table.
+        if (est > n * 0.4 or est < 1.0) {
+            alloc.free(bm.bm.ptr[0 .. bm.bm.len * T]);
+            continue;
+        }
+        if (seed_bm) |old| alloc.free(old.bm.ptr[0 .. old.bm.len * T]);
+        seed_bm = bm;
+        seed_ci = ci;
+        seed_neg = l.negated;
+        seed_est = est;
+    }
+    const bm = seed_bm orelse return false;
+    defer alloc.free(bm.bm.ptr[0 .. bm.bm.len * T]);
+    var rows = std.ArrayList(u32).empty;
+    defer rows.deinit(alloc);
+    try likeBitmapRows(t, alloc, seed_ci, bm, seed_neg, &rows);
+    // Safety net: if the estimate was off, fall back to the normal path.
+    if (rows.items.len * 2 > t.nrows) return false;
+    var keep = std.ArrayList(u32).empty;
+    defer keep.deinit(alloc);
+    var si: usize = 0;
+    while (si < rows.items.len) : (si += 1) {
+        const ri = rows.items[si];
+        var ok = true;
+        for (list.items) |c| {
+            if (!evalBool(t, c, ri)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) try keep.append(alloc, ri);
+    }
+    try out.appendSlice(alloc, keep.items);
+    if (std.c.getenv("ZHDB_LIKE_TRACE") != null) {
+        std.debug.print("  [like-seed] ci={d} est={d:.0} rows={d} kept={d}\n", .{ seed_ci, seed_est, rows.items.len, keep.items.len });
+    }
+    return true;
+}
+
+fn filterLikeConst(t: *Table, alloc: std.mem.Allocator, spec: anytype, out: *std.ArrayList(u32)) !void {
 if (t.like_cache_valid) {
 while (t.like_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
 for (t.like_cache.items) |e| { if (e.ci == spec.ci and e.neg == spec.negated and std.mem.eql(u8, e.lit, spec.lit)) { t.like_lock.store(false, .release); try out.appendSlice(alloc, e.rows); return; } }
 t.like_lock.store(false, .release);
+}
+if (try likeDictBitmap(alloc, t, spec.ci, spec.lit)) |bm| {
+    if (bm.matches > 0 and bm.matches < bm.ndv) {
+        var rows = std.ArrayList(u32).empty;
+        defer rows.deinit(alloc);
+        try likeBitmapRows(t, alloc, spec.ci, bm, spec.negated, &rows);
+        alloc.free(bm.bm.ptr[0 .. bm.bm.len * filterThreads()]);
+        if (t.like_cache_valid and rows.items.len <= 2_000_000) {
+            if (t.like_cache.items.len < 16) {
+                const lit2 = t.heap.dupe(u8, spec.lit) catch return error.OutOfMemory;
+                const r2 = t.heap.dupe(u32, rows.items) catch return error.OutOfMemory;
+                t.like_cache.append(t.heap, .{ .ci = spec.ci, .lit = lit2, .neg = spec.negated, .rows = r2 }) catch {
+                    t.heap.free(lit2);
+                    t.heap.free(r2);
+                };
+            }
+        }
+        try out.appendSlice(alloc, rows.items);
+        return;
+    }
+    alloc.free(bm.bm.ptr[0 .. bm.bm.len * filterThreads()]);
 }
 const n = t.nrows; const strs = t.data[spec.ci].strs; const nthreads = filterThreads(); const W = struct { strs: StrData, lit: []const u8, neg: bool, start: usize, end: usize, out: std.ArrayList(u32) = .empty,
 alloc: std.mem.Allocator, fn run(self: *@This()) void { var i = self.start; while (i < self.end) : (i += 1) { const hay = self.strs.at(i); const hit = containsSub(hay, self.lit); if (hit != self.neg) self.out.append(self.alloc, @intCast(i)) catch return;
@@ -2894,7 +3096,7 @@ fn filter(t: *Table, alloc: std.mem.Allocator, e: *sql.Expr, out: *std.ArrayList
 } if (hasInSubquery(e)) { if (e.* == .binary and e.binary.op == .and_op and semiUnderAnd(e) != null) { try filterSemiAnd(t, alloc, e, out); } else { try filterSemiScan(t, alloc, e, out);
 } return; } } if (try filterIndexedConjunct(t, alloc, e, out)) return; if (std.c.getenv("ZHDB_NO_DICT_FILTER") == null) { if (dictEqSpec(t, e)) |spec| { try filterDictEq(t, alloc, spec.ci, spec.id, out); return;
 } if (try dictInSpec(t, e, alloc)) |spec| { try filterDictIn(t, alloc, spec, out); return; } } if (intCmpSpec(t, e)) |spec| { try filterIntCmp(t, alloc, spec.ci, spec.op, spec.k, out); return;
-} if (fastLikeSpec(t, e)) |spec| { try filterLikeConst(t, alloc, spec, out); return; } if (nonemptySpec(t, e)) |spec| { try filterNonemptyCached(t, alloc, spec, out); return; } { var preds = std.ArrayList(FastPred).empty; defer preds.deinit(alloc); if (try collectFastPreds(t, e, &preds, alloc)) {
+} if (fastLikeSpec(t, e)) |spec| { try filterLikeConst(t, alloc, spec, out); return; } if (nonemptySpec(t, e)) |spec| { try filterNonemptyCached(t, alloc, spec, out); return; } if (try likeSeedFilter(t, alloc, e, out)) return; { var preds = std.ArrayList(FastPred).empty; defer preds.deinit(alloc); if (try collectFastPreds(t, e, &preds, alloc)) {
 if (preds.items.len > 0) { std.mem.sort(FastPred, preds.items, {}, struct { fn rank(p: FastPred) u8 { return switch (p) { .int_cmp, .dict_eq => 0, .int_in => 1, .dict_rank => 1, .nonempty => 2,
 .like => 3, }; } fn less(_: void, a: FastPred, b: FastPred) bool { return rank(a) < rank(b); } }.less); try filterPredChain(t, alloc, preds.items, out); return; } } } const n = t.nrows;
 const nthreads = filterThreads(); if (n < 100_000) { var i: usize = 0; while (i < n) : (i += 1) { if (evalBool(t, e, i)) try out.append(alloc, @intCast(i)); } return; } const Worker = struct {
