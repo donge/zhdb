@@ -3571,14 +3571,20 @@ fn groupedDistinctFast(
     if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] gdf groups={d} ng={d} n={d}\n", .{ group_cols.len, ng, n });
     const nspec = specs.len;
     const per = ng * nspec;
-    const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
-    const cnts = try alloc.alloc(u32, T * per);
-    defer alloc.free(cnts);
-    @memset(cnts, 0);
     var need_sums = false;
     for (specs) |sp| {
         if (sp.kind == .sum or sp.kind == .avg) need_sums = true;
     }
+    // Per-thread counters are ng * nspec wide, so a 6M-group query at 16
+    // threads zeroes 385 MB and then has to merge T samples per group. Cap the
+    // worker count so that buffer stays small; pass 1 is a simple count and
+    // loses little from fewer threads.
+    const per_bytes: usize = per * 4 + (if (need_sums) per * 16 else 0);
+    var T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
+    while (T > 1 and T * per_bytes > (192 << 20)) T /= 2;
+    const cnts = try alloc.alloc(u32, T * per);
+    defer alloc.free(cnts);
+    @memset(cnts, 0);
     const sums = if (need_sums) try alloc.alloc(i128, T * per) else try alloc.alloc(i128, 0);
     defer alloc.free(sums);
     if (sums.len > 0) @memset(sums, 0);
