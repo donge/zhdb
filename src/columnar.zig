@@ -505,7 +505,10 @@ else => {},
 }
 self.stats[ci] = st; } fn encSkipped(name: []const u8) bool {
     if (std.c.getenv("ZHDB_ENC_ALL") == null) {
-        if (std.ascii.eqlIgnoreCase(name, "EventTime") or std.ascii.eqlIgnoreCase(name, "ClientIP")) return true;
+        // ClientIP is the group key of q36; keeping its encoding lets the
+        // dense top-k counter (denseDictCountGroups) answer it, so only
+        // EventTime stays out of the default set.
+        if (std.ascii.eqlIgnoreCase(name, "EventTime")) return true;
     }
     const v = std.c.getenv("ZHDB_ENC_SKIP") orelse return false;
     var it = std.mem.tokenizeAny(u8, std.mem.span(v), ", ");
