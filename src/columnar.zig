@@ -5825,14 +5825,19 @@ return t2; } fn materializeCaseIntKey(t: *Table, alloc: std.mem.Allocator, e: *s
     }
     const n = t.nrows;
     const keys = try alloc.alloc(i32, n);
-    @memset(keys, 0);
+    // Every selected row is written below (0 when the CASE condition is
+    // false), so the 100M-entry zero-fill is not needed: only the selection
+    // is ever read back (q40 selects 722k of 100M rows).
     const nsel = selection.len();
     var si: usize = 0;
     while (si < nsel) : (si += 1) {
         const ri = selection.at(si);
         const cv = evalScalar(t, shape.cond, ri);
         const truth = switch (cv) { .null => false, .int => |x| x != 0, .float => |x| x != 0, .str => |x| x.len != 0, .boolean => |b| b };
-        if (!truth) continue;
+        if (!truth) {
+            keys[ri] = 0;
+            continue;
+        }
         const bid = be.ids[ri];
         keys[ri] = if (bid == lit_id) 0 else @as(i32, @intCast(bid)) + 1;
     }
