@@ -4167,7 +4167,10 @@ const FastAggShard = struct {
         const m = w.rows.len;
         if (m == 0) return;
         var cap: usize = 64;
-        while (cap < m + m / 2 + 64) cap <<= 1;
+        // 1.25x rows keeps the load factor <= 80% while avoiding the extra
+        // power-of-two doubling that a 1.5x request triggers (q32: 16.7M -> 8.4M
+        // slots, 67 MB -> 34 MB per shard).
+        while (cap < m + m / 4 + 64) cap <<= 1;
         const slots = try w.alloc.alloc(u32, cap);
         defer w.alloc.free(slots);
         @memset(slots, 0);
