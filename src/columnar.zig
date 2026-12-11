@@ -4129,6 +4129,15 @@ fn fastKeyHash(keys: []const KeySrc, kc: usize, ri: usize) u64 {
     var h = fastMix(@as(u64, @bitCast(keys[0].at(ri))));
     if (kc > 1) h ^= fastMix(@as(u64, @bitCast(keys[1].at(ri))) *% 0x9E3779B97F4A7C15);
     if (kc > 2) h ^= fastMix(@as(u64, @bitCast(keys[2].at(ri))) *% 0xC2B2AE3D27D4EB4F);
+    if (kc > 3) {
+        // Wide GROUP BY (q40 has five keys): keep the first three keys on the
+        // original constants so the common path is unchanged.
+        const K = [_]u64{ 0x165667B19E3779F9, 0x27D4EB2F165667C5, 0x85EBCA77C2B2AE63, 0xD6E8FEB86659FD93, 0xA0761D6478BD642F, 0xE7037ED1A0B428DB };
+        var ki: usize = 3;
+        while (ki < kc) : (ki += 1) {
+            h ^= fastMix(@as(u64, @bitCast(keys[ki].at(ri))) *% K[(ki - 3) % 6]);
+        }
+    }
     return fastMix(h);
 }
 
@@ -4930,7 +4939,7 @@ fn fastGroupAgg(
 ) !?ShardedGroups {
     _ = s;
     const kc = group_keys.len;
-    if (kc == 0 or kc > 3 or group_cols.len != kc) return null;
+    if (kc == 0 or kc > 8 or group_cols.len != kc) return null;
     const n = selection.len();
     if (n < 65_536) return null;
     for (group_cols, 0..) |gc, ki| {
@@ -5811,7 +5820,7 @@ if (try earlyPickGroups(alloc, group_keys.items, specs, selection, k0)) |sg| { s
     }
     if (sharded == null and group_cols.items.len == 1 and group_cols.items[0] != no_col and selection.len() >= 16_384) {
 if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| { sharded = sg; }
-}  if (sharded == null and std.c.getenv("ZHDB_NO_FASTAGG") == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 3 and selection.len() >= 65_536 and specs.len > 0) { if (try fastGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s)) |sg| { sharded = sg; } }var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
+}  if (sharded == null and std.c.getenv("ZHDB_NO_FASTAGG") == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 8 and selection.len() >= 65_536 and specs.len > 0) { if (try fastGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s)) |sg| { sharded = sg; } }var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
 } if (sharded == null and has_distinct_spec and std.c.getenv("ZHDB_NO_GDF") == null and !has_expr_key and group_cols.items.len >= 1 and group_cols.items.len <= 2 and selection.len() >= 65_536) { if (try groupedDistinctFast(t, alloc, group_cols.items, specs, selection)) |sg| { sharded = sg; } } if (sharded == null and !has_distinct_spec and group_cols.items.len == 1 and group_cols.items[0] < t.enc.len and t.enc[group_cols.items[0]] != null and t.enc[group_cols.items[0]].?.first.len > 0 and selection.len() >= 200_000)
 { sharded = try denseShardedAggregate(t, alloc, specs, group_cols.items[0], selection); } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and
 selection.len() >= 65_536 and specs.len > 0 and std.c.getenv("ZHDB_NO_SORTD") == null) { if (try sortedGroupedDistinct(t, alloc, group_cols.items, specs, selection, s)) |sg| { sharded = sg;
