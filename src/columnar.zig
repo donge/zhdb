@@ -3751,13 +3751,77 @@ fn groupedDistinctFast(
         rows: []const u32,
         out: []u64,
         alloc: std.mem.Allocator,
+        ids: ?[]const u32 = null,
         const Slot = extern struct {
             key: u64,
             gid1: u32,
             pad: u32,
             const empty: Slot = .{ .key = 0, .gid1 = 0, .pad = 0 };
         };
+        fn runPacked(d: *@This(), idsv: []const u32) void {
+            const m = d.rows.len;
+            if (m == 0) return;
+            // (gid, dict-id) packed into one u64: 8-byte slots instead of the
+            // 16-byte {key, gid1} pair, which halves the dedupe table and keeps
+            // more of it in cache (q14/q9/q10 all distinct on a dict column).
+            var cap: usize = 1024;
+            const need = m + m / 8 + 16;
+            if (need <= (2 << 20)) {
+                while (cap < need) cap <<= 1;
+            }
+            var slots = d.alloc.alloc(u64, cap) catch return;
+            defer d.alloc.free(slots);
+            @memset(slots, 0);
+            var mask = cap - 1;
+            var count: usize = 0;
+            const mrows = d.rows.len;
+            const lag: usize = 16;
+            var pos: usize = 0;
+            for (d.rows) |ri| {
+                if (pos + lag < mrows) {
+                    const rp = d.rows[pos + lag];
+                    const gp: u64 = if (d.two) @intCast(@as(usize, d.src0.at(rp)) * d.ng1 + d.src1.at(rp)) else @as(u64, d.src0.at(rp));
+                    const pkp: u64 = (gp << 25) | @as(u64, idsv[rp]) + 1;
+                    const hp: usize = @intCast(fibHash(32, @bitCast(pkp)) & mask);
+                    @prefetch(&slots[hp], .{ .rw = .read, .locality = 3, .cache = .data });
+                    @prefetch(&slots[(hp + 1) & mask], .{ .rw = .read, .locality = 3, .cache = .data });
+                }
+                pos += 1;
+                if ((count + 1) * 4 >= cap * 3) {
+                    const ncap = cap * 2;
+                    const ns = d.alloc.alloc(u64, ncap) catch break;
+                    @memset(ns, 0);
+                    const nmask = ncap - 1;
+                    for (slots) |e| {
+                        if (e == 0) continue;
+                        var idx: usize = @intCast(fibHash(32, @bitCast(e)) & nmask);
+                        while (ns[idx] != 0) idx = (idx + 1) & nmask;
+                        ns[idx] = e;
+                    }
+                    d.alloc.free(slots);
+                    slots = ns;
+                    cap = ncap;
+                    mask = nmask;
+                }
+                const gid: u64 = if (d.two) @intCast(@as(usize, d.src0.at(ri)) * d.ng1 + d.src1.at(ri)) else @as(u64, d.src0.at(ri));
+                const pk: u64 = (gid << 25) | @as(u64, idsv[ri]) + 1;
+                var idx: usize = @intCast(fibHash(32, @bitCast(pk)) & mask);
+                while (true) {
+                    const e = slots[idx];
+                    if (e == 0) {
+                        slots[idx] = pk;
+                        d.out[gid] += 1;
+                        count += 1;
+                        break;
+                    }
+                    if (e == pk) break;
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+
         fn run(d: *@This()) void {
+            if (d.ids) |idsv| return d.runPacked(idsv);
             const m = d.rows.len;
             if (m == 0) return;
             var cap: usize = 1024;
@@ -3820,13 +3884,21 @@ fn groupedDistinctFast(
             }
         }
     };
+    const pack_ids: ?[]const u32 = blk: {
+        if (ng > (1 << 25)) break :blk null;
+        if (dcol >= t.enc.len) break :blk null;
+        const e = t.enc[dcol] orelse break :blk null;
+        if (e.first.len == 0 or e.first.len >= (1 << 25)) break :blk null;
+        if (e.ids.len < t.nrows) break :blk null;
+        break :blk e.ids;
+    };
     {
         const ws = try alloc.alloc(D, T);
         defer alloc.free(ws);
         const ths = try alloc.alloc(?std.Thread, T);
         defer alloc.free(ths);
         for (0..T) |ti| {
-            ws[ti] = .{ .t = t, .dcol = dcol, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = src[1].n, .rows = part[buckets[ti]..buckets[ti + 1]], .out = dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
+            ws[ti] = .{ .t = t, .dcol = dcol, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = src[1].n, .ids = pack_ids, .rows = part[buckets[ti]..buckets[ti + 1]], .out = dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
             ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, D.run, .{&ws[ti]}) catch null;
             if (ths[ti] == null) ws[ti].run();
         }
