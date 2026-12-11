@@ -1542,6 +1542,7 @@ if (!has_nulls[ci]) continue; const words = (nrows + 7) / 8; if (pos + words > b
 t.valid[ci] = flags; } col_loop: for (0..ncols) |ci| {
     defer dropper.to(pos);
     defer if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("  [meml] col{d} {s} rss={d}\n", .{ ci, t.cols[ci].name, rssMb() });
+    t.releaseSpillMaps();
     const nblocks_word = try rd.u32at(bytes, &pos); const int_dict_mode = (nblocks_word & 0x8000_0000) != 0; const nblocks: usize = @intCast(nblocks_word & 0x7FFFFFFF); switch (t.cols[ci].kind) { .int => {
     if (keep) |kp| {
         if (!kp[ci]) {
@@ -1928,7 +1929,12 @@ if (dcomp == 3) {
     pos += clen;
     var total: usize = 0;
     try streamDictZstd(tmp_alloc, dsrc, offsets, ndv, null, &total);
-    if (skip_dict) {
+    const spill_mb: usize = blk: {
+        const v = std.c.getenv("ZHDB_SPILL_DICT_MB") orelse break :blk 256;
+        break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 256;
+    };
+    const spill_dict = skip_dict or (spill_mb > 0 and total >= spill_mb * 1024 * 1024);
+    if (spill_dict) {
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(tmp_alloc);
         try buf.ensureTotalCapacityPrecise(tmp_alloc, total);
@@ -2016,7 +2022,23 @@ if (ci < self.data.len) {
     }
 }
 return null; } pub inline fn intAt(self: *const Table, ci: usize, ri: usize) i64 { return self.data[ci].intAt(ri);
-} pub fn narrowIntColumns(self: *Table) !void { if (std.c.getenv("ZHDB_NO_INTNARROW") != null) return; for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue; const old = self.data[ci].i64Slice() orelse continue;
+} // Drop resident pages of memfd-mapped dictionaries so a query's working set,
+// not every dictionary, is what the process keeps mapped.
+pub fn releaseSpillMaps(self: *Table) void {
+    for (self.data) |*d| {
+        switch (d.*) {
+            .strs => |*sd| {
+                if (sd.spill_map) |m| {
+                    const ptr: [*]align(std.heap.page_size_min) u8 = @constCast(m.ptr);
+                    std.posix.madvise(ptr, m.len, std.posix.MADV.DONTNEED) catch {};
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+pub fn narrowIntColumns(self: *Table) !void { if (std.c.getenv("ZHDB_NO_INTNARROW") != null) return; for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue; const old = self.data[ci].i64Slice() orelse continue;
 const st = if (ci < self.stats.len) self.stats[ci] else null; var lo: i64 = 0; var hi: i64 = 0; if (st) |ss| { if (ss.len == 0) continue; lo = ss[0].min; hi = ss[0].max; for (ss) |b| {
 lo = @min(lo, b.min); hi = @max(hi, b.max); } } else continue; const n = self.nrows; if (lo >= std.math.minInt(i8) and hi <= std.math.maxInt(i8)) { const out = try self.arena.allocator().alloc(i8, n);
 for (old[0..n], 0..) |v, i| out[i] = @intCast(v); self.data[ci] = .{ .ints8 = out }; } else if (lo >= std.math.minInt(i16) and hi <= std.math.maxInt(i16)) { const out = try self.arena.allocator().alloc(i16, n);

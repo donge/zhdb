@@ -5663,6 +5663,7 @@ fn benchProjected(
             _ = qarena.reset(.retain_capacity);
             const ba = qarena.allocator();
             const cpu0 = if (qtime) cpuUs() else 0;
+            if (engine.columnarTable("hits")) |ct| ct.releaseSpillMaps();
             const start = std.Io.Clock.now(.awake, io).nanoseconds;
             var p2 = sql.Parser.init(ba, q) catch continue;
             const st2 = p2.parseStatement() catch continue;
@@ -5726,6 +5727,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
             _ = qarena.reset(.retain_capacity);
             const a = qarena.allocator();
             const cpu0 = if (qtime) cpuUs() else 0;
+            if (engine.columnarTable("hits")) |ct| ct.releaseSpillMaps();
             const start = std.Io.Clock.now(.awake, io).nanoseconds;
             var parser = sql.Parser.init(a, q) catch continue;
             const stmt = parser.parseStatement() catch continue;
