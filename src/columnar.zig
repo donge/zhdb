@@ -1996,7 +1996,22 @@ nvals = 4; } else return error.BadSnapshot; pos += 4; var vi: usize = 0; while (
 if (nvals == 4) { vals[4] = vals[3]; vals[3] = @bitCast(@as(f64, 79.0)); } else if (nvals == 5) { } t.wb_costs = .{ .write_ns_byte = @bitCast(vals[0]), .encode_ns_row = @bitCast(vals[1]),
 .replay_ns_row = @bitCast(vals[2]), .compact_row_ns = @bitCast(vals[3]), .samples = vals[4], .scan_row_ns = @bitCast(vals[5]), .str_raw_ns = @bitCast(vals[6]), .str_dict_ns = @bitCast(vals[7]),
 }; } return t; } pub fn groupKeyPtr(self: *Table, ci: usize) ?[*]const i64 { return switch (self.data[ci]) { .ints => |a| a.ptr, else => null, }; } pub fn groupKeyIds(self: *Table, ci: usize) ?[]const u32 {
-return if (ci < self.enc.len) (if (self.enc[ci]) |e| e.ids else null) else null; } pub inline fn intAt(self: *const Table, ci: usize, ri: usize) i64 { return self.data[ci].intAt(ri);
+if (ci < self.enc.len) {
+    if (self.enc[ci]) |e| {
+        if (e.ids.len >= self.nrows) return e.ids;
+    }
+}
+// Snapshot string columns keep their dictionary ids even when no Encoding
+// was built; grouping can use them directly instead of comparing strings.
+if (ci < self.data.len) {
+    switch (self.data[ci]) {
+        .strs => |sd| {
+            if (sd.dict_ids.len >= self.nrows) return sd.dict_ids;
+        },
+        else => {},
+    }
+}
+return null; } pub inline fn intAt(self: *const Table, ci: usize, ri: usize) i64 { return self.data[ci].intAt(ri);
 } pub fn narrowIntColumns(self: *Table) !void { if (std.c.getenv("ZHDB_NO_INTNARROW") != null) return; for (self.cols, 0..) |c, ci| { if (c.kind != .int) continue; const old = self.data[ci].i64Slice() orelse continue;
 const st = if (ci < self.stats.len) self.stats[ci] else null; var lo: i64 = 0; var hi: i64 = 0; if (st) |ss| { if (ss.len == 0) continue; lo = ss[0].min; hi = ss[0].max; for (ss) |b| {
 lo = @min(lo, b.min); hi = @max(hi, b.max); } } else continue; const n = self.nrows; if (lo >= std.math.minInt(i8) and hi <= std.math.maxInt(i8)) { const out = try self.arena.allocator().alloc(i8, n);
@@ -3955,9 +3970,54 @@ const fpOf = struct { fn f(keys: []const KeySrc, row: usize) u64 { var h: u64 = 
 } return h; } }.f; const eq = struct { fn f(keys: []const KeySrc, a: usize, b: usize) bool { for (keys) |kk| { if (kk.at(a) != kk.at(b)) return false; } return true; } }.f; var ng: usize = 0;
 const collect_cap = @min(n, @max(8192, k * 64)); var i: usize = 0; while (i < collect_cap and ng < k) : (i += 1) { const ri = selection.at(i); const fp = fpOf(group_keys, ri); var idx: usize = @intCast(fp & mask);
 while (true) { if (reps[idx] == 0) { reps[idx] = @intCast(ri + 1); fps[idx] = fp; ng += 1; break; } const other: usize = reps[idx] - 1; if (fps[idx] == fp and eq(group_keys, other, ri)) break;
-idx = (idx + 1) & mask; } } if (ng < k) return null; const counts = try alloc.alloc(i64, cap); defer alloc.free(counts); @memset(counts, 0); var si: usize = 0; while (si < n) : (si += 1) {
-const ri = selection.at(si); const fp = fpOf(group_keys, ri); var idx: usize = @intCast(fp & mask); while (reps[idx] != 0) { if (fps[idx] == fp and eq(group_keys, reps[idx] - 1, ri)) {
-counts[idx] += 1; break; } idx = (idx + 1) & mask; } } const groups = try alloc.alloc(Group, ng); errdefer alloc.free(groups); const accs = try alloc.alloc(Acc, ng * specs.len); var w: usize = 0;
+idx = (idx + 1) & mask; } } if (ng < k) return null; const counts = try alloc.alloc(i64, cap); defer alloc.free(counts); @memset(counts, 0);
+{
+    // The candidate table is tiny (k entries), so the scan is bound by row
+    // throughput; split it across threads with private counters.
+    const T = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+    const part = try alloc.alloc(u64, T * cap);
+    defer alloc.free(part);
+    @memset(part, 0);
+    const W = struct {
+        keys: []const KeySrc,
+        sel: Sel,
+        reps: []const u32,
+        fps: []const u64,
+        mask: usize,
+        start: usize,
+        end: usize,
+        out: []u64,
+        fn run(w: *@This()) void {
+            var si = w.start;
+            while (si < w.end) : (si += 1) {
+                const ri = w.sel.at(si);
+                const fp = fpOf(w.keys, ri);
+                var idx: usize = @intCast(fp & w.mask);
+                while (w.reps[idx] != 0) {
+                    if (w.fps[idx] == fp and eq(w.keys, w.reps[idx] - 1, ri)) {
+                        w.out[idx] += 1;
+                        break;
+                    }
+                    idx = (idx + 1) & w.mask;
+                }
+            }
+        }
+    };
+    const chunk = (n + T - 1) / T;
+    var ws: [16]W = undefined;
+    var ths: [16]?std.Thread = undefined;
+    for (0..T) |ti| {
+        const s0 = ti * chunk;
+        const e0 = @min(s0 + chunk, n);
+        ws[ti] = .{ .keys = group_keys, .sel = selection, .reps = reps, .fps = fps, .mask = mask, .start = s0, .end = e0, .out = part[ti * cap .. (ti + 1) * cap] };
+        ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&ws[ti]}) catch null;
+        if (ths[ti] == null and s0 < e0) W.run(&ws[ti]);
+    }
+    for (0..T) |ti| if (ths[ti]) |th| th.join();
+    for (0..T) |ti| {
+        for (0..cap) |j| counts[j] += @intCast(part[ti * cap + j]);
+    }
+} const groups = try alloc.alloc(Group, ng); errdefer alloc.free(groups); const accs = try alloc.alloc(Acc, ng * specs.len); var w: usize = 0;
 for (0..cap) |idx| { if (reps[idx] == 0) continue; groups[w] = .{ .first = reps[idx] - 1, .acc_off = w * specs.len }; for (0..specs.len) |s2| { accs[w * specs.len + s2] = .{ .n = counts[idx] };
 } w += 1; } return .{ .groups = groups, .accs = accs }; } fn epochUnitCode(u: []const u8) u8 {
     if (std.ascii.eqlIgnoreCase(u, "minute")) return 1;
