@@ -3552,7 +3552,7 @@ fn groupedDistinctFast(
             var cap: usize = 1024;
             // Pre-size from the partition length (75% load): growing from 1024
             // rehashes the whole table ~2.7x the row count.
-            const need = m + m / 3 + 16;
+            const need = m + m / 8 + 16;
             // Eagerly size only small partitions; large ones (q9/q10: 6M rows
             // per thread) would allocate ~270 MB per thread up front and thrash.
             if (need <= (2 << 20)) { while (cap < need) cap <<= 1; }
