@@ -1,0 +1,8 @@
+SHOW transaction_isolation;
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SHOW transaction_isolation;
+BEGIN;
+CREATE TABLE tx(a int);
+INSERT INTO tx VALUES (1),(2);
+COMMIT;
+SELECT COUNT(*), SUM(a) FROM tx;

@@ -1,0 +1,8 @@
+read committed
+SET
+serializable
+BEGIN
+CREATE TABLE
+INSERT 0 2
+COMMIT
+2|3
