@@ -3111,9 +3111,38 @@ pub fn execAlterColumnType(self: *Engine, a: anytype) EngineError!Result {
     // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
     // so the row-store rebuild below would silently produce an empty table.
     // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
-    if (self.findColumnar(a.table) != null) {
-        setDiag("ALTER TABLE {s}: columnar tables cannot be altered yet", .{stripSchema(a.table)});
-        return error.RawDdlError;
+    if (self.findColumnar(a.table)) |ct| {
+        var ci: ?usize = null;
+        for (ct.cols, 0..) |c2, ii| {
+            if (std.ascii.eqlIgnoreCase(c2.name, a.col)) {
+                ci = ii;
+                break;
+            }
+        }
+        const idx = ci orelse return error.UnknownColumn;
+        var lw: [64]u8 = undefined;
+        const l = std.ascii.lowerString(lw[0..@min(a.type_name.len, lw.len)], a.type_name[0..@min(a.type_name.len, lw.len)]);
+        const kind: columnar.Kind = blk: {
+            if (std.mem.indexOf(u8, l, "char") != null or std.mem.indexOf(u8, l, "text") != null) break :blk .str;
+            if (std.mem.indexOf(u8, l, "float") != null or std.mem.indexOf(u8, l, "double") != null or std.mem.indexOf(u8, l, "real") != null or std.mem.indexOf(u8, l, "numeric") != null or std.mem.indexOf(u8, l, "decimal") != null) break :blk .float;
+            break :blk .int;
+        };
+        if (kind != ct.cols[idx].kind) {
+            setDiag("column \"{s}\" cannot be cast automatically to type {s}", .{ a.col, a.type_name });
+            return error.RawDdlError;
+        }
+        // Same storage kind: the change is metadata only.
+        ct.cols[idx].kind = kind;
+        if (self.find(a.table)) |rt| {
+            for (rt.cols) |*rc| {
+                if (std.ascii.eqlIgnoreCase(rc.name, a.col)) {
+                    rc.ty = switch (kind) { .float => .float, .str => .text, else => .int };
+                    rc.type_name = try self.gpa.dupe(u8, a.type_name);
+                }
+            }
+        }
+        self.schema_version += 1;
+        return .{};
     }
     var tb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(tb[0..@min(a.table.len, tb.len)], a.table[0..@min(a.table.len, tb.len)]);
