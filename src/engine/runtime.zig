@@ -2266,6 +2266,63 @@ pub fn expandGroupAliases(sel: *sql.Select) void {
         }
     }
 }
+fn gsHasColumn(exprs: []*sql.Expr, base: []const u8) bool {
+    for (exprs) |e| switch (e.*) {
+        .column => |n| if (std.ascii.eqlIgnoreCase(engine_mod.baseColName(n), base)) return true,
+        .column_idx => |c| if (std.ascii.eqlIgnoreCase(engine_mod.baseColName(c.name), base)) return true,
+        else => {},
+    };
+    return false;
+}
+fn gsNullIfAbsent(alloc: std.mem.Allocator, e: *sql.Expr, exprs: []*sql.Expr) EngineError!*sql.Expr {
+    switch (e.*) {
+        .column => |n| if (!gsHasColumn(exprs, engine_mod.baseColName(n))) {
+            const nl = try alloc.create(sql.Expr);
+            nl.* = .null_lit;
+            return nl;
+        },
+        .column_idx => |c| if (!gsHasColumn(exprs, engine_mod.baseColName(c.name))) {
+            const nl = try alloc.create(sql.Expr);
+            nl.* = .null_lit;
+            return nl;
+        },
+        else => {},
+    }
+    return e;
+}
+/// Execute a SELECT carrying GROUPING SETS / ROLLUP / CUBE by running one
+/// aggregation per grouping set and concatenating the results. Bare grouping
+/// columns that are not part of a given set become NULL, as in PostgreSQL.
+pub fn execGroupingSets(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!Result {
+    var cols: []const []const u8 = &[_][]const u8{};
+    var rows = std.ArrayList([]Value).empty;
+    defer rows.deinit(alloc);
+    for (sel.group_sets) |gs| {
+        var c = sel.*;
+        c.group_sets = &.{};
+        c.grouping_sets = false;
+        c.group_by = gs.exprs;
+        c.items = try alloc.alloc(sql.SelectItem, sel.items.len);
+        for (sel.items, 0..) |it, i| {
+            c.items[i] = it;
+            c.items[i].expr = try gsNullIfAbsent(alloc, it.expr, gs.exprs);
+        }
+        if (sel.order_by.len > 0) {
+            c.order_by = try alloc.alloc(sql.OrderItem, sel.order_by.len);
+            for (sel.order_by, 0..) |oi, i| {
+                c.order_by[i] = oi;
+                c.order_by[i].expr = try gsNullIfAbsent(alloc, oi.expr, gs.exprs);
+            }
+        }
+        self.rewriteAliases(alloc, &c);
+        expandGroupAliases(&c);
+        try self.checkGroupSemantics(alloc, &c);
+        const r = try self.execSelect(alloc, &c, true);
+        if (cols.len == 0) cols = r.columns;
+        try rows.appendSlice(alloc, r.rows);
+    }
+    return .{ .columns = cols, .rows = try alloc.dupe([]Value, rows.items) };
+}
 pub fn clearNotices() void {
     engine_mod.tls_notice_n = 0;
 }
@@ -2291,6 +2348,7 @@ pub fn exec(self: *Engine, alloc: std.mem.Allocator, stmt: sql.Stmt) EngineError
     }
     return switch (stmt) {
         .select => |s| blk: {
+            if (s.group_sets.len > 0) break :blk try self.execGroupingSets(alloc, s);
             self.rewriteAliases(alloc, s);
             expandGroupAliases(s);
             try self.checkGroupSemantics(alloc, s);

@@ -3281,6 +3281,7 @@ pub const Engine = struct {
     pub const rewriteAliases = @import("engine/runtime.zig").rewriteAliases;
     pub const rewriteSelectExprs = @import("engine/runtime.zig").rewriteSelectExprs;
     pub const expandGroupAliases = @import("engine/runtime.zig").expandGroupAliases;
+    pub const execGroupingSets = @import("engine/runtime.zig").execGroupingSets;
     pub const clearNotices = @import("engine/runtime.zig").clearNotices;
     pub const exec = @import("engine/runtime.zig").exec;
     pub const isCompressibleTypeName = @import("engine/runtime.zig").isCompressibleTypeName;

@@ -360,6 +360,7 @@ pub const From = union(enum) {
     function: struct { name: []const u8, args: []*Expr, ordinality: bool = false },
     values: [][]*Expr,
 };
+pub const GroupingSet = struct { exprs: []*Expr };
 pub const FromItem = struct { from: From, alias: ?[]const u8 = null, alias_cols: []const []const u8 = &.{}, lateral: bool = false };
 pub const Join = struct {
     table: []const u8,
@@ -392,6 +393,7 @@ pub const Select = struct {
     for_update: bool = false,
     for_share: bool = false,
     grouping_sets: bool = false,
+    group_sets: []GroupingSet = &.{},
     union_all: ?*Select = null,
     set_op: SetOp = .union_all,
     format_json: bool = false,
@@ -4727,15 +4729,63 @@ pub const Parser = struct {
             try self.expectKw("by");
             var gb = std.ArrayList(*Expr).empty;
             defer gb.deinit(self.alloc);
+            var sets = std.ArrayList(GroupingSet).empty;
+            defer sets.deinit(self.alloc);
             if (self.eatKw("grouping")) {
                 _ = self.eatKw("sets");
-                if (self.atSym(.lparen)) try self.skipParenGroup();
+                try self.expectSym(.lparen);
+                while (!self.atSym(.rparen) and self.peek().kind != .eof) {
+                    try self.expectSym(.lparen);
+                    var es = std.ArrayList(*Expr).empty;
+                    while (!self.atSym(.rparen) and self.peek().kind != .eof) {
+                        try es.append(self.alloc, try self.parseExpr());
+                        if (!self.eatSym(.comma)) break;
+                    }
+                    try self.expectSym(.rparen);
+                    try sets.append(self.alloc, .{ .exprs = try es.toOwnedSlice(self.alloc) });
+                    es.deinit(self.alloc);
+                    if (!self.eatSym(.comma)) break;
+                }
+                try self.expectSym(.rparen);
+                sel.grouping_sets = true;
+            } else if (self.atKw("rollup") or self.atKw("cube")) {
+                const is_cube = self.atKw("cube");
+                _ = self.next();
+                try self.expectSym(.lparen);
+                var es = std.ArrayList(*Expr).empty;
+                defer es.deinit(self.alloc);
+                while (!self.atSym(.rparen) and self.peek().kind != .eof) {
+                    try es.append(self.alloc, try self.parseExpr());
+                    if (!self.eatSym(.comma)) break;
+                }
+                try self.expectSym(.rparen);
+                if (is_cube) {
+                    const n = es.items.len;
+                    var mask: usize = if (n < 63) (@as(usize, 1) << @intCast(n)) else 0;
+                    while (mask > 0) {
+                        mask -= 1;
+                        var one = std.ArrayList(*Expr).empty;
+                        var bi: usize = 0;
+                        while (bi < n) : (bi += 1) {
+                            if (mask & (@as(usize, 1) << @intCast(bi)) != 0) try one.append(self.alloc, es.items[bi]);
+                        }
+                        try sets.append(self.alloc, .{ .exprs = try one.toOwnedSlice(self.alloc) });
+                        one.deinit(self.alloc);
+                    }
+                } else {
+                    var k = es.items.len + 1;
+                    while (k > 0) {
+                        k -= 1;
+                        try sets.append(self.alloc, .{ .exprs = try self.alloc.dupe(*Expr, es.items[0..k]) });
+                    }
+                }
                 sel.grouping_sets = true;
             } else while (true) {
                 try gb.append(self.alloc, try self.parseExpr());
                 if (!self.eatSym(.comma)) break;
             }
             sel.group_by = try gb.toOwnedSlice(self.alloc);
+            sel.group_sets = try sets.toOwnedSlice(self.alloc);
         }
         if (self.eatKw("having")) sel.having = try self.parseExpr();
         if (self.eatKw("order")) {
