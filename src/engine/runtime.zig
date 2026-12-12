@@ -2573,7 +2573,42 @@ pub fn exec(self: *Engine, alloc: std.mem.Allocator, stmt: sql.Stmt) EngineError
             break :blk self.execInsertSelect(alloc, ins);
         },
         .copy => |cp| if (cp.to) self.execCopyTo(alloc, cp) else self.execCopy(alloc, cp),
+        .show => |show_name| blk: {
+            const v: []const u8 = if (std.ascii.eqlIgnoreCase(show_name, "transaction_isolation"))
+                isolationName(self)
+            else if (std.ascii.eqlIgnoreCase(show_name, "server_version"))
+                "15.0"
+            else {
+                setDiag("unrecognized configuration parameter \"{s}\"", .{show_name});
+                return error.RawDdlError;
+            };
+            const cols = try alloc.alloc([]const u8, 1);
+            cols[0] = show_name;
+            const vals = try alloc.alloc(Value, 1);
+            vals[0] = .{ .text = v };
+            const rows = try alloc.alloc([]Value, 1);
+            rows[0] = vals;
+            break :blk .{ .columns = cols, .rows = rows };
+        },
         .set => |sv| {
+            {
+                var iso: ?[]const u8 = null;
+                if (std.ascii.eqlIgnoreCase(sv.name, "transaction_isolation")) iso = sv.value;
+                if (std.ascii.eqlIgnoreCase(sv.name, "transaction")) {
+                    var v = sv.value;
+                    if (std.ascii.startsWithIgnoreCase(v, "isolation")) {
+                        v = std.mem.trim(u8, v["isolation".len..], " \t");
+                        if (std.ascii.startsWithIgnoreCase(v, "level")) v = std.mem.trim(u8, v["level".len..], " \t");
+                        iso = v;
+                    }
+                }
+                if (iso) |iv| {
+                    self.isolation = parseIsolation(iv) orelse {
+                        setDiag("invalid value for parameter \"transaction_isolation\": \"{s}\"", .{iv});
+                        return error.RawDdlError;
+                    };
+                }
+            }
             if (std.ascii.eqlIgnoreCase(sv.name, "role")) {
                 const v = sv.value;
                 const n = @min(v.len, self.role_buf.len);
@@ -4458,5 +4493,20 @@ pub fn amByName(self: *Engine, name: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, name, "quad") != null) return "spgist_quad";
     if (std.mem.indexOf(u8, name, "arrayidx") != null) return "gin";
     if (std.mem.indexOf(u8, name, "brin") != null) return "brin";
+    return null;
+}
+
+pub fn isolationName(self: *Engine) []const u8 {
+    return switch (self.isolation) {
+        1 => "repeatable read",
+        2 => "serializable",
+        else => "read committed",
+    };
+}
+
+pub fn parseIsolation(v: []const u8) ?u8 {
+    if (std.ascii.eqlIgnoreCase(v, "read committed") or std.ascii.eqlIgnoreCase(v, "read_committed") or std.ascii.eqlIgnoreCase(v, "default")) return 0;
+    if (std.ascii.eqlIgnoreCase(v, "repeatable read") or std.ascii.eqlIgnoreCase(v, "repeatable_read")) return 1;
+    if (std.ascii.eqlIgnoreCase(v, "serializable")) return 2;
     return null;
 }

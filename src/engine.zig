@@ -2973,6 +2973,8 @@ pub const Engine = struct {
     agg_ctx: ?AggCtx = null,
     agg_exprs: []const *sql.Expr = &.{},
     wal: ?wal_mod.Wal = null,
+    /// 0 = read committed (default), 1 = repeatable read, 2 = serializable.
+    isolation: u8 = 0,
     txn_lock: SpinLock = .{},
     default_txn: TxnCtx = .{},
     next_txid: u64 = 1,
@@ -3240,6 +3242,7 @@ pub const Engine = struct {
     pub const curTxid = @import("engine/runtime.zig").curTxid;
     pub const openWal = @import("engine/runtime.zig").openWal;
     pub const replayWal = @import("engine/runtime.zig").replayWal;
+    pub const isolationName = @import("engine/runtime.zig").isolationName;
     pub const beginAutoSnapshot = @import("engine/runtime.zig").beginAutoSnapshot;
     pub const beginTxn = @import("engine/runtime.zig").beginTxn;
     pub const logStmt = @import("engine/runtime.zig").logStmt;

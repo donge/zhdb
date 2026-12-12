@@ -1281,10 +1281,13 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         if (std.ascii.startsWithIgnoreCase(t, "SHOW ")) {
             const show_name = std.mem.trim(u8, t[5..], " \t\r\n;");
             const is_sp = std.ascii.eqlIgnoreCase(show_name, "search_path");
+            const is_iso = std.ascii.eqlIgnoreCase(show_name, "transaction_isolation");
+            const is_ver = std.ascii.eqlIgnoreCase(show_name, "server_version");
             var cols = [_][]const u8{if (is_sp) "search_path" else "setting"};
             try sendRowDescription(alloc, writer, &cols, null, null, null);
             const sp = server.engine.currentSearchPath();
-            var row = [_]value.Value{.{ .text = if (is_sp) sp else "zhdb" }};
+            const setting: []const u8 = if (is_sp) sp else if (is_iso) server.engine.isolationName() else if (is_ver) "15.0" else "zhdb";
+            var row = [_]value.Value{.{ .text = setting }};
             try sendDataRow(alloc, writer, &row, &.{}, false);
             try writeCommandComplete(writer, "SHOW");
             continue;
@@ -1503,7 +1506,7 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
         try sendRowDescription(alloc, writer, res.columns, sample, q, oids);
         for (res.rows) |row| try sendDataRow(alloc, writer, row, oids, binary);
         var tag: [64]u8 = undefined;
-        const t = std.fmt.bufPrint(&tag, "SELECT {d}", .{res.rows.len}) catch "SELECT";
+        const t = if (stmt == .show) @as([]const u8, "SHOW") else std.fmt.bufPrint(&tag, "SELECT {d}", .{res.rows.len}) catch "SELECT";
         try writeCommandComplete(writer, t);
         return;
     }

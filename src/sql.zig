@@ -592,6 +592,7 @@ pub const Stmt = union(enum) {
     rollback_prepared: struct { gid: []const u8 },
     role_grant: struct { revoke: bool, role: []const u8, members: []const []const u8, admin_opt: ?bool = null, inherit_opt: ?bool = null, set_opt: ?bool = null, revoke_admin: bool = false, revoke_inherit: bool = false, revoke_set: bool = false },
     set: struct { name: []const u8, value: []const u8, local: bool = false },
+    show: []const u8,
     reset: []const u8,
     raw: []const u8,
     noop,
@@ -1530,6 +1531,13 @@ pub const Parser = struct {
             }
             self.skipToSemicolon();
             return .{ .refresh_matview = .{ .name = rn } };
+        }
+        if (std.ascii.eqlIgnoreCase(t.text, "show")) {
+            _ = self.next();
+            _ = self.eatKw("session");
+            const nm = try self.expectIdent();
+            self.skipToSemicolon();
+            return .{ .show = nm };
         }
         if (std.ascii.eqlIgnoreCase(t.text, "alter")) return self.parseAlter();
         if (std.ascii.eqlIgnoreCase(t.text, "set")) {
