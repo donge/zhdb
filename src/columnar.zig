@@ -6082,7 +6082,19 @@ var seen = false; for (used_bases[0..nused]) |u| { if (u != null and u.? == bc) 
 } } if (colIndex(t, g)) |ci| { try group_cols.append(alloc, @intCast(ci)); const gids = t.groupKeyIds(ci); const graw: ?[*]const i64 = t.groupKeyPtr(ci); try group_keys.append(alloc, .{
 .ids = gids, .raw = graw, .narrow = if (gids == null and graw == null and t.data[ci].isInt()) t.data[ci] else null, }); } else { const arr = (try exprEpochKey(t, alloc, g, null)) orelse return null;
 try group_cols.append(alloc, no_col); try group_keys.append(alloc, .{ .ids = null, .raw = arr.ptr }); } } var has_expr_key = false; for (group_cols.items) |gc| { if (gc == no_col) has_expr_key = true;
-} prof("agg:pre"); if (group_cols.items.len == 0 and sel.having == null and specs.len > 0) { var all_counts = true; for (specs) |sp| { if (sp.kind != .count_all and sp.kind != .count) all_counts = false;
+} prof("agg:pre"); if (group_cols.items.len == 0 and sel.having == null and specs.len > 0) { var all_counts = true; for (specs) |sp| {
+    if (sp.kind == .count_all) continue;
+    if (sp.kind == .count and sp.col < 0) continue;
+    if (sp.kind == .count) {
+        const ci: usize = @intCast(sp.col);
+        // COUNT(col) equals COUNT(*) only when the column cannot be NULL.
+        if (ci < t.valid.len and t.valid[ci] != null) {
+            all_counts = false;
+            break;
+        }
+        continue;
+    }
+    all_counts = false;
 } if (all_counts) { const vals = try alloc.alloc(Value, specs.len); for (vals) |*v| v.* = .{ .int = @intCast(selection.len()) }; return try emitScalar(t, alloc, sel, specs, vals);
 } }
 if (group_cols.items.len == 0 and specs.len > 0 and sel.having == null and selection.list == null and full_scan and t.tomb == null and specs.len <= 128) {

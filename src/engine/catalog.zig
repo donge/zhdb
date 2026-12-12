@@ -2241,7 +2241,8 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
         @memcpy(enc[0..ncols], ct.enc);
         enc[ncols] = null;
         const nulls = try gpa.alloc(u8, @max((ct.nrows + 7) / 8, 1));
-        @memset(nulls, 0xFF);
+        // Columnar convention (see putDeltaValue): a cleared bit means NULL.
+        @memset(nulls, 0x00);
         const valid = try gpa.alloc(?[]u8, ncols + 1);
         if (ct.valid.len >= ncols) @memcpy(valid[0..ncols], ct.valid[0..ncols]) else @memset(valid[0..ncols], null);
         valid[ncols] = nulls;
