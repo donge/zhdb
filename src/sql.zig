@@ -402,6 +402,8 @@ pub const CheckSpec = struct { name: []const u8, col: []const u8, text: []const 
 pub const ColumnDef = struct {
     name: []const u8,
     type_name: []const u8,
+    ref_table: []const u8 = "",
+    ref_col: []const u8 = "",
     serial: bool = false,
     not_null: bool = false,
     default_text: []const u8 = "",
@@ -2546,7 +2548,14 @@ pub const Parser = struct {
                     } else _ = self.next();
                     continue;
                 }
-                if (self.eatKw("references")) { _ = try self.expectIdent(); if (self.atSym(.lparen)) try self.skipParenGroup(); while (self.atKw("on") or self.atKw("match") or self.atKw("not") or self.atKw("deferrable") or self.atKw("initially")) _ = self.next(); continue; }
+                if (self.eatKw("references")) {
+                    cd.ref_table = try self.expectIdent();
+                    if (self.atSym(.lparen)) {
+                        _ = self.next();
+                        cd.ref_col = try self.expectIdent();
+                        while (!self.atSym(.rparen) and self.peek().kind != .eof) _ = self.next();
+                        _ = self.next();
+                    } while (self.atKw("on") or self.atKw("match") or self.atKw("not") or self.atKw("deferrable") or self.atKw("initially")) _ = self.next(); continue; }
                 if (self.eatKw("check")) {
                     const txt = try self.captureParenText();
                     const tbase = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dd| name[dd + 1 ..] else name;
@@ -5669,4 +5678,15 @@ pub fn splitStatements(alloc: std.mem.Allocator, src: []const u8) ![][]const u8 
     const tail = std.mem.trim(u8, src[start..], " \t\r\n");
     if (tail.len > 0) try out.append(alloc, tail);
     return out.toOwnedSlice(alloc);
+}
+
+test "create table captures REFERENCES" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "CREATE TABLE fc(pid int REFERENCES fp(id))");
+    const st = try p.parseStatement();
+    try std.testing.expect(st == .create_table);
+    try std.testing.expectEqual(@as(usize, 1), st.create_table.cols.len);
+    try std.testing.expectEqualStrings("fp", st.create_table.cols[0].ref_table);
+    try std.testing.expectEqualStrings("id", st.create_table.cols[0].ref_col);
 }
