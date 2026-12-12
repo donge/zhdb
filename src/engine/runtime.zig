@@ -4554,13 +4554,13 @@ pub fn lockTable(self: *Engine, alloc: std.mem.Allocator, names: []const []const
             return .{};
         }
         self.lock_flag.store(false, .release);
-        if (nowait or waited_ms >= 60_000) {
+        if (nowait or waited_ms >= 30_000) {
             setDiag("could not obtain lock on relation \"{s}\"", .{names[0]});
             return error.RawDdlError;
         }
-        var spin: usize = 0;
-        while (spin < 2000) : (spin += 1) std.Thread.yield() catch {};
-        waited_ms += 1;
+        const ts: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+        waited_ms += 2;
     }
 }
 
