@@ -2192,34 +2192,74 @@ pub fn execExtraFrom(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) 
     const base_from = sel.from orelse return self.execSelect(alloc, sel, true);
     const br = try self.scanFromTerm(alloc, base_from, sel.alias, sel.alias_cols);
     try parts.append(alloc, .{ .cols = try self.colsForResult(alloc, br, termName(base_from, sel.alias)), .rows = br.rows });
-    for (sel.extra_from) |it| {
-        const er = try self.scanFromTerm(alloc, it.from, it.alias, it.alias_cols);
-        try parts.append(alloc, .{ .cols = try self.colsForResult(alloc, er, termName(it.from, it.alias)), .rows = er.rows });
-    }
     if (std.c.getenv("ZHDB_XF_DEBUG") != null) std.debug.print("[xf] parts={d}\n", .{parts.items.len});
     var cols = std.ArrayList(Column).empty;
     defer cols.deinit(alloc);
-    for (parts.items) |p| try cols.appendSlice(alloc, p.cols);
+    for (parts.items[0].cols) |c| try cols.append(alloc, c);
     var rows = std.ArrayList([]Value).empty;
     defer rows.deinit(alloc);
-    for (parts.items[0].rows) |r0| {
-        var cur = std.ArrayList([]Value).empty;
-        try cur.append(alloc, r0);
-        for (parts.items[1..]) |p| {
-            var next = std.ArrayList([]Value).empty;
-            for (cur.items) |acc| {
-                for (p.rows) |rr| {
+    for (parts.items[0].rows) |r0| try rows.append(alloc, r0);
+    for (sel.extra_from) |it| {
+        var ecols: []Column = &.{};
+        var next = std.ArrayList([]Value).empty;
+        if (it.lateral) {
+            // A LATERAL item is evaluated once per accumulated left row, with
+            // that row bound as the outer row so the subquery can reference the
+            // columns to its left.
+            if (rows.items.len == 0) {
+                // Still need the item's column metadata even though no output
+                // row can be produced; bind an all-NULL outer row so a
+                // correlated subquery can be validated.
+                const dummy = try alloc.alloc(Value, cols.items.len);
+                for (dummy) |*v| v.* = .null;
+                const saved_or = engine_mod.tls_outer_row;
+                const saved_oc = engine_mod.tls_outer_cols;
+                engine_mod.tls_outer_row = dummy;
+                engine_mod.tls_outer_cols = cols.items;
+                const er = self.scanFromTerm(alloc, it.from, it.alias, it.alias_cols) catch |e| {
+                    engine_mod.tls_outer_row = saved_or;
+                    engine_mod.tls_outer_cols = saved_oc;
+                    return e;
+                };
+                engine_mod.tls_outer_row = saved_or;
+                engine_mod.tls_outer_cols = saved_oc;
+                ecols = try self.colsForResult(alloc, er, termName(it.from, it.alias));
+            } else for (rows.items) |acc| {
+                const saved_or = engine_mod.tls_outer_row;
+                const saved_oc = engine_mod.tls_outer_cols;
+                engine_mod.tls_outer_row = acc;
+                engine_mod.tls_outer_cols = cols.items;
+                const er = self.scanFromTerm(alloc, it.from, it.alias, it.alias_cols) catch |e| {
+                    engine_mod.tls_outer_row = saved_or;
+                    engine_mod.tls_outer_cols = saved_oc;
+                    return e;
+                };
+                engine_mod.tls_outer_row = saved_or;
+                engine_mod.tls_outer_cols = saved_oc;
+                if (ecols.len == 0) ecols = try self.colsForResult(alloc, er, termName(it.from, it.alias));
+                for (er.rows) |rr| {
                     const row = try alloc.alloc(Value, acc.len + rr.len);
                     @memcpy(row[0..acc.len], acc);
                     @memcpy(row[acc.len..], rr);
                     try next.append(alloc, row);
                 }
             }
-            cur.deinit(alloc);
-            cur = next;
+        } else {
+            const er = try self.scanFromTerm(alloc, it.from, it.alias, it.alias_cols);
+            ecols = try self.colsForResult(alloc, er, termName(it.from, it.alias));
+            for (rows.items) |acc| {
+                for (er.rows) |rr| {
+                    const row = try alloc.alloc(Value, acc.len + rr.len);
+                    @memcpy(row[0..acc.len], acc);
+                    @memcpy(row[acc.len..], rr);
+                    try next.append(alloc, row);
+                }
+            }
         }
-        try rows.appendSlice(alloc, cur.items);
-        cur.deinit(alloc);
+        try parts.append(alloc, .{ .cols = ecols, .rows = &.{} });
+        try cols.appendSlice(alloc, ecols);
+        rows.deinit(alloc);
+        rows = next;
     }
     const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{engine_mod.tls_join_seq});
     engine_mod.tls_join_seq += 1;

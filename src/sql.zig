@@ -321,7 +321,7 @@ pub fn cloneSelectDeep(a: std.mem.Allocator, s: *Select) std.mem.Allocator.Error
         .extra_from = blk2: {
             const xs = try a.alloc(FromItem, s.extra_from.len);
             for (s.extra_from, 0..) |it, k| {
-                var ni = FromItem{ .from = it.from, .alias = it.alias };
+                var ni = FromItem{ .from = it.from, .alias = it.alias, .lateral = it.lateral };
                 switch (it.from) {
                     .function => |f| {
                         const ar = try a.alloc(*Expr, f.args.len);
@@ -360,7 +360,7 @@ pub const From = union(enum) {
     function: struct { name: []const u8, args: []*Expr, ordinality: bool = false },
     values: [][]*Expr,
 };
-pub const FromItem = struct { from: From, alias: ?[]const u8 = null, alias_cols: []const []const u8 = &.{} };
+pub const FromItem = struct { from: From, alias: ?[]const u8 = null, alias_cols: []const []const u8 = &.{}, lateral: bool = false };
 pub const Join = struct {
     table: []const u8,
     on: *Expr,
@@ -4217,6 +4217,7 @@ pub const Parser = struct {
         defer extra.deinit(self.alloc);
         while (self.eatSym(.comma)) {
             _ = self.eatKw("only");
+            const is_lateral = self.eatKw("lateral");
             var item: From = undefined;
             if (self.atSym(.lparen)) {
                 _ = self.next();
@@ -4278,7 +4279,7 @@ pub const Parser = struct {
                 try self.expectSym(.rparen);
                 acols = try ac.toOwnedSlice(self.alloc);
             }
-            try extra.append(self.alloc, .{ .from = item, .alias = ialias, .alias_cols = acols });
+            try extra.append(self.alloc, .{ .from = item, .alias = ialias, .alias_cols = acols, .lateral = is_lateral });
         }
         return extra.toOwnedSlice(self.alloc);
     }
@@ -4485,6 +4486,7 @@ pub const Parser = struct {
                     defer extra.deinit(self.alloc);
                     while (self.eatSym(.comma)) {
                         _ = self.eatKw("only");
+                        const is_lateral = self.eatKw("lateral");
                         var item: From = undefined;
                         if (self.atSym(.lparen)) {
                             _ = self.next();
@@ -4547,7 +4549,7 @@ pub const Parser = struct {
                             try self.expectSym(.rparen);
                             acols = try ac.toOwnedSlice(self.alloc);
                         }
-                        try extra.append(self.alloc, .{ .from = item, .alias = ialias, .alias_cols = acols });
+                        try extra.append(self.alloc, .{ .from = item, .alias = ialias, .alias_cols = acols, .lateral = is_lateral });
                     }
                     sel.extra_from = try extra.toOwnedSlice(self.alloc);
                 }
