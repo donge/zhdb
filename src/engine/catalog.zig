@@ -2337,6 +2337,12 @@ pub fn treeHasCol(self: *Engine, t: *Table, col: []const u8, depth: usize) bool 
     return false;
 }
 pub fn execLockTable(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+    {
+        var lower: [64]u8 = undefined;
+        const ln = std.ascii.lowerString(lower[0..@min(a.mode.len, lower.len)], a.mode[0..@min(a.mode.len, lower.len)]);
+        const exclusive = std.mem.indexOf(u8, ln, "share") == null;
+        _ = try self.lockTable(alloc, a.names, exclusive, a.nowait);
+    }
     if (a.nowait) {
         for (a.names) |nm0| {
             if (self.preparedDropped(self.resolveTableName(nm0))) {

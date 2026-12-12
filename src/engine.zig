@@ -1661,6 +1661,11 @@ pub const Result = struct {
     copy_out: ?[]const u8 = null,
     copy_cols: usize = 0,
 };
+pub const TblLock = struct { name: []const u8, exclusive: bool, owner: u64 };
+/// Set per connection thread by the wire layer so lock ownership never races
+/// between concurrent sessions.
+pub threadlocal var lock_owner: u64 = 0;
+
 pub const RowCtx = struct {
     row: ?[]Value,
     group: ?[]const []Value = null,
@@ -2975,6 +2980,8 @@ pub const Engine = struct {
     wal: ?wal_mod.Wal = null,
     /// 0 = read committed (default), 1 = repeatable read, 2 = serializable.
     isolation: u8 = 0,
+    lock_flag: std.atomic.Value(bool) = .init(false),
+    tbl_locks: std.ArrayListUnmanaged(TblLock) = .empty,
     txn_lock: SpinLock = .{},
     default_txn: TxnCtx = .{},
     next_txid: u64 = 1,
@@ -3243,6 +3250,8 @@ pub const Engine = struct {
     pub const openWal = @import("engine/runtime.zig").openWal;
     pub const replayWal = @import("engine/runtime.zig").replayWal;
     pub const isolationName = @import("engine/runtime.zig").isolationName;
+    pub const lockTable = @import("engine/runtime.zig").lockTable;
+    pub const releaseLocks = @import("engine/runtime.zig").releaseLocks;
     pub const beginAutoSnapshot = @import("engine/runtime.zig").beginAutoSnapshot;
     pub const beginTxn = @import("engine/runtime.zig").beginTxn;
     pub const logStmt = @import("engine/runtime.zig").logStmt;

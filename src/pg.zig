@@ -1,4 +1,5 @@
 const std = @import("std");
+var next_conn_id = std.atomic.Value(u64).init(1);
 const builtin = @import("builtin");
 const sql = @import("sql.zig");
 const storage = @import("storage.zig");
@@ -152,6 +153,9 @@ fn gcLoop(server: *Server, io: std.Io) void {
     }
 }
 fn handleConnection(server: *Server, io: std.Io, stream: std.Io.net.Stream) void {
+    const cid = next_conn_id.fetchAdd(1, .monotonic);
+    engine_mod.lock_owner = cid;
+    defer server.engine.releaseLocks();
     engine_mod.setPgFloatStyle(true);
     const gpa = std.heap.page_allocator;
     _ = gpa;
@@ -1275,6 +1279,10 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             continue;
         }
         if (shimStatement(t)) |tag| {
+            // BEGIN/COMMIT/ROLLBACK are answered here without going through the
+            // engine, so transaction-scoped state (table locks) must be released
+            // explicitly at the end of the transaction.
+            if (std.mem.eql(u8, tag, "COMMIT") or std.mem.eql(u8, tag, "ROLLBACK")) server.engine.releaseLocks();
             try writeCommandComplete(writer, tag);
             continue;
         }
@@ -1520,6 +1528,7 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
         .drop_table => "DROP TABLE",
         .truncate => "TRUNCATE TABLE",
         .alter_add_column, .alter_column_type, .alter_rename_column, .alter_column_default, .alter_not_null, .alter_column_storage, .alter_column_compression, .alter_reloptions, .alter_replident, .alter_table_typed, .alter_table_owner => "ALTER TABLE",
+        .lock_table => "LOCK TABLE",
         .alter_role => "ALTER ROLE",
         .alter_schema_owner, .alter_schema_rename => "ALTER SCHEMA",
         else => "SET",

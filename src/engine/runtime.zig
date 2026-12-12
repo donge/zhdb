@@ -1939,6 +1939,8 @@ pub fn clearXactAdv(self: *Engine) void {
     if (any) self.invalidateCatalogs();
 }
 pub fn commitTxn(self: *Engine, io: std.Io) !void {
+    // Table locks are transaction-scoped.
+    self.releaseLocks();
     if (!self.inTxn()) {
         engine_mod.pushWarning("there is no transaction in progress", "", "");
         return;
@@ -1985,6 +1987,8 @@ pub fn commitTxn(self: *Engine, io: std.Io) !void {
     self.removeInFlight(ctx.txid);
 }
 pub fn rollbackTxn(self: *Engine) void {
+    // Table locks are transaction-scoped.
+    self.releaseLocks();
     if (!self.inTxn()) {
         engine_mod.pushWarning("there is no transaction in progress", "", "");
         return;
@@ -4509,4 +4513,68 @@ pub fn parseIsolation(v: []const u8) ?u8 {
     if (std.ascii.eqlIgnoreCase(v, "repeatable read") or std.ascii.eqlIgnoreCase(v, "repeatable_read")) return 1;
     if (std.ascii.eqlIgnoreCase(v, "serializable")) return 2;
     return null;
+}
+
+pub fn lockTable(self: *Engine, alloc: std.mem.Allocator, names: []const []const u8, exclusive: bool, nowait: bool) EngineError!Result {
+    _ = alloc;
+    if (!self.inTxn()) {
+        setDiag("LOCK TABLE can only be used in transaction blocks", .{});
+        return error.RawDdlError;
+    }
+    const owner = engine_mod.lock_owner;
+    var waited_ms: usize = 0;
+    while (true) {
+        while (self.lock_flag.swap(true, .acquire)) std.Thread.yield() catch {};
+        var conflict = false;
+        outer: for (names) |nm| {
+            for (self.tbl_locks.items) |l| {
+                if (l.owner == owner) continue;
+                if (!std.ascii.eqlIgnoreCase(l.name, nm)) continue;
+                if (exclusive or l.exclusive) {
+                    conflict = true;
+                    break :outer;
+                }
+            }
+        }
+        if (!conflict) {
+            var i: usize = 0;
+            while (i < names.len) : (i += 1) {
+                const nm = self.gpa.dupe(u8, names[i]) catch {
+                    self.lock_flag.store(false, .release);
+                    return error.OutOfMemory;
+                };
+                self.tbl_locks.append(self.gpa, .{ .name = nm, .exclusive = exclusive, .owner = owner }) catch {
+                    self.gpa.free(nm);
+                    self.lock_flag.store(false, .release);
+                    return error.OutOfMemory;
+                };
+            }
+            if (std.c.getenv("ZHDB_LOCK_TRACE") != null) std.debug.print("[lock] acquire {s} excl={} owner={d}\n", .{ names[0], exclusive, owner });
+            self.lock_flag.store(false, .release);
+            return .{};
+        }
+        self.lock_flag.store(false, .release);
+        if (nowait or waited_ms >= 60_000) {
+            setDiag("could not obtain lock on relation \"{s}\"", .{names[0]});
+            return error.RawDdlError;
+        }
+        var spin: usize = 0;
+        while (spin < 2000) : (spin += 1) std.Thread.yield() catch {};
+        waited_ms += 1;
+    }
+}
+
+pub fn releaseLocks(self: *Engine) void {
+    while (self.lock_flag.swap(true, .acquire)) std.Thread.yield() catch {};
+    defer self.lock_flag.store(false, .release);
+    var i: usize = 0;
+    var removed: usize = 0;
+    while (i < self.tbl_locks.items.len) {
+        if (self.tbl_locks.items[i].owner == engine_mod.lock_owner) {
+            const l = self.tbl_locks.orderedRemove(i);
+            self.gpa.free(l.name);
+            removed += 1;
+        } else i += 1;
+    }
+    if (std.c.getenv("ZHDB_LOCK_TRACE") != null) std.debug.print("[lock] release owner={d} removed={d} remaining={d}\n", .{ engine_mod.lock_owner, removed, self.tbl_locks.items.len });
 }
