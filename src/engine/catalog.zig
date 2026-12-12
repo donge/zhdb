@@ -2257,6 +2257,12 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
         ct.valid = valid;
         ct.stats = stats;
         ct.keyidx = kx;
+        // Column-sum caches predate this column: invalidate them so COUNT and
+        // the aggregate fast paths recompute from the data (and honour the new
+        // column's all-NULL bitmap) instead of using a stale/default count.
+        ct.col_sum = &.{};
+        ct.col_sum_ready = &.{};
+        ct.grp_len_cache = null;
         // Keep the row-store schema in sync (projections may resolve columns
         // through it). Row-store null bitmaps use the inverted convention:
         // bit 0 means NULL.
