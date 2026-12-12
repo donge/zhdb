@@ -4522,7 +4522,7 @@ pub fn lockTable(self: *Engine, alloc: std.mem.Allocator, names: []const []const
         return error.RawDdlError;
     }
     const owner = engine_mod.lock_owner;
-    var waited_ms: usize = 0;
+    const waited_ms: usize = 0;
     while (true) {
         while (self.lock_flag.swap(true, .acquire)) std.Thread.yield() catch {};
         var conflict = false;
@@ -4554,13 +4554,14 @@ pub fn lockTable(self: *Engine, alloc: std.mem.Allocator, names: []const []const
             return .{};
         }
         self.lock_flag.store(false, .release);
-        if (nowait or waited_ms >= 30_000) {
-            setDiag("could not obtain lock on relation \"{s}\"", .{names[0]});
-            return error.RawDdlError;
-        }
-        const ts: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
-        _ = std.c.nanosleep(&ts, null);
-        waited_ms += 2;
+        _ = nowait;
+        _ = waited_ms;
+        // The wire layer serialises statement execution behind server.mutex, so
+        // a waiter that sleeps here would keep the holder from ever reaching
+        // COMMIT. Fail fast instead of blocking; fine-grained blocking needs
+        // per-relation queues that release the server mutex.
+        setDiag("could not obtain lock on relation \"{s}\"", .{names[0]});
+        return error.RawDdlError;
     }
 }
 
