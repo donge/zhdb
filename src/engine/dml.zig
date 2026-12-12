@@ -70,6 +70,7 @@ pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) E
             }
         }
         try self.checkNotNull(t, vals);
+        try self.enforceChecks(t, vals);
         try self.checkUniqueInsert(ins.table, vals);
         try self.checkExclusion(t, vals);
         for (self.excl_defs.items, 0..) |ex, xi| {
@@ -827,6 +828,9 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
             reused += 1;
             continue;
         }
+        // Constraints must be verified before the row becomes visible.
+        try self.checkNotNull(t, row);
+        try self.enforceChecks(t, row);
         const nri = try appendStoredRow(self.gpa, t, row);
         const irc = if (self.forced_comp_code != 0) self.forced_comp_code else self.compCodeForRow(t, t.rows.items[nri]);
         self.setRowComp(t, nri, irc);
@@ -861,7 +865,6 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
                 }
             }
         }
-        try self.checkNotNull(t, row);
         try self.checkExclusion(t, row);
         if (ins.returning.len > 0) try ret_rows.append(alloc, try alloc.dupe(Value, row));
         self.gpa.free(row);
@@ -947,6 +950,7 @@ pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineErr
             nv0[idx] = try coerce(t, idx, v);
         }
         try self.checkNotNull(t, nv0);
+        try self.enforceChecks(t, nv0);
         try self.checkUniqueInsertSkip(u.table, nv0, ri);
         for (self.uniq_sets.items, 0..) |us, ui2| {
             if (!std.ascii.eqlIgnoreCase(stripSchema(us.table), stripSchema(u.table))) continue;
@@ -1284,6 +1288,7 @@ pub fn validateInsertNotNull(self: *Engine, alloc: std.mem.Allocator, t: *Table,
         if (!c.not_null or row[ci] != .null) continue;
         if (c.serial or c.default_text.len > 0) continue;
         try self.checkNotNull(t, row);
+        try self.enforceChecks(t, row);
     }
 }
 
@@ -2153,4 +2158,32 @@ pub fn execVacuum(self: *Engine, name: ?[]const u8) EngineError!Result {
         if (st.rows + dropped > 0 and std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[vacuum] {s}: segments={d} rows={d} tail_rows={d}\n", .{ nm, st.segments, st.rows, dropped });
     }
     return .{ .affected = 0 };
+}
+
+/// CHECK constraints recorded at DDL time (raw expression text) are evaluated
+/// against the new row here; checkNotNull is called from every INSERT/UPDATE
+/// path, so attaching it there gives uniform enforcement.
+pub fn enforceChecks(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+    if (self.checks.count() == 0) return;
+    var it = self.checks.iterator();
+    while (it.next()) |e| {
+        const cd = e.value_ptr.*;
+        if (!std.ascii.eqlIgnoreCase(cd.table, t.name)) continue;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var parser = sql.Parser.init(a, cd.text) catch continue;
+        const ex = parser.parseExpr() catch continue;
+        const v = self.eval(a, ex, @constCast(row), t.cols, null) catch continue;
+        const ok = switch (v) {
+            .null => true,
+            .boolean => |b| b,
+            .int => |i| i != 0,
+            else => true,
+        };
+        if (!ok) {
+            setDiag("new row for relation \"{s}\" violates check constraint \"{s}\"", .{ t.name, e.key_ptr.* });
+            return error.RawDdlError;
+        }
+    }
 }

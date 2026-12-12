@@ -3126,6 +3126,7 @@ pub const Engine = struct {
     pub const execExplainOff = @import("engine/plan.zig").execExplainOff;
     pub const execAnalyze = @import("engine/plan.zig").execAnalyze;
     pub const ensureStats = @import("engine/plan.zig").ensureStats;
+    pub const enforceChecks = @import("engine/dml.zig").enforceChecks;
     pub const execInsertSelect = @import("engine/dml.zig").execInsertSelect;
     pub const copyFromData = @import("engine/dml.zig").copyFromData;
     pub const emitCopyProgress = @import("engine/dml.zig").emitCopyProgress;
