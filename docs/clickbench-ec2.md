@@ -23,6 +23,14 @@
 > A same-machine 4-way comparison against DuckDB 2.1, pgrust and Umbra is in
 > [`clickbench-100m-comparison.md`](clickbench-100m-comparison.md).
 >
+> **100M x 105-column loader notes.** The table is 10.5B values, beyond 2^32.
+> The one-pass loader's 32-bit offsets segfault on this shape, so the
+> submission harness sets `ZHDB_NO_ONEPASS2=1` and uses the two-pass loader.
+> Dictionary encoding is capped at 2M distinct groups for both int and string
+> columns; the unique HID / OriginalURL / Params columns would otherwise spend
+> hours growing hash maps. High-cardinality columns stay raw and remain
+> queryable; the low-cardinality group-by columns keep their encodings.
+>
 > The 105-column path is validated on a 1M-row slice: 43/43 queries, zero
 > errors, with `EventDate` loaded as text so the ISO literals compare
 > correctly. The 1M × 105-column server baseline is 455 MiB; the 100M
