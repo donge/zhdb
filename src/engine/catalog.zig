@@ -2200,12 +2200,64 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
 }
 pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
     try self.typedTableGuard(a.table, "cannot add column to typed table");
-    // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
-    // so the row-store rebuild below would silently produce an empty table.
-    // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
-    if (self.findColumnar(a.table) != null) {
-        setDiag("ALTER TABLE {s}: columnar tables cannot be altered yet", .{stripSchema(a.table)});
-        return error.RawDdlError;
+    // Columnar tables keep rows in the columnar store, so the row-store rebuild
+    // below would produce an empty table. Append the column in place instead:
+    // existing column buffers are shared, the new column is all-NULL, nrows is
+    // unchanged.
+    if (self.findColumnar(a.table)) |ct| {
+        const gpa = self.gpa;
+        const ncols = ct.cols.len;
+        const kind: columnar.Kind = blk: {
+            var lw: [64]u8 = undefined;
+            const l = std.ascii.lowerString(lw[0..@min(a.type_name.len, lw.len)], a.type_name[0..@min(a.type_name.len, lw.len)]);
+            if (std.mem.indexOf(u8, l, "char") != null or std.mem.indexOf(u8, l, "text") != null) break :blk .str;
+            if (std.mem.indexOf(u8, l, "float") != null or std.mem.indexOf(u8, l, "double") != null or std.mem.indexOf(u8, l, "real") != null or std.mem.indexOf(u8, l, "numeric") != null or std.mem.indexOf(u8, l, "decimal") != null) break :blk .float;
+            break :blk .int;
+        };
+        const nm = try gpa.dupe(u8, a.col);
+        const cols = try gpa.alloc(columnar.Column, ncols + 1);
+        @memcpy(cols[0..ncols], ct.cols);
+        cols[ncols] = .{ .name = nm, .kind = kind };
+        const data = try gpa.alloc(columnar.Data, ncols + 1);
+        @memcpy(data[0..ncols], ct.data);
+        switch (kind) {
+            .float => {
+                const v = try gpa.alloc(f64, ct.nrows);
+                @memset(v, 0);
+                data[ncols] = .{ .floats = v };
+            },
+            .str => {
+                const offs = try gpa.alloc(u32, ct.nrows + 1);
+                @memset(offs, 0);
+                data[ncols] = .{ .strs = .{ .offsets = offs, .bytes = &.{} } };
+            },
+            else => {
+                const v = try gpa.alloc(i8, ct.nrows);
+                @memset(v, 0);
+                data[ncols] = .{ .ints8 = v };
+            },
+        }
+        const enc = try gpa.alloc(?columnar.Encoding, ncols + 1);
+        @memcpy(enc[0..ncols], ct.enc);
+        enc[ncols] = null;
+        const nulls = try gpa.alloc(u8, @max((ct.nrows + 7) / 8, 1));
+        @memset(nulls, 0xFF);
+        const valid = try gpa.alloc(?[]u8, ncols + 1);
+        if (ct.valid.len >= ncols) @memcpy(valid[0..ncols], ct.valid[0..ncols]) else @memset(valid[0..ncols], null);
+        valid[ncols] = nulls;
+        const stats = try gpa.alloc(?[]columnar.BlockStat, ncols + 1);
+        if (ct.stats.len >= ncols) @memcpy(stats[0..ncols], ct.stats[0..ncols]) else @memset(stats[0..ncols], null);
+        stats[ncols] = null;
+        const kx = try gpa.alloc(?*columnar.KeyIndex, ncols + 1);
+        if (ct.keyidx.len >= ncols) @memcpy(kx[0..ncols], ct.keyidx[0..ncols]) else @memset(kx[0..ncols], null);
+        kx[ncols] = null;
+        ct.cols = cols;
+        ct.data = data;
+        ct.enc = enc;
+        ct.valid = valid;
+        ct.stats = stats;
+        ct.keyidx = kx;
+        return .{};
     }
     if (self.find(a.table) != null and !self.isOwnerRole("table", a.table)) {
         setDiag("must be owner of table {s}", .{stripSchema(a.table)});
