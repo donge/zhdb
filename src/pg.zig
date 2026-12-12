@@ -1346,6 +1346,10 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             server.locks.acquire(owner, name, 5_000_000_000) catch |e| {
                 if (e == error.DeadlockDetected) {
                     try sendError(alloc, writer, "40P01", "deadlock detected");
+                } else if (server.engine.isolation == 2) {
+                    // Serializable transactions surface a concurrent write as a
+                    // serialization failure, not as a lock timeout.
+                    try sendError(alloc, writer, "40001", "could not serialize access due to concurrent update");
                 } else {
                     try sendError(alloc, writer, "55P03", "lock timeout");
                 }
