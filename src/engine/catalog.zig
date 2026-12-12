@@ -2257,6 +2257,23 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
         ct.valid = valid;
         ct.stats = stats;
         ct.keyidx = kx;
+        // Keep the row-store schema in sync (projections may resolve columns
+        // through it). Row-store null bitmaps use the inverted convention:
+        // bit 0 means NULL.
+        if (self.find(a.table)) |rt| {
+            const rn = rt.cols.len;
+            const rc = try gpa.alloc(@TypeOf(rt.cols[0]), rn + 1);
+            @memcpy(rc[0..rn], rt.cols);
+            rc[rn] = .{ .name = nm, .ty = switch (kind) { .float => .float, .str => .text, else => .int } };
+            rt.cols = rc;
+            const rnrows = rt.rows.items.len;
+            const rnull = try gpa.alloc(u8, @max((rnrows + 7) / 8, 1));
+            @memset(rnull, 0);
+            const rnulls = try gpa.alloc(?[]u8, rn + 1);
+            if (rt.nulls.len >= rn) @memcpy(rnulls[0..rn], rt.nulls[0..rn]) else @memset(rnulls[0..rn], null);
+            rnulls[rn] = rnull;
+            rt.nulls = rnulls;
+        }
         return .{};
     }
     if (self.find(a.table) != null and !self.isOwnerRole("table", a.table)) {
