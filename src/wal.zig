@@ -20,7 +20,10 @@ pub const Wal = struct {
         const f = try std.Io.Dir.cwd().createFile(io, self.path, .{ .truncate = false });
         defer f.close(io);
         try f.writePositionalAll(io, self.buf.items[self.flushed..], self.flushed);
-        f.sync(io) catch {};
+        // Durability: a commit is only acknowledged after these bytes are on
+        // stable storage. Swallowing the error would let the server report
+        // success for a write that a crash can lose.
+        try f.sync(io);
         self.flushed = self.buf.items.len;
     }
     pub fn appendStmt(self: *Wal, gpa: std.mem.Allocator, text: []const u8) !void {
@@ -54,3 +57,45 @@ pub const Wal = struct {
         return out.toOwnedSlice(gpa);
     }
 };
+
+test "wal: only committed statements are replayed" {
+    const a = std.testing.allocator;
+    var w = Wal.init("unused");
+    defer w.deinit(a);
+    try w.appendStmt(a, "INSERT A");
+    try w.appendCommit(a);
+    try w.appendStmt(a, "INSERT B"); // no commit marker: must not replay
+    const out = try w.committed(a, w.buf.items);
+    defer a.free(out);
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqualStrings("INSERT A", out[0]);
+}
+
+test "wal: torn tail is ignored" {
+    const a = std.testing.allocator;
+    var w = Wal.init("unused");
+    defer w.deinit(a);
+    try w.appendStmt(a, "INSERT A");
+    try w.appendCommit(a);
+    const committed_len = w.buf.items.len;
+    try w.appendStmt(a, "INSERT B");
+    try w.appendCommit(a);
+    // Simulate a crash in the middle of the second record's text.
+    const cut = committed_len + 4 + 3;
+    const out = try w.committed(a, w.buf.items[0..@min(cut, w.buf.items.len)]);
+    defer a.free(out);
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqualStrings("INSERT A", out[0]);
+}
+
+test "wal: truncated length prefix is ignored" {
+    const a = std.testing.allocator;
+    var w = Wal.init("unused");
+    defer w.deinit(a);
+    try w.appendStmt(a, "INSERT A");
+    try w.appendCommit(a);
+    try w.buf.appendSlice(a, &[_]u8{ 9, 0 }); // half a length prefix
+    const out = try w.committed(a, w.buf.items);
+    defer a.free(out);
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+}
