@@ -552,7 +552,7 @@ if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)
     }
     if (taken > 1000 and uniq.count() * 100 > taken * 98) return;
 }
-const limit: usize = @max(1024, self.nrows / 4); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
+const limit: usize = @min(@max(1024, self.nrows / 4), 2_000_000); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } } const ids: []u32 = if (ok) try a.alloc(u32, self.nrows) else try a.alloc(u32, 0); if (ok) { for (0..self.nrows) |ri| { ids[ri] = map.get(self.data[ci].intAt(ri)).?; }
 const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
