@@ -1,5 +1,9 @@
 # ClickBench 10M / 43 queries (2026-12-03)
 
+> Historical 10M report. The 100M development projection is now verified at
+> load 96.4 s / 4.41 GB / hot ≈3.5 s on `c8g.4xlarge`; see
+> [`clickbench-ec2.md`](clickbench-ec2.md) and `clickbench/zhdb/`.
+
 Environment: Apple M4 / 16 GB, macOS, same machine and time window.
 Data: official ClickBench `hits` 10M rows projected to the 25 columns used by
 the 43-query suite (`bench/hits_10m_25col.tsv`).

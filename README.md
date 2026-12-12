@@ -21,7 +21,8 @@ PostgreSQL regression suite and the full 43-query ClickBench workload.
 | PostgreSQL 18.6 official regression | **100 / 100 files** byte-for-byte |
 | Internal regression suites | **18 passed, 0 failed** |
 | ClickBench 10M × 43 queries | **43 / 43**, validated against DuckDB |
-| Source size | **49,635 lines** of Zig (budget: 50,000) |
+| ClickBench 100M projection | **43 / 43**, load 96.4 s · 4.41 GB · hot ≈3.5 s |
+| Source size | **60,603 non-test lines** (budget: 61,000) |
 | Wire protocol | SCRAM-SHA-256, TLS 1.3, CancelRequest, simple + extended query, COPY |
 | License | AGPL-3.0 |
 
@@ -47,6 +48,19 @@ on-disk footprint after loading.
 The full measurement log lives in `bench/CLICKBENCH.md` in the development
 tree (the 25-column TSV and the 43-query file are not vendored here). The
 regression harness is [`tests/clickbench43_test.sh`](tests/clickbench43_test.sh).
+
+### 100M rows (development projection)
+
+On the official `c8g.4xlarge` class (16 vCPU, 30 GiB), a **25-column
+projection** of the official 100M hits dataset (the columns the 43 queries
+actually touch) loads in **96.4 s**, produces a **4,407,947,749-byte**
+snapshot, and runs all 43 queries in **3,511–3,522 ms** (best of 3) with an
+**8,590 MiB** projected server peak.
+
+This is a development harness, not a submittable ClickBench result:
+ClickBench loads the full 105-column table. The official 105-column entry,
+including the cold-run protocol and the result JSON, lives in
+[`clickbench/zhdb/`](clickbench/zhdb/).
 
 ## Quick start
 

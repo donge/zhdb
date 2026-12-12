@@ -19,7 +19,8 @@
 | PostgreSQL 18.6 官方回归 | **100 / 100 个文件**逐字节匹配 |
 | 内部回归套件 | **18 通过，0 失败** |
 | ClickBench 10M × 43 条 | **43 / 43**，已与 DuckDB 对拍 |
-| Zig 源码规模 | **49,635 行**（预算 50,000） |
+| ClickBench 100M 投影 | **43 / 43**，加载 96.4 s · 4.41 GB · 热查询约 3.5 s |
+| Zig 源码规模 | **60,603 行非测试代码**（预算 61,000） |
 | 线协议 | SCRAM-SHA-256、TLS 1.3、CancelRequest、简单/扩展查询、COPY |
 | 许可证 | AGPL-3.0 |
 
@@ -42,6 +43,17 @@
 
 完整测量记录在开发树的 `bench/CLICKBENCH.md`（25 列 TSV 与 43 条 SQL 不随仓库分发）。
 回归脚本见 [`tests/clickbench43_test.sh`](tests/clickbench43_test.sh)。
+
+### 100M 行（开发用投影）
+
+在官方 `c8g.4xlarge` 机型的等价机器上（16 vCPU、30 GiB），对官方 100M hits
+数据取 **25 列投影**（43 条查询实际用到的列）：加载 **96.4 s**，快照
+**4,407,947,749 B**，43 条查询热跑 **3,511–3,522 ms**（3 次取最优），服务端
+投影峰值 **8,590 MiB**。
+
+这是开发用口径，不是可提交的 ClickBench 结果：ClickBench 要求加载完整的
+105 列全表。正式 105 列入口、冷跑协议与结果 JSON 见
+[`clickbench/zhdb/`](clickbench/zhdb/)。
 
 ## 快速开始
 
