@@ -817,7 +817,14 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
             if (self.routeHashPartition(t, row)) |child| { try self.insertRow(child, row); self.gpa.free(row); count += 1; continue; }
         }
         try self.checkDefaultPartition(t, row);
-        try self.checkUniqueInsert(ins.table, row);
+        self.checkUniqueInsert(ins.table, row) catch |e| {
+            // ON CONFLICT DO NOTHING: skip the conflicting row.
+            if (self.suppress_dup) {
+                self.gpa.free(row);
+                continue;
+            }
+            return e;
+        };
         self.checkUnique(ins.table, t, row) catch |e| {
             self.gpa.free(row);
             return e;

@@ -2985,6 +2985,8 @@ pub const Engine = struct {
     /// Bumped by every executed DDL statement; observable via SHOW schema_version.
     schema_version: u64 = 1,
     fks: std.ArrayListUnmanaged(Fk) = .empty,
+    /// True while executing INSERT ... ON CONFLICT DO NOTHING.
+    suppress_dup: bool = false,
     tbl_locks: std.ArrayListUnmanaged(TblLock) = .empty,
     txn_lock: SpinLock = .{},
     default_txn: TxnCtx = .{},

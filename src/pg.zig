@@ -1433,7 +1433,9 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         if (shared_global) server.mutex.lockSharedUncancelable(io) else server.mutex.lockUncancelable(io);
         if (in_txn) server.engine.setTxnContext(&conn.txn);
         dropTablePages(io, server);
+        server.engine.suppress_dup = containsIgnoreCase(t, "on conflict") and containsIgnoreCase(t, "do nothing");
         const res = server.engine.exec(a, stmt) catch |e| {
+            server.engine.suppress_dup = false;
             conn.last_error = true;
             conn.aborted_txn = in_txn and !std.ascii.startsWithIgnoreCase(t, "PREPARE TRANSACTION");
             server.engine.resetTxnContext();
@@ -1788,4 +1790,13 @@ fn describeQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, writer: 
         try writeMsg(writer, MSG_NO_DATA, "");
     }
     try writer.flush();
+}
+
+fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or hay.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i .. i + needle.len], needle)) return true;
+    }
+    return false;
 }
