@@ -1516,6 +1516,9 @@ fn sendResult(alloc: std.mem.Allocator, writer: *std.Io.Writer, res: engine_mod.
         .create_table => "CREATE TABLE",
         .drop_table => "DROP TABLE",
         .truncate => "TRUNCATE TABLE",
+        .alter_add_column, .alter_column_type, .alter_rename_column, .alter_column_default, .alter_not_null, .alter_column_storage, .alter_column_compression, .alter_reloptions, .alter_replident, .alter_table_typed, .alter_table_owner => "ALTER TABLE",
+        .alter_role => "ALTER ROLE",
+        .alter_schema_owner, .alter_schema_rename => "ALTER SCHEMA",
         else => "SET",
     };
     var tag: [96]u8 = undefined;

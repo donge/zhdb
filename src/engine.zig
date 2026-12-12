@@ -4182,7 +4182,7 @@ pub fn ctxScalar(c: EvalCtx, e: *sql.Expr, idx: usize) Value {
                 if (cc.idx >= ct.cols.len) break :blk .null;
                 if (ct.isNull(cc.idx, idx)) break :blk .null;
                 break :blk switch (ct.data[cc.idx]) {
-                    .ints, .ints8, .ints16, .ints32 => .{ .int = ct.data[cc.idx].intAt(idx) },
+                    .ints, .ints8, .ints16, .ints32 => if (ct.isNull(cc.idx, idx)) .null else .{ .int = ct.data[cc.idx].intAt(idx) },
                     .floats => |v| .{ .float = v[idx] },
                     .strs => |sd| .{ .text = sd.at(idx) },
                 };
