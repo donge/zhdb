@@ -2139,6 +2139,13 @@ pub fn execAlterColumnDefault(self: *Engine, alloc: std.mem.Allocator, a: anytyp
     return .{};
 }
 pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+    // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
+    // so the row-store rebuild below would silently produce an empty table.
+    // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
+    if (self.findColumnar(a.table) != null) {
+        setDiag("ALTER TABLE {s}: columnar tables cannot be altered yet", .{stripSchema(a.table)});
+        return error.RawDdlError;
+    }
     try self.typedTableGuard(a.table, "cannot rename column of typed table");
     const base_t = self.find(a.table) orelse {
         setDiag("relation \"{s}\" does not exist", .{a.table});
@@ -2193,6 +2200,13 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
 }
 pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
     try self.typedTableGuard(a.table, "cannot add column to typed table");
+    // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
+    // so the row-store rebuild below would silently produce an empty table.
+    // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
+    if (self.findColumnar(a.table) != null) {
+        setDiag("ALTER TABLE {s}: columnar tables cannot be altered yet", .{stripSchema(a.table)});
+        return error.RawDdlError;
+    }
     if (self.find(a.table) != null and !self.isOwnerRole("table", a.table)) {
         setDiag("must be owner of table {s}", .{stripSchema(a.table)});
         return error.RawDdlError;
@@ -2995,6 +3009,13 @@ pub fn rowTypeDepMessage(self: *Engine, alloc: std.mem.Allocator, tname: []const
     return null;
 }
 pub fn execAlterColumnType(self: *Engine, a: anytype) EngineError!Result {
+    // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
+    // so the row-store rebuild below would silently produce an empty table.
+    // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
+    if (self.findColumnar(a.table) != null) {
+        setDiag("ALTER TABLE {s}: columnar tables cannot be altered yet", .{stripSchema(a.table)});
+        return error.RawDdlError;
+    }
     var tb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(tb[0..@min(a.table.len, tb.len)], a.table[0..@min(a.table.len, tb.len)]);
     if (self.typed_tables.contains(tl)) {

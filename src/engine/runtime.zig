@@ -2267,6 +2267,9 @@ pub fn clearNotices() void {
 }
 var exec_seq: std.atomic.Value(u64) = .init(0);
 pub fn exec(self: *Engine, alloc: std.mem.Allocator, stmt: sql.Stmt) EngineError!Result {
+    if (std.c.getenv("ZHDB_PARSE_TRACE") != null) {
+        std.debug.print("[stmt] {s}\n", .{@tagName(stmt)});
+    }
     const __seq = exec_seq.fetchAdd(1, .monotonic) + 1;
     const __t0 = nowNs();
     defer if (std.c.getenv("ZHDB_PROF") != null) {
