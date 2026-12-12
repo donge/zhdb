@@ -595,6 +595,10 @@ fn parColumns(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void
 }
 
 pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void {
+    // Encodings are an optional query accelerator. A wide table at 100M rows
+    // would need hundreds of GB for per-column dictionaries; keep the raw
+    // columns and skip the encodings so the load fits a single large VM.
+    if (self.nrows > 50_000_000 and self.cols.len > 64) return;
     const ICtx = struct { t: *Table, a: std.mem.Allocator };
     try parColumns(ICtx{ .t = self, .a = a }, struct {
         fn run(c: ICtx, ci: usize) anyerror!void {
