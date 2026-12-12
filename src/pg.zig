@@ -1356,6 +1356,34 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
                 return;
             };
         }
+        // Blocking LOCK TABLE. This runs outside server.mutex, so a waiter that
+        // sleeps here does not stop the holder from reaching COMMIT. LockMgr
+        // queues waiters on a condition variable and is released by the
+        // existing releaseAll() calls at COMMIT/ROLLBACK.
+        if (stmt == .lock_table) {
+            const lt = stmt.lock_table;
+            var waited: usize = 0;
+            for (lt.names) |nm| {
+                while (true) {
+                    server.locks.acquire(owner, nm, 1_000_000) catch |e| {
+                        if (e == error.DeadlockDetected) {
+                            try sendError(alloc, writer, "40P01", "deadlock detected");
+                            return;
+                        }
+                        if (e != error.Timeout) break;
+                        if (lt.nowait or waited >= 30_000) {
+                            try sendError(alloc, writer, "55P03", "lock timeout");
+                            return;
+                        }
+                        const ts: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+                        _ = std.c.nanosleep(&ts, null);
+                        waited += 2;
+                        continue;
+                    };
+                    break;
+                }
+            }
+        }
         materializeReferenced(server, io, stmt);
         const kind = classifyStmt(server, stmt);
         const in_txn = conn.txn.in_txn;
