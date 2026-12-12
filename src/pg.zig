@@ -1291,10 +1291,13 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             const is_sp = std.ascii.eqlIgnoreCase(show_name, "search_path");
             const is_iso = std.ascii.eqlIgnoreCase(show_name, "transaction_isolation");
             const is_ver = std.ascii.eqlIgnoreCase(show_name, "server_version");
+            const is_sv = std.ascii.eqlIgnoreCase(show_name, "schema_version");
             var cols = [_][]const u8{if (is_sp) "search_path" else "setting"};
             try sendRowDescription(alloc, writer, &cols, null, null, null);
             const sp = server.engine.currentSearchPath();
-            const setting: []const u8 = if (is_sp) sp else if (is_iso) server.engine.isolationName() else if (is_ver) "15.0" else "zhdb";
+            var svbuf: [24]u8 = undefined;
+            const sv = std.fmt.bufPrint(&svbuf, "{d}", .{server.engine.schema_version}) catch "1";
+            const setting: []const u8 = if (is_sp) sp else if (is_iso) server.engine.isolationName() else if (is_ver) "15.0" else if (is_sv) sv else "zhdb";
             var row = [_]value.Value{.{ .text = setting }};
             try sendDataRow(alloc, writer, &row, &.{}, false);
             try writeCommandComplete(writer, "SHOW");

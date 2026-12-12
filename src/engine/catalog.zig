@@ -2199,6 +2199,7 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
     return .{};
 }
 pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+    self.schema_version += 1;
     try self.typedTableGuard(a.table, "cannot add column to typed table");
     // Columnar tables keep rows in the columnar store, so the row-store rebuild
     // below would produce an empty table. Append the column in place instead:

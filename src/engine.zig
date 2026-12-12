@@ -2981,6 +2981,8 @@ pub const Engine = struct {
     /// 0 = read committed (default), 1 = repeatable read, 2 = serializable.
     isolation: u8 = 0,
     lock_flag: std.atomic.Value(bool) = .init(false),
+    /// Bumped by every executed DDL statement; observable via SHOW schema_version.
+    schema_version: u64 = 1,
     tbl_locks: std.ArrayListUnmanaged(TblLock) = .empty,
     txn_lock: SpinLock = .{},
     default_txn: TxnCtx = .{},
