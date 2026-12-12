@@ -602,8 +602,20 @@ pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void {
         }
     }.run);
 for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len < self.nrows and strs0.offsets.len < self.nrows + 1) continue; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 64 * 1024 * 1024) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
-var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); for (0..self.nrows) |ri| { const gop = try map.getOrPut(strs.at(ri)); if (!gop.found_existing) { gop.value_ptr.* = @intCast(first.items.len);
-try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
+var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); var too_many = false;
+for (0..self.nrows) |ri| {
+    if (first.items.len >= 2_000_000) {
+        too_many = true;
+        break;
+    }
+    const gop = try map.getOrPut(strs.at(ri));
+    if (!gop.found_existing) {
+        gop.value_ptr.* = @intCast(first.items.len);
+        try first.append(a, @intCast(ri));
+    }
+    ids[ri] = @intCast(gop.value_ptr.*);
+}
+if (too_many) continue; const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
 for (ids, 0..) |id, ri| { if (has_nulls_s and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } if (first.items.len > 100_000) { self.enc[ci] = .{ .ids = ids, .first = first.items,
 .counts = if (first.items.len <= 2_000_000) counts else &.{}, }; continue; } const rank = try a.alloc(u32, first.items.len); const ord = try a.alloc(u32, first.items.len); for (ord, 0..) |*o, i| o.* = @intCast(i);
 const Ctx = struct { strs: StrData, first: []const u32, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.strs.at(ctx.first[x]), ctx.strs.at(ctx.first[y])) == .lt;
