@@ -3147,6 +3147,56 @@ pub fn execAlterColumnType(self: *Engine, a: anytype) EngineError!Result {
     return .{};
 }
 pub fn execDropColumn(self: *Engine, d: anytype) EngineError!Result {
+    if (self.findColumnar(d.table)) |ct| {
+        var di: ?usize = null;
+        for (ct.cols, 0..) |c2, ii| {
+            if (std.ascii.eqlIgnoreCase(c2.name, d.col)) {
+                di = ii;
+                break;
+            }
+        }
+        const idx = di orelse return error.UnknownColumn;
+        if (ct.cols.len <= 1) {
+            setDiag("cannot drop the only column of relation \"{s}\"", .{stripSchema(d.table)});
+            return error.RawDdlError;
+        }
+        const n = ct.cols.len - 1;
+        const cols2 = try self.gpa.alloc(columnar.Column, n);
+        const data2 = try self.gpa.alloc(columnar.Data, n);
+        const enc2 = try self.gpa.alloc(?columnar.Encoding, n);
+        const valid2 = try self.gpa.alloc(?[]u8, n);
+        const stats2 = try self.gpa.alloc(?[]columnar.BlockStat, n);
+        const kx2 = try self.gpa.alloc(?*columnar.KeyIndex, n);
+        var w: usize = 0;
+        for (ct.cols, 0..) |c2, ii| {
+            if (ii == idx) continue;
+            cols2[w] = c2;
+            data2[w] = ct.data[ii];
+            enc2[w] = if (ii < ct.enc.len) ct.enc[ii] else null;
+            valid2[w] = if (ii < ct.valid.len) ct.valid[ii] else null;
+            stats2[w] = if (ii < ct.stats.len) ct.stats[ii] else null;
+            kx2[w] = if (ii < ct.keyidx.len) ct.keyidx[ii] else null;
+            w += 1;
+        }
+        ct.cols = cols2;
+        ct.data = data2;
+        ct.enc = enc2;
+        ct.valid = valid2;
+        ct.stats = stats2;
+        ct.keyidx = kx2;
+        if (self.find(d.table)) |rt| {
+            var i: usize = idx;
+            while (i + 1 < rt.cols.len) : (i += 1) rt.cols[i] = rt.cols[i + 1];
+            rt.cols = rt.cols[0 .. rt.cols.len - 1];
+            if (idx < rt.nulls.len) {
+                var j: usize = idx;
+                while (j + 1 < rt.nulls.len) : (j += 1) rt.nulls[j] = rt.nulls[j + 1];
+                rt.nulls = rt.nulls[0 .. rt.nulls.len - 1];
+            }
+        }
+        self.schema_version += 1;
+        return .{};
+    }
     var tb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(tb[0..@min(d.table.len, tb.len)], d.table[0..@min(d.table.len, tb.len)]);
     if (self.typed_tables.contains(tl)) {
