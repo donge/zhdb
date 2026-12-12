@@ -2794,6 +2794,7 @@ pub const CastInfo = struct {
 };
 pub const ConstraintInfo = struct { kind: enum { primary, unique, exclude }, table: []const u8, col: []const u8, cols: []const []const u8 = &.{}, include: []const []const u8 = &.{}, am: []const u8 = "", op: []const u8 = "" };
 pub const CheckDef = struct { table: []const u8, text: []const u8 };
+pub const Fk = struct { child: []const u8, child_col: []const u8, parent: []const u8, parent_col: []const u8 };
 pub const UniqSet = struct { table: []const u8, cols: []const []const u8, name: []const u8, primary: bool = false };
 pub const DepEvent = struct { kind: enum { table_typed, function_setof }, name: []const u8, type_name: []const u8 };
 pub const EvTrigger = struct {
@@ -2983,6 +2984,7 @@ pub const Engine = struct {
     lock_flag: std.atomic.Value(bool) = .init(false),
     /// Bumped by every executed DDL statement; observable via SHOW schema_version.
     schema_version: u64 = 1,
+    fks: std.ArrayListUnmanaged(Fk) = .empty,
     tbl_locks: std.ArrayListUnmanaged(TblLock) = .empty,
     txn_lock: SpinLock = .{},
     default_txn: TxnCtx = .{},
@@ -3127,6 +3129,7 @@ pub const Engine = struct {
     pub const execAnalyze = @import("engine/plan.zig").execAnalyze;
     pub const ensureStats = @import("engine/plan.zig").ensureStats;
     pub const enforceChecks = @import("engine/dml.zig").enforceChecks;
+    pub const enforceForeignKeys = @import("engine/dml.zig").enforceForeignKeys;
     pub const execInsertSelect = @import("engine/dml.zig").execInsertSelect;
     pub const copyFromData = @import("engine/dml.zig").copyFromData;
     pub const emitCopyProgress = @import("engine/dml.zig").emitCopyProgress;

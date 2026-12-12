@@ -3284,6 +3284,14 @@ pub fn noteTextCompression(self: *Engine, t: *Table, row: []const Value) void {
     }
 }
 pub fn execCreate(self: *Engine, alloc: std.mem.Allocator, c: anytype) EngineError!Result {
+    for (c.cols) |cd| {
+        if (cd.ref_table.len == 0) continue;
+        const cn = self.gpa.dupe(u8, c.name) catch continue;
+        const cc = self.gpa.dupe(u8, cd.name) catch continue;
+        const pt = self.gpa.dupe(u8, cd.ref_table) catch continue;
+        const pc = self.gpa.dupe(u8, cd.ref_col) catch continue;
+        self.fks.append(self.gpa, .{ .child = cn, .child_col = cc, .parent = pt, .parent_col = pc }) catch {};
+    }
     if (self.find(c.name)) |old| {
         if (c.temp) {
             var it = self.tables.iterator();

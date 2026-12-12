@@ -2164,6 +2164,9 @@ pub fn execVacuum(self: *Engine, name: ?[]const u8) EngineError!Result {
 /// against the new row here; checkNotNull is called from every INSERT/UPDATE
 /// path, so attaching it there gives uniform enforcement.
 pub fn enforceChecks(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+    // Foreign keys are independent of CHECK constraints: evaluate them before
+    // the "no checks" fast return.
+    try self.enforceForeignKeys(t, row);
     if (self.checks.count() == 0) return;
     var it = self.checks.iterator();
     while (it.next()) |e| {
@@ -2183,6 +2186,54 @@ pub fn enforceChecks(self: *Engine, t: *Table, row: []const Value) EngineError!v
         };
         if (!ok) {
             setDiag("new row for relation \"{s}\" violates check constraint \"{s}\"", .{ t.name, e.key_ptr.* });
+            return error.RawDdlError;
+        }
+    }
+}
+
+fn fkBase(n: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, n, '.')) |d| n[d + 1 ..] else n;
+}
+
+pub fn enforceForeignKeys(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+    if (self.fks.items.len == 0) return;
+    for (self.fks.items) |fk| {
+        if (!std.ascii.eqlIgnoreCase(fkBase(fk.child), fkBase(t.name))) continue;
+        const cci = findCol(t, fk.child_col) orelse continue;
+        if (cci >= row.len or row[cci] == .null) continue;
+        const pname = if (self.find(fk.parent) != null) fk.parent else fkBase(fk.parent);
+        const pt = self.find(pname) orelse continue;
+        const pci = findCol(pt, fk.parent_col) orelse continue;
+        var found = false;
+        for (pt.rows.items, 0..) |prow, pri| {
+            if (isRowDeleted(pt, pri)) continue;
+            if (pci < prow.len and std.meta.eql(prow[pci], row[cci])) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (self.findColumnar(pname)) |ct| {
+                if (pci < ct.cols.len) {
+                    const pi: usize = @intCast(pci);
+                    var ri: usize = 0;
+                    while (ri < ct.nrows) : (ri += 1) {
+                        if (ct.isNull(pi, ri)) continue;
+                        const pv: Value = switch (ct.data[pi]) {
+                            .ints, .ints8, .ints16, .ints32 => .{ .int = ct.data[pi].intAt(ri) },
+                            .floats => |a| .{ .float = a[ri] },
+                            .strs => |sd| .{ .text = sd.at(ri) },
+                        };
+                        if (std.meta.eql(pv, row[cci])) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!found) {
+            setDiag("insert or update on table \"{s}\" violates foreign key constraint \"{s}_{s}_fkey\"\nDETAIL:  Key is not present in table \"{s}\"", .{ t.name, t.name, fk.child_col, fk.parent });
             return error.RawDdlError;
         }
     }
