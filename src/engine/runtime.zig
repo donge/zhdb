@@ -4579,3 +4579,26 @@ pub fn releaseLocks(self: *Engine) void {
     }
     if (std.c.getenv("ZHDB_LOCK_TRACE") != null) std.debug.print("[lock] release owner={d} removed={d} remaining={d}\n", .{ engine_mod.lock_owner, removed, self.tbl_locks.items.len });
 }
+
+/// Logical replication: apply committed statements appended to the WAL since
+/// the last call, without compacting the file (unlike replayWal).
+pub fn applyWalTail(self: *Engine, io: std.Io, gpa: std.mem.Allocator, applied: *usize) !usize {
+    var w = &(self.wal orelse return 0);
+    const bytes = try w.load(io, gpa);
+    defer gpa.free(bytes);
+    const stmts = try w.committed(gpa, bytes);
+    defer gpa.free(stmts);
+    var n: usize = 0;
+    var i = applied.*;
+    while (i < stmts.len) : (i += 1) {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var parser = sql.Parser.init(a, stmts[i]) catch continue;
+        const stmt = parser.parseStatement() catch continue;
+        _ = self.exec(a, stmt) catch continue;
+        n += 1;
+    }
+    applied.* = stmts.len;
+    return n;
+}

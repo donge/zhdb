@@ -3254,6 +3254,7 @@ pub const Engine = struct {
     pub const isolationName = @import("engine/runtime.zig").isolationName;
     pub const lockTable = @import("engine/runtime.zig").lockTable;
     pub const releaseLocks = @import("engine/runtime.zig").releaseLocks;
+    pub const applyWalTail = @import("engine/runtime.zig").applyWalTail;
     pub const beginAutoSnapshot = @import("engine/runtime.zig").beginAutoSnapshot;
     pub const beginTxn = @import("engine/runtime.zig").beginTxn;
     pub const logStmt = @import("engine/runtime.zig").logStmt;

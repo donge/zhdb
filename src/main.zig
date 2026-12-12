@@ -170,6 +170,31 @@ pub fn main(init: std.process.Init) !void {
             .page_map = if (serve_mm) |m| m.map else null,
         };
         engine.background_gc = gc_ms > 0;
+        if (std.c.getenv("ZHDB_REPLICA_WAL")) |rw| {
+            engine.openWal(std.mem.span(rw));
+            const applied = try gpa.create(usize);
+            applied.* = 0;
+            _ = engine.applyWalTail(io, gpa, applied) catch {};
+            const RP = struct {
+                srv: *pg.Server,
+                e: *engine_mod.Engine,
+                io: std.Io,
+                gpa: std.mem.Allocator,
+                applied: *usize,
+                fn run(x: *@This()) void {
+                    while (true) {
+                        x.srv.mutex.lockUncancelable(x.io);
+                        _ = x.e.applyWalTail(x.io, x.gpa, x.applied) catch {};
+                        x.srv.mutex.unlock(x.io);
+                        const ts: std.c.timespec = .{ .sec = 0, .nsec = 100_000_000 };
+                        _ = std.c.nanosleep(&ts, null);
+                    }
+                }
+            };
+            const rp = try gpa.create(RP);
+            rp.* = .{ .srv = &server, .e = &engine, .io = io, .gpa = gpa, .applied = applied };
+            _ = std.Thread.spawn(.{}, RP.run, .{rp}) catch null;
+        }
         try pg.serve(&server, io, port);
     } else if (std.mem.eql(u8, cmd, "run")) {
         const path = args.next() orelse {
