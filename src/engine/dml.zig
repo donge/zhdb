@@ -1177,6 +1177,7 @@ pub fn execDelete(self: *Engine, alloc: std.mem.Allocator, d: anytype) EngineErr
         if (self.inTxn()) self.txnViewDrop(d.table);
     }
     if (d.returning.len > 0) return try self.returningResult(alloc, t, d.returning, ret_rows.items);
+    if (d.returning.len > 0) return try self.returningResult(alloc, t, d.returning, ret_rows.items);
     return .{ .affected = removed };
 }
 
