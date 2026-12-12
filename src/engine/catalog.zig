@@ -2142,9 +2142,25 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
     // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
     // so the row-store rebuild below would silently produce an empty table.
     // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
-    if (self.findColumnar(a.table) != null) {
-        setDiag("ALTER TABLE {s}: columnar tables cannot be altered yet", .{stripSchema(a.table)});
-        return error.RawDdlError;
+    if (self.findColumnar(a.table)) |ct| {
+        var hit = false;
+        for (ct.cols) |*c2| {
+            if (std.ascii.eqlIgnoreCase(c2.name, a.old)) {
+                c2.name = try self.gpa.dupe(u8, a.new);
+                hit = true;
+            }
+        }
+        if (self.find(a.table)) |rt| {
+            for (rt.cols) |*rc| {
+                if (std.ascii.eqlIgnoreCase(rc.name, a.old)) rc.name = try self.gpa.dupe(u8, a.new);
+            }
+        }
+        if (!hit) {
+            setDiag("column \"{s}\" of relation \"{s}\" does not exist", .{ a.old, stripSchema(a.table) });
+            return error.RawDdlError;
+        }
+        self.schema_version += 1;
+        return .{};
     }
     try self.typedTableGuard(a.table, "cannot rename column of typed table");
     const base_t = self.find(a.table) orelse {
