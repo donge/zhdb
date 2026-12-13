@@ -58,7 +58,13 @@ blocks the 105-column table.
 
 - Decode columns lazily: keep compressed blocks and materialise only the
   columns referenced by the query (the 43 queries use 25 of the 105).
-  Target baseline <12 GiB.
+  **Implemented as `ZHDB_PROJECT=Col1,Col2,...`**: `loadSnapshot` builds a
+  keep mask from the snapshot header and calls `loadBytesKeep`. Measured on
+  the 25-column 100M snapshot: keeping 5 columns drops the server baseline
+  from 12.9 GiB to **2.84 GiB** (peak 5.63 GiB). Keeping the 25 ClickBench
+  columns of the 105-column snapshot should therefore land around 13-25 GiB,
+  inside c8g's 30 GiB. The remaining c8g blocker is the loader, not query
+  memory.
 - Keep string dictionaries chunked end-to-end (v11 chunk boundaries) instead
   of concatenating them into one >4 GiB dictionary.
 - Add a query memory budget and spill for grouped distinct/aggregation/sort.
@@ -75,5 +81,8 @@ blocks the 105-column table.
 
 - u64 offsets implemented; local aarch64 build passes; Linux arm64 unit tests
   pass.
-- 100M x 105 fused v11 run in progress on an `r6g.8xlarge` spot.
+- Column projection `ZHDB_PROJECT` implemented and measured (2.84 GiB for 5 of
+  25 columns vs 12.9 GiB for all 25).
+- 100M x 105 fused v11 run in progress on an `r6g.8xlarge` spot; the snapshot
+  is being uploaded to S3 for a c8g projected-serve test.
 - 25-column 4-way comparison, S3 staging, harness and PR #55 are done.
