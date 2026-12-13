@@ -30,7 +30,13 @@ export ZHDB_MMAP_LOAD="${ZHDB_MMAP_LOAD:-256G}"
 echo "load: combining schema.tsv + hits.tsv"
 cat schema.tsv hits.tsv > hits105.tsv
 echo "load: writing hits.zdb"
-./zhdb copy hits105.tsv hits.zdb
+if [[ "${ZHDB_STREAM_COPY:-0}" = "1" ]]; then
+    ZHDB_STREAM_ROWS="${ZHDB_STREAM_ROWS:-1000000}" \
+    ZHDB_STREAM_JOBS="${ZHDB_STREAM_JOBS:-2}" \
+        ./zhdb streamcopy hits105.tsv hits.zdb
+else
+    ./zhdb copy hits105.tsv hits.zdb
+fi
 rm -f hits105.tsv
 sync
 

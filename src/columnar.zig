@@ -234,7 +234,7 @@ pub const ChunkArena = struct {
         while (self.mu.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer self.mu.store(false, .release);
         self.req += len;
-        const mem = self.child.alloc(u8, total) catch return null;
+        const mem = self.child.alignedAlloc(u8, .of(Node), total) catch return null;
         const node: *Node = @ptrCast(@alignCast(mem.ptr));
         node.* = .{ .prev = self.nodes, .len = total };
         self.nodes = node;
@@ -268,7 +268,7 @@ pub const ChunkArena = struct {
         var it = self.nodes;
         while (it) |n| {
             it = n.prev;
-            const bytes: [*]u8 = @ptrCast(n);
+            const bytes: [*]align(@alignOf(Node)) u8 = @alignCast(@ptrCast(n));
             self.child.free(bytes[0..n.len]);
         }
         self.nodes = null;
@@ -327,7 +327,7 @@ var bytes = std.ArrayList(u8).empty; offsets[0] = 0; for (rows, 0..) |row, ri| {
 const a = self.arena.allocator(); for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; const sd = &self.data[ci].strs; if (sd.row_ref == null) continue; if (sd.dict_ids.len != 0) continue;
 const off = if (sd.offsets.len > self.nrows) sd.offsets else (a.alloc(u64, self.nrows + 1) catch continue); off[0] = 0; var acc: u64 = 0; for (0..self.nrows) |i| { acc += sd.row_len.?[i]; off[i + 1] = @intCast(acc);
 } sd.offsets = off; sd.bytes = sd.patched; sd.bytes_owner = sd.patched_owner; sd.bytes_cap = sd.patched_cap; sd.offsets_cap = 0; if (sd.refs_owner) |o| { if (sd.row_ref) |rr| o.free(rr); if (sd.row_len) |rl| o.free(rl);
-sd.refs_owner = null; } sd.row_ref = null; sd.row_len = null; sd.patched = &.{}; sd.patched_cap = 0; sd.patched_owner = null; } } fn finishDictLoad(self: *Table) !void { const a = self.arena.allocator();
+sd.refs_owner = null; } sd.row_ref = null; sd.row_len = null; sd.patched = &.{}; sd.patched_cap = 0; sd.patched_owner = null; } } pub fn finishDictLoad(self: *Table) !void { const a = self.arena.allocator();
 for (0..self.dict_load.len) |ci| { const dlp = &self.dict_load[ci]; if (dlp.* == null) continue; const dl = &dlp.*.?; const nrows = self.nrows; if (dl.ndv == 0) { self.data[ci] = .{ .strs = .{ .offsets = &.{}, .bytes = &.{} } };
 dl.deinit(); dlp.* = null; continue; } if (dl.tab.len > 0) { self.heap.free(dl.tab); dl.tab = &.{}; } const first = try a.alloc(u32, dl.ndv); @memset(first, std.math.maxInt(u32)); for (dl.ids[0..nrows], 0..) |id, ri| { if (first[id] == std.math.maxInt(u32)) first[id] = @intCast(ri);
 } const counts = try a.alloc(u32, dl.ndv); @memset(counts, 0); for (dl.ids[0..nrows]) |id| counts[id] += 1; var rank: []u32 = &.{}; var byrank: []u32 = &.{}; if (dl.ndv <= 100_000 and dl.ndv > 1) {
@@ -624,7 +624,7 @@ for (ids, 0..) |id, ri| { if (has_nulls_s and self.isNull(ci, ri)) continue; cou
 .counts = if (first.items.len <= 2_000_000) counts else &.{}, }; continue; } const rank = try a.alloc(u32, first.items.len); const ord = try a.alloc(u32, first.items.len); for (ord, 0..) |*o, i| o.* = @intCast(i);
 const Ctx = struct { strs: StrData, first: []const u32, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.strs.at(ctx.first[x]), ctx.strs.at(ctx.first[y])) == .lt;
 } }; std.mem.sort(u32, ord, Ctx{ .strs = strs, .first = first.items }, Ctx.less); for (ord, 0..) |id, pos| rank[id] = @intCast(pos); self.enc[ci] = .{ .ids = ids, .first = first.items, .rank = rank, .byrank = ord, .counts = counts };
-} } const snapshot_block_rows: usize = 8192; fn ci_has_nulls(self: *Table, ci: usize) bool { if (self.valid.len <= ci) return false; return self.valid[ci] != null; } pub fn compactBlocks(self: *Table, gpa: std.mem.Allocator, map: []const u32) !*Table {
+} } pub const snapshot_block_rows: usize = 8192; fn ci_has_nulls(self: *Table, ci: usize) bool { if (self.valid.len <= ci) return false; return self.valid[ci] != null; } pub fn compactBlocks(self: *Table, gpa: std.mem.Allocator, map: []const u32) !*Table {
 const dead_mark: u32 = 0xFFFF_FFFF; if (map.len != self.nrows) return error.BadRemap; var survivors: usize = 0; for (map) |nn| { if (nn != dead_mark) survivors += 1; } const br: usize = if (self.block_rows == 0) 8192 else self.block_rows;
 const nblocks = (self.nrows + br - 1) / br; var order_ok = true; var expect: u32 = 0; for (map) |nn| { if (nn == dead_mark) continue; if (nn != expect) { order_ok = false; break; }
 expect += 1; } const class = try gpa.alloc(u8, @max(nblocks, 1)); defer gpa.free(class); var copied: usize = 0; var rewritten: usize = 0; var dropped: usize = 0; { var b: usize = 0;
@@ -888,7 +888,7 @@ fn buildIntDict(self: *Table, alloc: std.mem.Allocator, ci: usize) !?IntDictPlan
     const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn));
     const width: u8 = if (du == 0) 0 else @intCast(64 - @clz(du));
     if (width == 0) return null;
-    if (width <= 28) {
+    {
         var smap = std.AutoHashMap(i64, void).init(alloc);
         defer smap.deinit();
         const step: usize = @max(n / 4096, 1);
@@ -996,7 +996,7 @@ fn saveIntDictColumn(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList
     return true;
 }
 
-fn encodeColumnBuf(self: *Table, alloc: std.mem.Allocator, ci: usize, out: *std.ArrayList(u8)) !void {
+pub fn encodeColumnBuf(self: *Table, alloc: std.mem.Allocator, ci: usize, out: *std.ArrayList(u8)) !void {
  const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows;
  if (self.cols[ci].kind == .int) { if (try self.saveIntDictColumn(alloc, out, ci, nblocks)) return; }
  try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
@@ -1074,7 +1074,7 @@ fn encodeIntBlockInto(t: *Table, ci: usize, r0: usize, r1: usize, alloc: std.mem
     try out.appendSlice(alloc, data.items);
 }
 
-fn encodeStrIdBlockInto(ids: []const u32, w: u8, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+pub fn encodeStrIdBlockInto(ids: []const u32, w: u8, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     var bits = std.ArrayList(u8).empty;
     defer bits.deinit(alloc);
     if (w > 0) {
