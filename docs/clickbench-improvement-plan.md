@@ -92,6 +92,8 @@ blocks the 105-column table.
 - Next loader step: compact deduplicated string dictionaries (hash dedupe or
   sorted dict) plus kept-column encodings, then the c8g 43-query projection
   should fit.
-- The 100M x 105 official v11 mode2 cold/hot sweep is running on an
-  `r6g.8xlarge` spot; the 34.9 GB snapshot is in S3.
+- The 100M x 105 official v11 mode2 run completed on `r6g.8xlarge`:
+  load 1460.4 s, data 34,874,415,855 B, cold 52.9 s, hot 27.0 s, 43/43,
+  1.187 concurrent QPS; result JSON in
+  `clickbench/zhdb/results/20261213/r6g.8xlarge.json`.
 - 25-column 4-way comparison, S3 staging, harness and PR #55 are done.

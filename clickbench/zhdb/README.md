@@ -64,6 +64,8 @@ startup:     317.246 s (cold snapshot open)
 queries:     43 / 43
 cold total:  52.9 s
 hot total:   27.0 s (best of runs 2/3)
+concurrent:  1.187 QPS, 0.022 error ratio
+result:      results/20261213/r6g.8xlarge.json
 ```
 
 The snapshot uses the v9 layout with version 11 and string mode 2 (u64
