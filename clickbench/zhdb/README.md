@@ -52,6 +52,28 @@ with the full 43-query file: **43/43 with zero errors**. Two findings:
   makes the 105-column snapshot representable. v9 25-column snapshots remain
   readable (their u32 offsets are widened on read).
 
+## Official 100M x 105-column result (r6g.8xlarge)
+
+The v11 mode-2 snapshot (u64 string dictionary lengths) was loaded and swept
+with the official driver on a 256 GiB `r6g.8xlarge` spot instance:
+
+```text
+load time:   1460.373 s
+data size:   34,874,415,855 B
+startup:     317.246 s (cold snapshot open)
+queries:     43 / 43
+cold total:  52.9 s
+hot total:   27.0 s (best of runs 2/3)
+```
+
+The snapshot uses the v9 layout with version 11 and string mode 2 (u64
+dictionary lengths); the high-cardinality dictionaries and block compression
+are skipped to keep the load a linear pass, so the on-disk size is 34.9 GB.
+The 25-column projection of the same table needs **27.1 GiB** baseline RSS on
+c8g, so the 30 GiB c8g still cannot run the 43-query sweep with this raw
+representation; a compact dictionary build is the next step. The compact
+25-column 100M snapshot projects to 12.9 GiB.
+
 ## Official run
 
 The full dataset is the official `hits.tsv.gz` (16,298,506,510 B compressed,
