@@ -83,6 +83,15 @@ blocks the 105-column table.
   pass.
 - Column projection `ZHDB_PROJECT` implemented and measured (2.84 GiB for 5 of
   25 columns vs 12.9 GiB for all 25).
-- 100M x 105 fused v11 run in progress on an `r6g.8xlarge` spot; the snapshot
-  is being uploaded to S3 for a c8g projected-serve test.
+- The 100M x 105 v11 mode2 snapshot loads on c8g with a 25/105 projection:
+  `COUNT=99,997,497`, baseline **27.1 GiB**. The 43-query sweep OOMs on the
+  30 GiB machine because the raw `ZHDB_SAVE_NOSORT` snapshot turns
+  low-cardinality string columns into per-row dictionaries. The compact
+  25-column 100M snapshot projects to **12.9 GiB**, which is the target
+  representation for the 105-column snapshot.
+- Next loader step: compact deduplicated string dictionaries (hash dedupe or
+  sorted dict) plus kept-column encodings, then the c8g 43-query projection
+  should fit.
+- The 100M x 105 official v11 mode2 cold/hot sweep is running on an
+  `r6g.8xlarge` spot; the 34.9 GB snapshot is in S3.
 - 25-column 4-way comparison, S3 staging, harness and PR #55 are done.
