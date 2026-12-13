@@ -21,7 +21,9 @@
 > 25-column development path.
 >
 > A same-machine 4-way comparison against DuckDB 2.1, pgrust and Umbra is in
-> [`clickbench-100m-comparison.md`](clickbench-100m-comparison.md).
+> [`clickbench-100m-comparison.md`](clickbench-100m-comparison.md), and the
+> architecture gaps plus the improvement plan are in
+> [`clickbench-improvement-plan.md`](clickbench-improvement-plan.md).
 >
 > **100M x 105-column loader notes.** The table is 10.5B values, beyond 2^32.
 > The one-pass loader's 32-bit offsets segfault on this shape, so the
