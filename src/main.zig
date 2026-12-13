@@ -1263,13 +1263,64 @@ fn dropMmapPages(ctx: ?*anyopaque) void {
     std.posix.madvise(ptr, m.map.len, std.posix.MADV.DONTNEED) catch {};
 }
 
+fn projectKeepMask(gpa: std.mem.Allocator, bytes: []const u8) !?[]bool {
+    const spec_ptr = std.c.getenv("ZHDB_PROJECT") orelse return null;
+    const spec = std.mem.span(spec_ptr);
+    if (spec.len == 0) return null;
+    if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ZDB1")) return error.BadSnapshot;
+    var pos: usize = 4;
+    const version = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    _ = version;
+    pos += 4;
+    if (pos + 8 > bytes.len) return error.BadSnapshot;
+    pos += 8;
+    const ncols: usize = @intCast(std.mem.readInt(u32, bytes[pos..][0..4], .little));
+    pos += 4;
+    const keep = try gpa.alloc(bool, ncols);
+    errdefer gpa.free(keep);
+    @memset(keep, false);
+    var found: usize = 0;
+    for (0..ncols) |ci| {
+        if (pos + 2 > bytes.len) return error.BadSnapshot;
+        const nlen: usize = @intCast(std.mem.readInt(u16, bytes[pos..][0..2], .little));
+        pos += 2;
+        if (pos + nlen > bytes.len) return error.BadSnapshot;
+        const name = bytes[pos .. pos + nlen];
+        pos += nlen;
+        if (pos + 1 > bytes.len) return error.BadSnapshot;
+        pos += 1;
+        if (pos + 1 > bytes.len) return error.BadSnapshot;
+        pos += 1;
+        var it = std.mem.splitScalar(u8, spec, ',');
+        while (it.next()) |raw| {
+            const want = std.mem.trim(u8, raw, " \t");
+            if (want.len > 0 and std.ascii.eqlIgnoreCase(name, want)) {
+                keep[ci] = true;
+                found += 1;
+                break;
+            }
+        }
+    }
+    if (found == 0) {
+        gpa.free(keep);
+        std.debug.print("[project] no requested column matched in {s}\n", .{spec});
+        return error.BadSnapshot;
+    }
+    std.debug.print("[project] keeping {d}/{d} columns: {s}\n", .{ found, ncols, spec });
+    return keep;
+}
+
 fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, page_ctx: ?*anyopaque) !void {
     const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     const fsize: usize = @intCast((try file.stat(io)).size);
     const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     file.close(io);
-    const t = if (comptime builtin.os.tag == .linux)
+    const keep = try projectKeepMask(gpa, bytes);
+    defer if (keep) |k| gpa.free(k);
+    const t = if (keep) |k|
+        try columnar_mod.Table.loadBytesKeep(gpa, bytes, k)
+    else if (comptime builtin.os.tag == .linux)
         (if (page_ctx != null)
             try columnar_mod.Table.loadBytesDroppingCb(gpa, bytes, page_ctx, dropMmapPages)
         else if (std.c.getenv("ZHDB_KEEP_MMAP") != null)
