@@ -1,0 +1,79 @@
+# ClickBench 105-column gap and improvement plan
+
+This note explains why DuckDB 2.1, pgrust and Umbra can run the full 100M x
+105-column ClickBench table on a 30 GiB machine while the current zhdb cannot,
+and what needs to change.
+
+## Root causes in zhdb
+
+1. **Full materialisation at open.** Opening a snapshot expands every column
+   into in-memory arrays. The 25-column 100M snapshot already costs 15.3 GiB
+   baseline and peaks at 25.4 GiB; the 105-column table extrapolates to about
+   45 GiB before query scratch. A 30 GiB `c8g.4xlarge` cannot open it.
+2. **32-bit string offsets.** `StrData.offsets`, the v9 string-dictionary
+   lengths and the loader's dictionary offsets were `u32`. Single columns such
+   as `OriginalURL` and `Params` exceed 4 GiB at 100M rows, so the v9 snapshot
+   is rejected with `BadSnapshot`.
+3. **Expensive load/save paths.** The v9 save sorts 100M strings and runs
+   zstd-22/deflate-6; the loader builds per-column int/string dictionaries.
+   A 105-column load reached 85.6 GiB RSS even after encodings were skipped.
+4. **No memory budget or spill.** Group/distinct/sort operators allocate
+   without a budget; DuckDB/pgrust/Umbra use a buffer manager or a query
+   memory budget and can spill.
+
+## Why the others fit
+
+| Engine | Storage / strings | Memory strategy |
+|---|---|---|
+| DuckDB 2.1 | compressed columnar file, 64-bit offsets, compressed dictionaries | vectorised lazy decode, buffer manager, spill |
+| pgrust 0.4 | PostgreSQL heap + compressed `pgrcolumnar` parts | zone maps, dictionary pruning, unified memory budget |
+| Umbra 0.2 | native 8 KiB columnar pages, `AnyBlob` | buffer manager, morsel-driven pages |
+| zhdb (current) | expanded in-memory columns + v9/v11 snapshot | full materialisation, no budget |
+
+The 25-column same-machine comparison (c8g.4xlarge, best of 3):
+
+| Engine | Hot 43 | Peak RSS | Disk |
+|---|---:|---:|---:|
+| **zhdb** | **3,522 ms** | 25.4 GiB | 4.2 GB |
+| DuckDB 2.1 | 8,800 ms | 17.0 GiB | 11 GB |
+| pgrust 0.4 | 15,833 ms | 9.0 GiB | 5.5 GB |
+| Umbra 0.2 | 23,683 ms | 21.4 GiB | 17 GB |
+
+zhdb wins the hot pass but is the most memory-hungry, which is exactly what
+blocks the 105-column table.
+
+## Plan
+
+### P0 - make the 105-column table readable
+
+- Move `StrData.offsets`, `DictLoad.offs`, `Finished.offsets`,
+  `DictChunk.soffs`, `streamDictZstd` and the v11 reader to `u64`.
+- Use the fused v11 writer (`ZHDB_FUSED_LOAD=1`) for wide/large tables:
+  chunked dictionaries, `raw_len` u64, no global string sort.
+- Keep v9 25-column snapshots readable (widen u32 offsets on read).
+- Acceptance: 100M x 105 loads in <10 min, snapshot <15 GB, server opens it,
+  and the 43 cold/hot queries complete on a 256 GiB machine.
+
+### P1 - fit the official 30 GiB `c8g.4xlarge`
+
+- Decode columns lazily: keep compressed blocks and materialise only the
+  columns referenced by the query (the 43 queries use 25 of the 105).
+  Target baseline <12 GiB.
+- Keep string dictionaries chunked end-to-end (v11 chunk boundaries) instead
+  of concatenating them into one >4 GiB dictionary.
+- Add a query memory budget and spill for grouped distinct/aggregation/sort.
+  Target peak <8 GiB per query.
+
+### P2 - close the remaining performance gap
+
+- Parallel scan/aggregation across cores (DuckDB/Umbra already do).
+- Default fast save (level-1/zstd-3 or parallel fused) for wide tables.
+- Zone-map/min-max pruning for `CounterID`, `EventDate`, `URLHash`.
+- Snapshot format versioning tests; keep the 25-column hot result at 3.5 s.
+
+## Current status
+
+- u64 offsets implemented; local aarch64 build passes; Linux arm64 unit tests
+  pass.
+- 100M x 105 fused v11 run in progress on an `r6g.8xlarge` spot.
+- 25-column 4-way comparison, S3 staging, harness and PR #55 are done.

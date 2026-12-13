@@ -2244,7 +2244,7 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
                 data[ncols] = .{ .floats = v };
             },
             .str => {
-                const offs = try gpa.alloc(u32, ct.nrows + 1);
+                const offs = try gpa.alloc(u64, ct.nrows + 1);
                 @memset(offs, 0);
                 data[ncols] = .{ .strs = .{ .offsets = offs, .bytes = &.{} } };
             },

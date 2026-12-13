@@ -262,7 +262,7 @@ pub const Column = struct {
     dict_comp: u8 = 0,
     dict_ndv: u32 = 0,
     dict_bytes: ?[]u8 = null,
-    dict_offs: ?[]u32 = null,
+    dict_offs: ?[]u64 = null,
     dict_maxlen: u32 = 0,
     int_dict: ?[]i64 = null,
     int_w: u8 = 0,
@@ -563,7 +563,7 @@ pub const Db = struct {
             defer self.alloc.free(tmp);
             try self.pool.readRange(tmp, c.dict_off);
             const ndv: usize = c.dict_ndv;
-            const offs = try self.alloc.alloc(u32, ndv + 1);
+            const offs = try self.alloc.alloc(u64, ndv + 1);
             errdefer self.alloc.free(offs);
             var total: usize = 0;
             try columnar.streamDictZstd(self.alloc, tmp, offs, ndv, null, &total);
@@ -574,7 +574,7 @@ pub const Db = struct {
             if (bytes.items.len != total) return error.BadSnapshot;
             offs[ndv] = @intCast(total);
             var maxlen: u32 = 0;
-            for (0..ndv) |i| maxlen = @max(maxlen, offs[i + 1] - offs[i]);
+            for (0..ndv) |i| maxlen = @max(maxlen, @as(u32, @intCast(offs[i + 1] - offs[i])));
             c.dict_bytes = try bytes.toOwnedSlice(self.alloc);
             c.dict_offs = offs;
             c.dict_maxlen = maxlen;
@@ -601,7 +601,7 @@ pub const Db = struct {
         }
         defer if (owned) |od| self.alloc.free(od);
         var bytes = std.ArrayList(u8).empty;
-        var offs = std.ArrayList(u32).empty;
+        var offs = std.ArrayList(u64).empty;
         var prev = std.ArrayList(u8).empty;
         defer prev.deinit(self.alloc);
         var dp: usize = 0;

@@ -1647,7 +1647,7 @@ const ShardedStr = struct {
         const cap_hint = rows_hint / ns + 1024;
         const bh = bytes_hint / ns + 4096;
         for (shards) |*s| {
-            s.* = .{ .dl = .{ .offs = try gpa.alloc(u32, cap_hint + 1), .bytes = try gpa.alloc(u8, bh), .ids = &.{}, .gpa = gpa } };
+            s.* = .{ .dl = .{ .offs = try gpa.alloc(u64, cap_hint + 1), .bytes = try gpa.alloc(u8, bh), .ids = &.{}, .gpa = gpa } };
         }
         return .{ .shards = shards, .io = io };
     }
@@ -1661,7 +1661,7 @@ const ShardedStr = struct {
         if (local >= (1 << 24)) return error.TooManySymbols;
         return (@as(u32, @intCast(idx)) << 24) | local;
     }
-    const Finished = struct { offsets: []u32, bytes: []u8, cap: usize };
+    const Finished = struct { offsets: []u64, bytes: []u8, cap: usize };
     fn finish(self: *ShardedStr, gpa: std.mem.Allocator, arena: std.mem.Allocator, nrows: usize, ids: []u32) !Finished {
         var ndv: usize = 0;
         var nbytes: usize = 0;
@@ -1682,7 +1682,7 @@ const ShardedStr = struct {
             const si: usize = pid.* >> 24;
             pid.* = base[si] + (pid.* & 0xFFFFFF);
         }
-        const offs = try arena.alloc(u32, ndv + 1);
+        const offs = try arena.alloc(u64, ndv + 1);
         const bytes = try gpa.alloc(u8, nbytes + 1);
         offs[0] = 0;
         var bi: usize = 0;
@@ -1922,7 +1922,7 @@ fn loadFileColumnarSharded(io: std.Io, gpa: std.mem.Allocator, path: []const u8,
             const rk = try a.alloc(u32, ndv);
             for (ord, 0..) |*o, i| o.* = @intCast(i);
             const Ctx = struct {
-                offs: []const u32,
+                offs: []const u64,
                 bytes: []const u8,
                 fn less(ctx: @This(), x: u32, y: u32) bool {
                     return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt;
@@ -2250,7 +2250,7 @@ fn encodeFusedStrBlock(ids: []const u32, w: u8, alloc: std.mem.Allocator, out: *
 }
 
 const DictChunk = struct {
-    soffs: []const u32,
+    soffs: []const u64,
     bytes: []const u8,
     start: usize,
     end: usize,
@@ -2509,7 +2509,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     }
 
     // Finish string dictionaries (dense ids) and free interner shards.
-    const soffs = try a.alloc([]u32, ncols);
+    const soffs = try a.alloc([]u64, ncols);
     const sbytes = try a.alloc([]u8, ncols);
     const sndv = try a.alloc(usize, ncols);
     for (cols, 0..) |c, ci| {
