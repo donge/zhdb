@@ -4,7 +4,7 @@
 # The shared driver (../lib/benchmark-common.sh) installs the system, downloads
 # the official dataset, runs ./load once, then executes every query three times
 # with a stop/drop_caches/start cold cycle before the first try.
-export BENCH_DOWNLOAD_SCRIPT="download-hits-tsv"
+export BENCH_DOWNLOAD_SCRIPT="${BENCH_DOWNLOAD_SCRIPT-download-hits-tsv}"
 # zhdb keeps a durable snapshot and serves the PostgreSQL protocol on localhost.
 export BENCH_RESTARTABLE=yes
 export BENCH_DURABLE=yes

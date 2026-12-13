@@ -9,6 +9,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+if [[ "${SKIP_LOAD:-0}" = "1" && -f hits.zdb ]]; then
+    echo "load: reusing the existing hits.zdb"
+    exit 0
+fi
 if [[ ! -f hits.tsv ]]; then
     echo "load: hits.tsv is missing (did the download script run?)" >&2
     exit 1
@@ -16,6 +20,9 @@ fi
 
 rm -f hits.zdb hits105.tsv started_once stopped_once
 export ZHDB_COL_LOAD=1
+# 100M x 105 columns is 10.5B values, beyond 2^32. The one-pass path has
+# 32-bit offsets; use the two-pass loader for this shape.
+export ZHDB_NO_ONEPASS2="${ZHDB_NO_ONEPASS2:-1}"
 # The snapshot is ~10 GB at 100M rows; a 64 GiB sparse mapping is plenty and
 # leaves headroom for the loader's scratch buffers on a 30 GiB machine.
 export ZHDB_MMAP_LOAD="${ZHDB_MMAP_LOAD:-256G}"

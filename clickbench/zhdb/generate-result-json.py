@@ -62,11 +62,15 @@ def main():
     ap.add_argument("--machine", required=True, help="e.g. c8g.4xlarge")
     ap.add_argument("--system", default="zhdb")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--load-time", type=float, default=None,
+                    help="override the load time when reusing a built snapshot")
     ap.add_argument("--cluster-size", type=int, default=1)
     ap.add_argument("--tuned", default="no")
     args = ap.parse_args()
 
     load_time, data_size, qps, qps_error, result = parse_log(args.log)
+    if args.load_time is not None:
+        load_time = args.load_time
 
     template = Path(__file__).with_name("template.json")
     tags = ["Zig", "column-oriented", "PostgreSQL"]
