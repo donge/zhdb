@@ -594,6 +594,7 @@ pub const Db = struct {
         if (c.dict_bytes != null) return;
         var coded: []u8 = undefined;
         var owned: ?[]u8 = null;
+        var mapped: ?[]align(std.heap.page_size_min) u8 = null;
         if (c.dict_comp == 3) {
             const tmp = try self.alloc.alloc(u8, c.dict_clen);
             defer self.alloc.free(tmp);
@@ -630,16 +631,27 @@ pub const Db = struct {
                 };
             }
             coded = owned.?;
-        } else {
-            coded = try self.alloc.alloc(u8, c.dict_clen);
-            errdefer self.alloc.free(coded);
-            try self.pool.readRange(coded, c.dict_off);
-        }
+        } else if (c.dict_clen > 0) {
+            const pg: u64 = std.heap.page_size_min;
+            const aligned = c.dict_off & ~(pg - 1);
+            const extra: usize = @intCast(c.dict_off - aligned);
+            if (std.posix.mmap(null, extra + c.dict_clen, .{ .READ = true }, .{ .TYPE = .PRIVATE }, self.file.handle, aligned)) |m| {
+                mapped = m;
+                coded = @constCast(m[extra .. extra + c.dict_clen]);
+            } else |_| {
+                coded = try self.alloc.alloc(u8, c.dict_clen);
+                errdefer self.alloc.free(coded);
+                try self.pool.readRange(coded, c.dict_off);
+            }
+        } else coded = &.{};
+        defer if (mapped) |m| std.posix.munmap(m);
         defer if (owned) |od| self.alloc.free(od);
         var bytes = std.ArrayList(u8).empty;
         var offs = std.ArrayList(u64).empty;
         var prev = std.ArrayList(u8).empty;
         defer prev.deinit(self.alloc);
+        const cap_hint: usize = @as(usize, c.dict_ulen) + @as(usize, c.dict_ulen) / 2 + 4096;
+        try bytes.ensureTotalCapacity(self.alloc, cap_hint);
         var dp: usize = 0;
         var maxlen: u32 = 0;
         for (0..c.dict_ndv) |_| {
@@ -657,7 +669,7 @@ pub const Db = struct {
         c.dict_bytes = try bytes.toOwnedSlice(self.alloc);
         c.dict_offs = try offs.toOwnedSlice(self.alloc);
         c.dict_maxlen = maxlen;
-        if (c.dict_comp == 0) self.alloc.free(coded);
+        if (c.dict_comp == 0 and mapped == null) self.alloc.free(coded);
     }
     pub fn readBlockBytes(self: *Db, ci: usize, bi: usize, out: []u8) ![]const u8 {
         const b = self.cols[ci].blocks[bi];

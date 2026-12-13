@@ -4471,11 +4471,21 @@ fn lateStarCb(io: std.Io, a: std.mem.Allocator, db_path: []const u8, sel: *sql.S
     late_star_mu.lockUncancelable(io);
     defer late_star_mu.unlock(io);
     var rows = std.ArrayList([]Value).empty;
-    const ok = starLateRun(a, io, a, db_path, sel, &rows) catch return false;
+    const scratch_path = try std.fmt.allocPrint(a, "{s}.star", .{db_path});
+    const scratch: ?*mmap_alloc.MmapAlloc = mmap_alloc.MmapAlloc.init(io, scratch_path, 32 << 30) catch null;
+    defer if (scratch) |m| m.deinit();
+    const salloc = if (scratch) |m| m.allocator() else a;
+    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[star] enter db={s} scratch={}\n", .{ db_path, scratch != null });
+    const ok = starLateRun(a, io, salloc, db_path, sel, &rows) catch |e| {
+        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[star] error {s}\n", .{@errorName(e)});
+        return false;
+    };
     if (!ok) {
+        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[star] unsupported shape\n", .{});
         rows.deinit(a);
         return false;
     }
+    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[star] ok rows={d}\n", .{rows.items.len});
     const f = try std.Io.Dir.cwd().openFile(io, db_path, .{});
     defer f.close(io);
     const size: usize = @intCast((try f.stat(io)).size);

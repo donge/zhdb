@@ -9,6 +9,13 @@ const engine_mod = @import("engine.zig");
 const value = @import("value");
 const Value = @import("value").Value;
 extern "c" fn malloc_trim(pad: usize) c_int;
+fn hasStarProjection(sel: *sql.Select) bool {
+    for (sel.items) |it| switch (it.expr.*) {
+        .star, .star_table => return true,
+        else => {},
+    };
+    return false;
+}
 pub const LateStarOut = struct {
     columns: [][]const u8 = &.{},
     rows: [][]Value = &.{},
@@ -1455,6 +1462,15 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         if (late_ok) {
             res = .{ .columns = late_out.columns, .rows = late_out.rows };
             late_oids = late_out.oids;
+        } else if (server.late_star != null and stmt == .select and hasStarProjection(stmt.select)) {
+            conn.last_error = true;
+            if (shared_global) server.mutex.unlockShared(io) else server.mutex.unlock(io);
+            for (0..held) |i| {
+                const l = locks_held[i].?;
+                if (kind == .dml) l.unlock(io) else l.unlockShared(io);
+            }
+            try sendError(alloc, writer, "0A000", "late SELECT * is unavailable");
+            return;
         } else res = server.engine.exec(a, stmt) catch |e| {
             server.engine.suppress_dup = false;
             conn.last_error = true;
