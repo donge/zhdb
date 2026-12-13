@@ -168,6 +168,7 @@ pub fn main(init: std.process.Init) !void {
             .writeback = writeback,
             .gc_interval_ms = gc_ms,
             .page_map = if (serve_mm) |m| m.map else null,
+            .late_star = lateStarCb,
         };
         engine.background_gc = gc_ms > 0;
         if (std.c.getenv("ZHDB_REPLICA_WAL")) |rw| {
@@ -4461,6 +4462,34 @@ fn readSnapMeta(a: std.mem.Allocator, bytes: []const u8) !ProjMeta {
         pos += 1; // has_nulls
     }
     return .{ .nrows = nrows, .cols = cols };
+}
+
+fn lateStarCb(io: std.Io, a: std.mem.Allocator, db_path: []const u8, sel: *sql.Select, out: *pg.LateStarOut) anyerror!bool {
+    if (!starSelect(sel)) return false;
+    var rows = std.ArrayList([]Value).empty;
+    const ok = starLateRun(a, io, a, db_path, sel, &rows) catch return false;
+    if (!ok) {
+        rows.deinit(a);
+        return false;
+    }
+    const f = try std.Io.Dir.cwd().openFile(io, db_path, .{});
+    defer f.close(io);
+    const size: usize = @intCast((try f.stat(io)).size);
+    const bytes = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    defer std.posix.munmap(bytes);
+    const meta = try readSnapMeta(a, bytes);
+    out.columns = try a.alloc([]const u8, meta.cols.len);
+    out.oids = try a.alloc(i32, meta.cols.len);
+    for (meta.cols, 0..) |c, i| {
+        out.columns[i] = try a.dupe(u8, c.name);
+        out.oids[i] = switch (c.kind) {
+            0 => 20,
+            1 => 701,
+            else => 25,
+        };
+    }
+    out.rows = rows.items;
+    return true;
 }
 
 fn identChar(c: u8) bool {

@@ -9,6 +9,12 @@ const engine_mod = @import("engine.zig");
 const value = @import("value");
 const Value = @import("value").Value;
 extern "c" fn malloc_trim(pad: usize) c_int;
+pub const LateStarOut = struct {
+    columns: [][]const u8 = &.{},
+    rows: [][]Value = &.{},
+    oids: []i32 = &.{},
+};
+pub const LateStarFn = *const fn (io: std.Io, alloc: std.mem.Allocator, db_path: []const u8, sel: *sql.Select, out: *LateStarOut) anyerror!bool;
 pub const Server = struct {
     engine: *engine_mod.Engine,
     tls: bool = false,
@@ -27,6 +33,7 @@ pub const Server = struct {
     next_pid: std.atomic.Value(u32) = std.atomic.Value(u32).init(1000),
     mutex: std.Io.RwLock = .init,
     page_map: ?[]align(std.heap.page_size_min) u8 = null,
+    late_star: ?LateStarFn = null,
 };
 const MSG_AUTH_OK = 'R';
 const MSG_PARAM = 'S';
@@ -1010,7 +1017,7 @@ fn materializeReferenced(server: *Server, io: std.Io, stmt: sql.Stmt) void {
                 // Small tables keep the row path (lower peak, faster for the 10M suite).
                 // Large lazy columnar tables skip the 100M-row Value materialization
                 // and are executed by the columnar path directly.
-                if (ct.nrows <= 20_000_000) server.engine.materialize(names[i]);
+                if (ct.nrows <= 20_000_000 and !ct.projected) server.engine.materialize(names[i]);
             } else {
                 server.engine.materialize(names[i]);
             }
@@ -1434,7 +1441,21 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
         if (in_txn) server.engine.setTxnContext(&conn.txn);
         dropTablePages(io, server);
         server.engine.suppress_dup = containsIgnoreCase(t, "on conflict") and containsIgnoreCase(t, "do nothing");
-        const res = server.engine.exec(a, stmt) catch |e| {
+        var late_out: LateStarOut = .{};
+        var late_oids: ?[]i32 = null;
+        var late_ok = false;
+        if (server.late_star) |cb| {
+            if (stmt == .select) {
+                if (server.db_path) |dp| {
+                    late_ok = cb(io, a, dp, stmt.select, &late_out) catch false;
+                }
+            }
+        }
+        var res: engine_mod.Result = undefined;
+        if (late_ok) {
+            res = .{ .columns = late_out.columns, .rows = late_out.rows };
+            late_oids = late_out.oids;
+        } else res = server.engine.exec(a, stmt) catch |e| {
             server.engine.suppress_dup = false;
             conn.last_error = true;
             conn.aborted_txn = in_txn and !std.ascii.startsWithIgnoreCase(t, "PREPARE TRANSACTION");
@@ -1495,7 +1516,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             if (!conn.txn.in_txn) server.locks.release(owner, name);
         }
         var stmt_oids: ?[]i32 = null;
-        if (stmt == .select) stmt_oids = stmtColumnOids(server.engine, a, stmt.select, res.columns);
+        if (stmt == .select) stmt_oids = late_oids orelse stmtColumnOids(server.engine, a, stmt.select, res.columns);
         try sendResult(alloc, writer, res, stmt, t, binary, stmt_oids);
     }
 }

@@ -376,6 +376,42 @@ pub const Db = struct {
                     }
                     c.blocks = blocks;
                     continue;
+                } else if (mb[0] == 2 and version >= 11) {
+                    c.dict_ndv = try rdr.readU32(&pos);
+                    var db: [1]u8 = undefined;
+                    try rdr.read(&db, pos);
+                    pos += 1;
+                    c.dict_comp = db[0];
+                    const ulen64 = try rdr.readU64(&pos);
+                    const clen64 = if (c.dict_comp != 0) try rdr.readU64(&pos) else ulen64;
+                    c.dict_ulen = if (ulen64 > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(ulen64);
+                    c.dict_clen = if (clen64 > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(clen64);
+                    c.dict_off = pos;
+                    pos += clen64;
+                    for (0..nblocks) |bi| {
+                        const rows = try rdr.readU32(&pos);
+                        var wb: [1]u8 = undefined;
+                        try rdr.read(&wb, pos);
+                        pos += 1;
+                        var cb: [1]u8 = undefined;
+                        try rdr.read(&cb, pos);
+                        pos += 1;
+                        const dlen = try rdr.readU32(&pos);
+                        const off = pos;
+                        var raw_len: u32 = dlen;
+                        if (cb[0] == 1 or cb[0] == 3) {
+                            if (dlen < 4) return error.BadSnapshot;
+                            var lb: [4]u8 = undefined;
+                            try rdr.read(&lb, off);
+                            raw_len = std.mem.readInt(u32, &lb, .little);
+                        }
+                        var code: u8 = 250;
+                        if (cb[0] == 1) code = 249 else if (cb[0] == 3) code = 254;
+                        blocks[bi] = .{ .off = off, .dlen = dlen, .rows = rows, .min = 0, .max = 0, .enc = code, .raw_len = raw_len, .aux = wb[0] };
+                        pos += dlen;
+                    }
+                    c.blocks = blocks;
+                    continue;
                 }
             }
             for (0..nblocks) |bi| {
