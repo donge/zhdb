@@ -45,9 +45,12 @@ with the full 43-query file: **43/43 with zero errors**. Two findings:
   25-column 100M snapshot already needs 15.3 GiB of baseline RSS and peaks at
   25.4 GiB; the 105-column 100M baseline extrapolates to roughly 45 GiB,
   which does not fit the 30 GiB `c8g.4xlarge`. The official run therefore
-  uses a large-memory spot instance (128 GiB `r7g.4xlarge`, with 256 GiB
-  `r6g.8xlarge` as the fallback). This is a memory limit of the current
-  materialised column representation, not a query-time choice.
+  uses a **256 GiB `r6g.8xlarge`** spot instance. This is a memory limit of
+  the current materialised column representation, not a query-time choice.
+- The fused v11 writer (`ZHDB_FUSED_LOAD=1`) stores a 64-bit dictionary length
+  with chunked dictionaries, and `StrData.offsets` is now 64-bit; this is what
+  makes the 105-column snapshot representable. v9 25-column snapshots remain
+  readable (their u32 offsets are widened on read).
 
 ## Official run
 
