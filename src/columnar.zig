@@ -730,8 +730,8 @@ fn inflateInto(out: []u8, comp: []const u8) !void {
             if (comp.len + 4 < dict.items.len) {
                 const two: u8 = 2;
                 try appendBytes(out, alloc, &two);
-                try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
-                try appendBytes(out, alloc, &@as(u32, @intCast(comp.len)));
+                try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
+                try appendBytes(out, alloc, &@as(u64, @intCast(comp.len)));
                 try out.appendSlice(alloc, comp);
                 const nblocks0 = (nrows + snapshot_block_rows - 1) / snapshot_block_rows;
                 var bi0: usize = 0;
@@ -785,19 +785,19 @@ fn inflateInto(out: []u8, comp: []const u8) !void {
         if (c2.len + 4 < dict.items.len) {
             const one: u8 = 1;
             try appendBytes(out, alloc, &one);
-            try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
-            try appendBytes(out, alloc, &@as(u32, @intCast(c2.len)));
+            try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
+            try appendBytes(out, alloc, &@as(u64, @intCast(c2.len)));
             try out.appendSlice(alloc, c2);
         } else {
             const zero: u8 = 0;
             try appendBytes(out, alloc, &zero);
-            try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+            try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
             try out.appendSlice(alloc, dict.items);
         }
     } else {
         const zero: u8 = 0;
         try appendBytes(out, alloc, &zero);
-        try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+        try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
         try out.appendSlice(alloc, dict.items);
     }
     const nblocks = (nrows + snapshot_block_rows - 1) / snapshot_block_rows;
