@@ -4464,8 +4464,12 @@ fn readSnapMeta(a: std.mem.Allocator, bytes: []const u8) !ProjMeta {
     return .{ .nrows = nrows, .cols = cols };
 }
 
+var late_star_mu: std.Io.Mutex = std.Io.Mutex.init;
+
 fn lateStarCb(io: std.Io, a: std.mem.Allocator, db_path: []const u8, sel: *sql.Select, out: *pg.LateStarOut) anyerror!bool {
     if (!starSelect(sel)) return false;
+    late_star_mu.lockUncancelable(io);
+    defer late_star_mu.unlock(io);
     var rows = std.ArrayList([]Value).empty;
     const ok = starLateRun(a, io, a, db_path, sel, &rows) catch return false;
     if (!ok) {
