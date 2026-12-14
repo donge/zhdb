@@ -49,6 +49,15 @@ SELECT count(*) FROM hits WHERE id > 200000;
     assert run('bench', '--db=bad', 'q') == ['131075', '181074', '131074']
     Path('q').write_text('SELECT sum(id) FROM hits;')
     run('bench', '--db=bad', 'q', fail=True)
+    # Derived dictionary IDs are not row numbers. The second host first
+    # occurs far beyond the two-entry domain dictionary.
+    pq.write_table(pa.table({'Referer': ['https://a.test/x'] * 8192 +
+                             ['https://b.test/y'] * 4096}), 'hosts.parquet')
+    run('copy', 'hosts.parquet', 'hosts')
+    Path('q').write_text(r"""SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k ORDER BY k LIMIT 25;""")
+    rows = run('bench', '--db=hosts', 'q')
+    assert sorted((r.split('\t')[0], r.split('\t')[2]) for r in rows) == [
+        ('a.test', '8192'), ('b.test', '4096')], rows
     Path('schema').write_text('#schema: id:int\tlabel:text\n')
     Path('data.tsv').write_text('7\tgreen\n8\t\\N')
     os.environ['ZHDB_ROW_GROUPS'] = '1'
