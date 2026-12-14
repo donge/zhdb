@@ -20,8 +20,8 @@ fi
 
 rm -f hits.zdb hits105.tsv started_once stopped_once
 export ZHDB_COL_LOAD=1
-# 100M x 105 columns is 10.5B values, beyond 2^32. The one-pass path has
-# 32-bit offsets; use the two-pass loader for this shape.
+# 100M x 105 columns is 10.5B values. streamcopy parses row parts and
+# assembles the snapshot one column at a time, keeping the load within 30 GiB.
 export ZHDB_NO_ONEPASS2="${ZHDB_NO_ONEPASS2:-1}"
 # The snapshot is ~10 GB at 100M rows; a 64 GiB sparse mapping is plenty and
 # leaves headroom for the loader's scratch buffers on a 30 GiB machine.
@@ -30,8 +30,8 @@ export ZHDB_MMAP_LOAD="${ZHDB_MMAP_LOAD:-256G}"
 echo "load: combining schema.tsv + hits.tsv"
 cat schema.tsv hits.tsv > hits105.tsv
 echo "load: writing hits.zdb"
-if [[ "${ZHDB_STREAM_COPY:-0}" = "1" ]]; then
-    ZHDB_STREAM_ROWS="${ZHDB_STREAM_ROWS:-1000000}" \
+if [[ "${ZHDB_STREAM_COPY:-1}" = "1" ]]; then
+    ZHDB_STREAM_ROWS="${ZHDB_STREAM_ROWS:-500000}" \
     ZHDB_STREAM_JOBS="${ZHDB_STREAM_JOBS:-2}" \
         ./zhdb streamcopy hits105.tsv hits.zdb
 else

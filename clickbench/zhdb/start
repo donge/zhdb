@@ -4,6 +4,7 @@
 # load every start opens the durable snapshot.
 set -e
 cd "$(dirname "$0")"
+export ZHDB_PROJECT="${ZHDB_PROJECT:-$(cat projected-columns.txt)}"
 rm -f server.pid
 port="${PORT:-5432}"
 # A leftover server from an interrupted run would keep the port and make every

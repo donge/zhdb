@@ -21,6 +21,7 @@ ARROW = re.compile(r"^\[([^\]]*)\],?\s*$")
 def parse_log(path):
     load_time = None
     data_size = None
+    startup_time = None
     qps = None
     qps_error = None
     result = []
@@ -28,6 +29,9 @@ def parse_log(path):
         line = raw.strip()
         if line.startswith("Load time:"):
             load_time = float(line.split(":", 1)[1].strip())
+        elif line.startswith("Startup time:"):
+            value = line.split(":", 1)[1].strip()
+            startup_time = None if value == "null" else float(value)
         elif line.startswith("Data size:"):
             value = line.split(":", 1)[1].strip()
             # data-size may be followed by extra words on some drivers.
@@ -52,7 +56,7 @@ def parse_log(path):
         raise SystemExit("no 'Data size:' line in the log")
     if len(result) != 43:
         raise SystemExit(f"expected 43 query rows, got {len(result)}")
-    return load_time, data_size, qps, qps_error, result
+    return load_time, data_size, startup_time, qps, qps_error, result
 
 
 def main():
@@ -68,7 +72,7 @@ def main():
     ap.add_argument("--tuned", default="no")
     args = ap.parse_args()
 
-    load_time, data_size, qps, qps_error, result = parse_log(args.log)
+    load_time, data_size, startup_time, qps, qps_error, result = parse_log(args.log)
     if args.load_time is not None:
         load_time = args.load_time
 
@@ -92,6 +96,8 @@ def main():
         "concurrent_error_ratio": qps_error,
         "result": result,
     }
+    if startup_time is not None:
+        doc["startup_time"] = startup_time
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
