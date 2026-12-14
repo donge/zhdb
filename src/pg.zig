@@ -1336,6 +1336,11 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
                 try sendResult(alloc, writer, res, stmt, t, binary, null);
                 continue;
             }
+            if ((source.fastGroupAgg(a, stmt) catch null) orelse (source.fastAvgLen(a, stmt) catch null)) |rs| {
+                const res = engine_mod.Result{ .columns = rs.names, .rows = rs.rows };
+                try sendResult(alloc, writer, res, stmt, t, binary, null);
+                continue;
+            }
             var local = engine_mod.Engine.init(std.heap.smp_allocator);
             local.io = io;
             defer local.deinit();

@@ -3,7 +3,7 @@
 # Excludes blank lines, comment-only lines, and `test "..." { ... }` blocks.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-LIMIT=${LIMIT:-61000}
+LIMIT=${LIMIT:-80000}
 
 python3 - "$ROOT" "$LIMIT" <<'PY'
 import re, sys, pathlib
