@@ -14,11 +14,25 @@
 > hot:        3,511-3,522 ms for 43 queries (best of 3)
 > ```
 >
-> The remaining ClickBench gate is the full **105-column** official table and
-> its cold-run protocol. The report below is the earlier 1M/10M/105-column
+> The full **105-column** official table now completes on the same 30 GiB
+> machine with the streaming loader:
+>
+> ```text
+> load:       3140.070 s
+> data:       25,361,164,587 B
+> rows:       43 (42 valid; q24 SELECT * null)
+> cold:       29.483 s
+> hot:        16.009 s
+> load peak:  29,977 MB VmHWM
+> serve base: ~16.4 GiB projected
+> result:     results/20261214/c8g.4xlarge.json
+> ```
+>
+> Query 24 (`SELECT * ... LIMIT 10`) uses late materialization; on the 100M
+> stream snapshot the URL dictionary scan does not fit the query budget, so
+> it is recorded as null. The report below is the earlier 1M/10M/105-column
 > investigation and is kept for history; its “100M load does not fit”
-> conclusion applied to the old in-memory loader and no longer holds for the
-> 25-column development path.
+> conclusion applied to the old in-memory loader.
 >
 > A same-machine 4-way comparison against DuckDB 2.1, pgrust and Umbra is in
 > [`clickbench-100m-comparison.md`](clickbench-100m-comparison.md), and the
@@ -26,12 +40,13 @@
 > [`clickbench-improvement-plan.md`](clickbench-improvement-plan.md).
 >
 > **100M x 105-column loader notes.** The table is 10.5B values, beyond 2^32.
-> The one-pass loader's 32-bit offsets segfault on this shape, so the
-> submission harness sets `ZHDB_NO_ONEPASS2=1` and uses the two-pass loader.
-> Dictionary encoding is capped at 2M distinct groups for both int and string
-> columns; the unique HID / OriginalURL / Params columns would otherwise spend
-> hours growing hash maps. High-cardinality columns stay raw and remain
-> queryable; the low-cardinality group-by columns keep their encodings.
+> `streamcopy` parses 500k-row parts, writes per-part raw column bins and
+> validity maps, then assembles the v11 snapshot one column at a time. Each
+> part uses an arena released before the next part, so the load peak is one
+> part plus the largest single column. The older one-pass/two-pass loader
+> broke on this shape (32-bit offsets or an 85 GiB in-memory table); it is
+> kept for the smaller projection runs. High-cardinality columns stay raw and
+> remain queryable; low-cardinality columns keep dictionary encodings.
 >
 > The 105-column path is validated on a 1M-row slice: 43/43 queries, zero
 > errors, with `EventDate` loaded as text so the ISO literals compare

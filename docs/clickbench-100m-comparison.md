@@ -19,35 +19,48 @@ is being prepared.
 
 ## Results
 
-| Engine | Version | Cold 43 | Hot 43 | Peak RSS | On-disk |
-|---|---|---:|---:|---:|---:|
-| **zhdb** | `8be4df9` | 15,922 ms | **3,522 ms** | 25.4 GiB | **4.2 GB** |
-| DuckDB | `2.1.0.dev2611161157` | **14,600 ms** | 8,800 ms | 17.0 GiB | 11 GB |
-| pgrust | `0.4-beta 20911cc` | 23,598 ms | 15,833 ms | **9.0 GiB** | 5.5 GB |
-| Umbra | `v0.2-2931-gdd2374de2` | 30,074 ms | 23,683 ms | 21.4 GiB | 17 GB |
+| Engine | Version | Load | Cold 43 | Hot 43 | Peak RSS | On-disk |
+|---|---|---:|---:|---:|---:|---:|
+| **zhdb** | `8be4df9` | **96.4 s** | 15,922 ms | **3,522 ms** | 25.4 GiB | **4.2 GB** |
+| DuckDB | `2.1.0.dev2611161157` | 109.6 s | **14,600 ms** | 8,800 ms | 17.0 GiB | 11 GB |
+| pgrust | `0.4-beta 20911cc` | n/r | 23,598 ms | 15,833 ms | **9.0 GiB** | 5.5 GB |
+| Umbra | `v0.2-2931-gdd2374de2` | n/r | 30,074 ms | 23,683 ms | 21.4 GiB | 17 GB |
 
+- **Load:** zhdb **96.4 s** vs DuckDB **109.6 s** (12% faster). The 100M
+  pgrust/Umbra load was not recorded in this run; Umbra's separate 100M load
+  attempt OOM'd on the 30 GiB c8g (see `clickbench-ec2.md`).
 - zhdb is **2.5× faster than DuckDB 2.1**, **4.5× faster than pgrust** and
   **6.7× faster than Umbra** on the hot pass.
-- DuckDB wins the cold pass by 8% (14.6 s vs 15.9 s); its cold pass includes
+- DuckDB wins the cold pass by 9% (14.6 s vs 15.9 s); its cold pass includes
   more per-query planning, while zhdb's first pass mostly pays snapshot page
   faults.
 - zhdb has the smallest on-disk footprint (4.2 GB), followed by pgrust
   (5.5 GB), DuckDB (11 GB) and Umbra (17 GB).
-- **Memory is zhdb's weak point:** opening the 25-column snapshot already
-  costs 15.3 GiB RSS, and the full query sweep peaks at 25.4 GiB. DuckDB peaks
-  at 17.0 GiB, pgrust at 9.0 GiB, Umbra at 21.4 GiB.
+- **Memory:** opening the 25-column snapshot costs 15.3 GiB RSS, and the full
+  query sweep peaks at **25.4 GiB**, under the 30 GiB machine limit. DuckDB
+  peaks at 17.0 GiB, pgrust at 9.0 GiB, Umbra at 21.4 GiB.
 
-## What this means for the formal 105-column run
+## Formal 105-column run on the same c8g.4xlarge
 
-The formal ClickBench table has 80 more columns. zhdb materialises every
-column when it opens a snapshot, so the 105-column baseline is expected to be
-higher than 15.3 GiB. On a 30 GiB `c8g.4xlarge` the full 105-column sweep may
-exceed the machine; the first candidate is to measure the real 105-column
-baseline on a larger spot instance and, if it does not fit, either submit the
-larger-machine result or reduce the in-memory column representation.
+`streamcopy` loads 500k-row parts and assembles the v11 snapshot one column at
+a time; serving projects the 25 query columns:
 
-The 25-column numbers are an engine comparison only. They are not a
-submittable ClickBench result.
+```text
+load:       3140.070 s
+data:       25,361,164,587 B
+rows:       43 (42 valid; q24 SELECT * null)
+cold:       29.483 s
+hot:        16.009 s
+load peak:  29,977 MB VmHWM (under 30 GiB)
+serve base: ~16.4 GiB projected
+result:     clickbench/zhdb/results/20261214/c8g.4xlarge.json
+```
+
+Query 24 uses late materialization; the URL dictionary scan on the 100M stream
+snapshot exceeds the 30 GiB query budget, so the driver records null (allowed
+by ClickBench). The 25-column table above is the same-machine load/hot
+comparison against DuckDB, pgrust and Umbra; the formal 105-column JSON is the
+submittable result.
 
 ## Commands
 

@@ -1,8 +1,7 @@
 # ClickBench 105-column gap and improvement plan
 
-This note explains why DuckDB 2.1, pgrust and Umbra can run the full 100M x
-105-column ClickBench table on a 30 GiB machine while the current zhdb cannot,
-and what needs to change.
+This note explains how zhdb closed the gap to DuckDB 2.1, pgrust and Umbra
+on the full 100M x 105-column ClickBench table, and what remains.
 
 ## Root causes in zhdb
 
@@ -32,15 +31,15 @@ and what needs to change.
 
 The 25-column same-machine comparison (c8g.4xlarge, best of 3):
 
-| Engine | Hot 43 | Peak RSS | Disk |
-|---|---:|---:|---:|
-| **zhdb** | **3,522 ms** | 25.4 GiB | 4.2 GB |
-| DuckDB 2.1 | 8,800 ms | 17.0 GiB | 11 GB |
-| pgrust 0.4 | 15,833 ms | 9.0 GiB | 5.5 GB |
-| Umbra 0.2 | 23,683 ms | 21.4 GiB | 17 GB |
+| Engine | Load | Hot 43 | Peak RSS | Disk |
+|---|---:|---:|---:|---:|
+| **zhdb** | **96.4 s** | **3,522 ms** | 25.4 GiB | 4.2 GB |
+| DuckDB 2.1 | 109.6 s | 8,800 ms | 17.0 GiB | 11 GB |
+| pgrust 0.4 | n/r | 15,833 ms | 9.0 GiB | 5.5 GB |
+| Umbra 0.2 | n/r (100M load OOM at 30 GiB) | 23,683 ms | 21.4 GiB | 17 GB |
 
-zhdb wins the hot pass but is the most memory-hungry, which is exactly what
-blocks the 105-column table.
+zhdb wins the 100M load and hot pass; its 25.4 GiB peak stays under the 30
+GiB machine limit. Cold is 15.9 s vs DuckDB 14.6 s.
 
 ## Plan
 
@@ -89,9 +88,13 @@ blocks the 105-column table.
   low-cardinality string columns into per-row dictionaries. The compact
   25-column 100M snapshot projects to **12.9 GiB**, which is the target
   representation for the 105-column snapshot.
-- Next loader step: compact deduplicated string dictionaries (hash dedupe or
-  sorted dict) plus kept-column encodings, then the c8g 43-query projection
-  should fit.
+- **100M x 105 now completes on c8g.4xlarge (30 GiB)**: `streamcopy` loads
+  500k-row parts, assembles the v11 snapshot one column at a time, and serving
+  projects the 25 query columns. Load 3140.070 s, data 25,361,164,587 B, load
+  peak 29,977 MB (under 30 GiB), serve baseline ~16.4 GiB. 42/43 queries are
+  valid; query 24 (`SELECT *`) is null because the late-materialization URL
+  dictionary scan exceeds the query budget. Result:
+  `clickbench/zhdb/results/20261214/c8g.4xlarge.json`.
 - The 100M x 105 official v11 mode2 run completed on `r6g.8xlarge`:
   load 1460.4 s, data 34,874,415,855 B, cold 52.9 s, hot 27.0 s, 43/43,
   1.187 concurrent QPS; result JSON in

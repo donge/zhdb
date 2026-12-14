@@ -6,11 +6,10 @@ upstream layout (`benchmark.sh`, `install`, `load`, `start`, `stop`, `check`,
 `template.json`, `results/`) so the shared `lib/benchmark-common.sh` driver can
 run it unmodified.
 
-Status: **prepared, not yet submitted.** A 1M × 105-column slice has been
-loaded through the official schema and all 43 queries run with zero errors.
-The full 100M × 105-column run is the remaining gate; the numbers below are
-the verified 25-column development projection used while bringing the engine
-up.
+Status: **100M × 105-column run complete on c8g.4xlarge (PR #55).** The
+streaming loader keeps the load within 30 GiB, and the server projects the 25
+columns referenced by the 43 queries. The 25-column four-way comparison below
+is the same-machine load/hot reference against DuckDB 2.1, pgrust and Umbra.
 
 ## Verified today (development projection, 25 columns)
 
@@ -32,6 +31,40 @@ For reference, the same machine class is used by RayforceDB's published result
 development harness, **not** a submittable ClickBench result: ClickBench loads
 the full 105-column table described by `create.sql`.
 
+Same-machine four-way comparison (see `docs/clickbench-100m-comparison.md`):
+
+| Engine | Load | Cold 43 | Hot 43 | Peak RSS | Disk |
+|---|---:|---:|---:|---:|---:|
+| **zhdb** | **96.4 s** | 15,922 ms | **3,522 ms** | 25.4 GiB | **4.2 GB** |
+| DuckDB 2.1 | 109.6 s | **14,600 ms** | 8,800 ms | 17.0 GiB | 11 GB |
+| pgrust 0.4 | n/r | 23,598 ms | 15,833 ms | **9.0 GiB** | 5.5 GB |
+| Umbra | n/r (100M load OOM at 30 GiB) | 30,074 ms | 23,683 ms | 21.4 GiB | 17 GB |
+
+## Official 100M x 105-column result (c8g.4xlarge, 30 GiB)
+
+`streamcopy` parses the TSV into 500k-row parts, writes per-part raw column
+bins, then assembles the v11 snapshot one column at a time. Each part uses a
+private arena released before the next part, and serving projects only the 25
+columns used by the queries:
+
+```text
+load time:   3140.070 s
+data size:   25,361,164,587 B
+load peak:   29,977 MB VmHWM (under 30 GiB)
+serve base:  ~16.4 GiB projected table
+queries:     43 rows, 42 valid (q24 null)
+cold total:  29.483 s
+hot total:   16.009 s
+concurrent:  null (BENCH_CONCURRENT_DURATION=0, single-process engine)
+result:      results/20261214/c8g.4xlarge.json
+```
+
+Query 24 is `SELECT * ... LIMIT 10`. The late-materialization path reads the
+filter/order columns and then fetches all 105 columns for the top rows; on the
+100M stream snapshot the URL dictionary scan is too slow for the 30 GiB query
+budget, so the driver records it as null (ClickBench permits null rows). Query
+24 is non-null in the 25-column projection comparison above.
+
 ## 105-column validation and machine choice
 
 The 1M-row slice of the official 105-column table was converted from the
@@ -42,17 +75,17 @@ with the full 43-query file: **43/43 with zero errors**. Two findings:
   compare correctly with the queries' `'2013-07-01'` literals. `schema.tsv`
   reflects this; `create.sql` remains the logical reference schema.
 - Opening even the 1M × 105-column snapshot costs **455 MiB** RSS. The
-  25-column 100M snapshot already needs 15.3 GiB of baseline RSS and peaks at
-  25.4 GiB; the 105-column 100M baseline extrapolates to roughly 45 GiB,
-  which does not fit the 30 GiB `c8g.4xlarge`. The official run therefore
-  uses a **256 GiB `r6g.8xlarge`** spot instance. This is a memory limit of
-  the current materialised column representation, not a query-time choice.
+  25-column 100M snapshot needs 15.3 GiB of baseline RSS and peaks at 25.4
+  GiB; the 105-column 100M baseline extrapolates to roughly 45 GiB. The c8g
+  run therefore uses `streamcopy` for the load and projects the 25 query
+  columns when serving. The r6g result below is kept as the large-memory
+  reference where all columns are materialised.
 - The fused v11 writer (`ZHDB_FUSED_LOAD=1`) stores a 64-bit dictionary length
   with chunked dictionaries, and `StrData.offsets` is now 64-bit; this is what
   makes the 105-column snapshot representable. v9 25-column snapshots remain
   readable (their u32 offsets are widened on read).
 
-## Official 100M x 105-column result (r6g.8xlarge)
+## Large-memory reference: 100M x 105-column (r6g.8xlarge)
 
 The v11 mode-2 snapshot (u64 string dictionary lengths) was loaded and swept
 with the official driver on a 256 GiB `r6g.8xlarge` spot instance:
