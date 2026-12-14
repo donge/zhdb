@@ -1,5 +1,11 @@
 #!/bin/bash
 set -euo pipefail
-./zhdb copy hits.tsv hits.zdb --schema=schema.tsv
-rm -f hits.tsv
+if [[ -f hits.parquet ]]; then
+    export ZHDB_PYTHON="${ZHDB_PYTHON:-.venv/bin/python}"
+    ./zhdb copy hits.parquet hits.zdb
+    rm -f hits.parquet
+else
+    ./zhdb copy hits.tsv hits.zdb --schema=schema.tsv
+    rm -f hits.tsv
+fi
 sync

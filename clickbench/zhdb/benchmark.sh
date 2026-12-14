@@ -1,6 +1,6 @@
 #!/bin/bash
 # ClickBench driver for zhdb (draft; see README.md).
-export BENCH_DOWNLOAD_SCRIPT="download-hits-tsv-single"
+export BENCH_DOWNLOAD_SCRIPT="download-hits-parquet-single"
 # zhdb keeps a durable snapshot and serves PostgreSQL on localhost.
 export BENCH_RESTARTABLE=yes
 export BENCH_DURABLE=yes

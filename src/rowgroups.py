@@ -1,0 +1,123 @@
+"""Streaming Arrow importer. The Zig reader only needs libzstd."""
+import os
+import struct
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.csv as csv
+import pyarrow.parquet as pq
+
+
+def kind(t):
+    if pa.types.is_integer(t) or pa.types.is_boolean(t) or pa.types.is_timestamp(t):
+        return 0
+    if pa.types.is_floating(t):
+        return 1
+    if (pa.types.is_string(t) or pa.types.is_binary(t) or pa.types.is_date(t)
+            or pa.types.is_large_string(t) or pa.types.is_large_binary(t)):
+        return 2
+    raise TypeError(f"unsupported field type {t}")
+
+
+def values(a):
+    size = a.type.byte_width
+    return memoryview(a.buffers()[1])[a.offset * size:(a.offset + len(a)) * size]
+
+
+def encode(a):
+    k = kind(a.type)
+    lo = hi = 0
+    mask = b""
+    if a.null_count:
+        mask = pc.is_valid(a).buffers()[1].to_pybytes()[:(len(a) + 7) // 8]
+    if k == 2:
+        if pa.types.is_date(a.type):
+            a = a.cast(pa.string())
+        d = pc.dictionary_encode(pc.fill_null(a.cast(pa.binary()), b""))
+        offsets, data = d.dictionary.buffers()[1:]
+        width = 1 if len(d.dictionary) <= 256 else 2 if len(d.dictionary) <= 65536 else 4
+        ids = d.indices.cast({1: pa.uint8(), 2: pa.uint16(), 4: pa.uint32()}[width])
+        payload = b"".join((struct.pack("<I", len(d.dictionary)), offsets, data, values(ids)))
+    else:
+        if pa.types.is_timestamp(a.type):
+            a = a.cast(pa.timestamp("s"))
+        a = a.cast(pa.float64() if k else pa.int64())
+        if a.null_count:
+            a = pc.fill_null(a, 0)
+        if k == 0:
+            bounds = pc.min_max(a).as_py()
+            lo, hi = bounds["min"], bounds["max"]
+            for bits in (8, 16, 32):
+                limit = 1 << (bits - 1)
+                if -limit <= lo and hi < limit:
+                    a = a.cast(getattr(pa, f"int{bits}")())
+                    break
+        width = a.type.byte_width
+        payload = values(a)
+    raw = b"".join((mask, payload)) if mask else payload
+    compressed = pa.compress(raw, codec="zstd")
+    return struct.pack("<BBIIqq", width, bool(mask), len(raw), len(compressed), lo, hi), compressed
+
+
+def load(src, dst, schema):
+    jobs = int(os.getenv("ZHDB_STREAM_JOBS", "8"))
+    if not 1 <= jobs <= 64 or sys.byteorder != "little":
+        raise ValueError("requires 1–64 workers and little-endian input buffers")
+    pa.set_cpu_count(jobs)
+    if schema:
+        with open(schema) as f:
+            header = f.readline().strip()
+        if not header.startswith("#schema:"):
+            raise ValueError("missing #schema:")
+        types = {"int": pa.int64(), "float": pa.float64(), "text": pa.binary(),
+                 "date": pa.string(), "timestamp": pa.timestamp("s")}
+        fields = [item.strip().split(":") for item in header[8:].split("\t")]
+        names = [name for name, _ in fields]
+        reader = csv.open_csv(src, csv.ReadOptions(column_names=names, block_size=32 << 20),
+            csv.ParseOptions(delimiter="\t", quote_char=False, ignore_empty_lines=False),
+            csv.ConvertOptions(column_types={n: types[t] for n, t in fields},
+                               null_values=["\\N", "NULL"], strings_can_be_null=True))
+        columns, batches = reader.schema, reader
+    else:
+        reader = pq.ParquetFile(src, pre_buffer=False)
+        columns, batches = reader.schema_arrow, reader.iter_batches(batch_size=131072)
+    if not 0 < len(columns) <= 4096 or len(set(n.lower() for n in columns.names)) != len(columns):
+        raise ValueError("invalid columns")
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst) or ".", delete=False) as f:
+        try:
+            f.write(struct.pack("<4sQH", b"ZRG1", 0, len(columns)))
+            for field in columns:
+                name = field.name.encode()
+                if not name or b"\0" in name:
+                    raise ValueError("invalid column name")
+                f.write(struct.pack("<BH", kind(field.type), len(name)) + name)
+            rows = 0
+            with ThreadPoolExecutor(jobs) as pool:
+                for batch in batches:
+                    if not batch.num_rows:
+                        continue
+                    chunks = list(pool.map(encode, batch.columns))
+                    f.write(struct.pack("<I", batch.num_rows))
+                    for header, _ in chunks:
+                        f.write(header)
+                    for _, data in chunks:
+                        f.write(data)
+                    rows += batch.num_rows
+                    del chunks
+            f.seek(4)
+            f.write(struct.pack("<Q", rows))
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            os.replace(f.name, dst)
+        except BaseException:
+            os.unlink(f.name)
+            raise
+    print(f"{rows} rows, {len(columns)} columns, {os.path.getsize(dst)} bytes")
+
+
+if __name__ == "__main__":
+    load(*sys.argv[1:])

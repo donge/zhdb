@@ -1,3 +1,4 @@
+const rg = @import("rowgroups.zig");
 const std = @import("std");
 extern "c" fn malloc_trim(pad: usize) c_int;
 const builtin = @import("builtin");
@@ -24,6 +25,7 @@ const usage =
     \\  zhdb run <file.sql> [--json]
     \\  zhdb query "<sql>"
     \\  zhdb load <file.tsv>        # first line: #schema: name:type<TAB>...
+    \\  zhdb copy <file.parquet> <db.zdb>
     \\  zhdb copy <file.tsv> <db.zdb> [--schema=<schema.tsv>]
     \\  zhdb bench <queries.txt> [--repeat=N]
     \\  zhdb stat <db.zdb>          # catalog + block index + compression ratio
@@ -45,6 +47,10 @@ pub fn main(init: std.process.Init) !void {
         try stdout.writeStreamingAll(io, usage);
         return;
     };
+    var index_arena = std.heap.ArenaAllocator.init(gpa);
+    defer index_arena.deinit();
+    var groups: ?rg.Source = null;
+    defer if (groups) |source| std.posix.munmap(source.bytes);
     var load_mm: ?*mmap_alloc.MmapAlloc = null;
     defer if (load_mm) |m| m.deinit();
     var serve_mm: ?*mmap_alloc.MmapAlloc = null;
@@ -91,7 +97,10 @@ pub fn main(init: std.process.Init) !void {
             const f0 = try std.Io.Dir.cwd().openFile(io, dp, .{});
             const fsize = (try f0.stat(io)).size;
             f0.close(io);
-            if (std.c.getenv("ZHDB_MMAP_SERVE") != null) {
+            groups = try rg.Source.open(index_arena.allocator(), io, dp);
+            if (groups != null) {
+                if (writeback or wal_path != null or std.c.getenv("ZHDB_REPLICA_WAL") != null) return error.ReadOnlySnapshot;
+            } else if (std.c.getenv("ZHDB_MMAP_SERVE") != null) {
                 const sz_text = std.mem.span(std.c.getenv("ZHDB_MMAP_SERVE").?);
                 const sz = text_mod.parseSize(sz_text) catch (64 << 30);
                 const mp = try std.fmt.allocPrint(gpa, "{s}.serve-mmap", .{dp});
@@ -160,6 +169,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("wal replayed: {d} statements from {s}\n", .{ n, wp });
         }
         var server = pg.Server{
+            .groups = groups,
             .engine = &engine,
             .password = password,
             .lazy_db = if (lazy) |*l| l else null,
@@ -261,6 +271,12 @@ pub fn main(init: std.process.Init) !void {
             if (!std.mem.startsWith(u8, arg, prefix) or arg.len == prefix.len or args.next() != null) return error.InvalidArgument;
             break :blk arg[prefix.len..];
         } else null;
+        if (std.ascii.endsWithIgnoreCase(src, ".parquet")) {
+            if (schema != null) return error.ParquetHasSchema;
+            return rg.importFile(io, gpa, src, dst, null);
+        }
+        if (std.c.getenv("ZHDB_ROW_GROUPS") != null)
+            return rg.importFile(io, gpa, src, dst, schema orelse return error.MissingSchema);
         if (schema != null or std.c.getenv("ZHDB_FUSED_LOAD") != null)
             return loadFileFusedToSnapshot(io, gpa, src, dst, schema);
         var load_gpa = gpa;
@@ -302,6 +318,8 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         if (db_path) |dp| {
+            groups = try rg.Source.open(index_arena.allocator(), io, dp);
+            if (groups != null) return benchFile(&engine, io, gpa, path.?, repeat, groups);
             const f0 = try std.Io.Dir.cwd().openFile(io, dp, .{});
             const fsize = (try f0.stat(io)).size;
             f0.close(io);
@@ -328,7 +346,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.c.getenv("ZHDB_BENCH_DROP_ROWS") != null) engine.dropRowsForBench("hits");
         }
         ltrace(io, "bench-start");
-        try benchFile(&engine, io, gpa, path.?, repeat);
+        try benchFile(&engine, io, gpa, path.?, repeat, null);
         ltrace(io, "bench-done");
     } else if (std.mem.eql(u8, cmd, "stat")) {
         const path = args.next() orelse {
@@ -5417,7 +5435,7 @@ fn benchProjected(
     }
 }
 
-fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, repeat: usize) !void {
+fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, repeat: usize, groups: ?rg.Source) !void {
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024));
     defer gpa.free(src);
     const stmts = try sql.splitStatements(gpa, src);
@@ -5440,7 +5458,15 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
             const start = std.Io.Clock.now(.awake, io).nanoseconds;
             var parser = sql.Parser.init(a, q) catch continue;
             const stmt = parser.parseStatement() catch continue;
-            const res = engine.exec(a, stmt) catch |e| {
+            var local: engine_mod.Engine = undefined;
+            defer if (groups != null) local.deinit();
+            if (groups) |source| {
+                local = engine_mod.Engine.init(gpa);
+                local.io = io;
+                try source.prepare(&local, a, parser.toks, stmt);
+            }
+            const active = if (groups != null) &local else engine;
+            const res = active.exec(a, stmt) catch |e| {
                 std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
                 best = -1;
                 break;

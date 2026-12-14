@@ -5,6 +5,47 @@ ClickBench system layout: `benchmark.sh`, `install`, `load`, `start`,
 `stop`, `check`, `query`, `data-size`, `create.sql`, `queries.sql`,
 `schema.tsv`, and `template.json`.
 
+## Compressed row groups
+
+The benchmark downloads `hits.parquet`. Run `./install` once or point
+`ZHDB_PYTHON` at a Python environment with PyArrow (tested with 26.0.1).
+The importer is embedded in the binary. Only the import step needs Python.
+
+```sh
+export ZHDB_PYTHON="$PWD/.venv/bin/python"
+./zhdb copy hits.parquet hits.zdb
+./zhdb bench --db=hits.zdb queries.sql
+./zhdb serve --db=hits.zdb --port=5432
+```
+
+Parquet defines its own schema. The importer accepts flat integer values
+representable by signed 64-bit integers, booleans, floats, dates, whole-second
+timestamps, strings and binary fields. It stores dates as ISO text and
+timestamps as epoch seconds. Use `ZHDB_ROW_GROUPS=1` with the headerless
+TSV command below for the same storage format.
+
+The ZRG1 snapshot starts with a row count and column definitions. Each group
+contains a row count, a directory of block lengths, widths, null flags and
+integer bounds, then one Zstandard frame per column. Text dictionaries are
+local to the block. The importer processes up to 131072 Parquet rows per
+batch, with 8 compression workers by default (`ZHDB_STREAM_JOBS` sets 1–64).
+It replaces the destination only after flushing the new snapshot.
+
+`serve` and `bench` map the snapshot and index its block locations. A SELECT
+decodes referenced columns into a statement-local table. Simple integer
+comparisons can skip groups. Limited star queries with a single non-null
+integer sort key and optional simple LIKE can probe each group for the top
+candidates before fetching full rows. A shared cache retains decoded
+full-range text columns up to `ZHDB_RG_CACHE_MB` MiB of payload (default
+512, zero disables it). It admits columns that fit and does not evict them.
+Partial projections and numeric data are released after the statement.
+Memory use still depends on projected columns, concurrency and dictionary size. Decoded dictionaries use 32-bit
+offsets. ZRG1 serves read-only SELECTs on `hits` and does not support
+writeback, WAL or the legacy snapshot inspection tools.
+
+Run `"$ZHDB_PYTHON" bench/rowgroups_check.py` from the repository root to
+test both inputs and verify that skipped blocks are never decoded.
+
 ## Loading headerless TSV
 
 Run `./zhdb copy hits.tsv hits.zdb --schema=schema.tsv` to keep the input
@@ -35,7 +76,7 @@ digit (64 KiB histogram).
 
 ## Why it is not submitted
 
-The previous full-table builder exceeded the 30 GiB target. The fused
+The previous full-table builder exceeded the 30 GiB target. The legacy fused
 path still keeps encoded blocks and dictionaries in RAM until output.
 A full 100M run on c8g.4xlarge is needed to measure peak RSS, load time,
 snapshot size and query performance. Each decoded dictionary must fit

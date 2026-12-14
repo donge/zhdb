@@ -36,7 +36,7 @@ fn zstdCompressAlloc(alloc: std.mem.Allocator, data: []const u8, level: c_int) !
     return out[0..n];
 }
 
-fn zstdDecompressInto(dst: []u8, src: []const u8) !void {
+pub fn zstdDecompressInto(dst: []u8, src: []const u8) !void {
     const n = ZSTD_decompress(dst.ptr, dst.len, src.ptr, src.len);
     if (ZSTD_isError(n) != 0 or n != dst.len) return error.BadSnapshot;
 }
@@ -564,25 +564,29 @@ for (ids, 0..) |id, ri| { if (has_nulls and self.isNull(ci, ri)) return; counts[
 }
 
 fn parColumns(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {
+    parallelScan(ctx, run) catch return error.OutOfMemory;
+}
+
+pub fn parallelScan(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {
     const CtxT = @TypeOf(ctx);
     // Thread spawn only pays off on bulk loads; keep small tables sequential.
-    if (ctx.t.nrows < 200_000) {
-        for (0..ctx.t.cols.len) |ci| run(ctx, ci) catch return error.OutOfMemory;
+    if (ctx.t.nrows < 200_000 or ctx.t.cols.len < 2) {
+        for (0..ctx.t.cols.len) |ci| try run(ctx, ci);
         return;
     }
-    const T = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16);
+    const T = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16, ctx.t.cols.len);
     const S = struct {
         ctx: CtxT,
         next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        err: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        err: std.atomic.Value(u16) = .init(0),
         fn work(s: *@This()) void {
             const n = s.ctx.t.cols.len;
             while (true) {
                 const ci = s.next.fetchAdd(1, .monotonic);
                 if (ci >= n) return;
-                if (s.err.load(.monotonic)) return;
-                run(s.ctx, ci) catch {
-                    s.err.store(true, .monotonic);
+                if (s.err.load(.monotonic) != 0) return;
+                run(s.ctx, ci) catch |err| {
+                    s.err.store(@intFromError(err), .monotonic);
                     return;
                 };
             }
@@ -595,7 +599,8 @@ fn parColumns(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void
         if (ths[i] == null) S.work(&st);
     }
     for (0..T) |i| if (ths[i]) |th| th.join();
-    if (st.err.load(.monotonic)) return error.OutOfMemory;
+    const err = st.err.load(.monotonic);
+    if (err != 0) return @errorFromInt(err);
 }
 
 pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void {

@@ -10,6 +10,7 @@ const value = @import("value");
 const Value = @import("value").Value;
 extern "c" fn malloc_trim(pad: usize) c_int;
 pub const Server = struct {
+    groups: ?@import("rowgroups.zig").Source = null,
     engine: *engine_mod.Engine,
     tls: bool = false,
     db_path: ?[]const u8 = null,
@@ -1326,6 +1327,21 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             try sendErrorAt(alloc, writer, "42601", em, parser.errOffset());
             return;
         }
+        if (server.groups) |source| {
+            var local = engine_mod.Engine.init(std.heap.smp_allocator);
+            local.io = io;
+            defer local.deinit();
+            source.prepare(&local, a, parser.toks, stmt) catch |e| {
+                try sendError(alloc, writer, "0A000", @errorName(e));
+                return;
+            };
+            const res = local.exec(a, stmt) catch |e| {
+                try sendError(alloc, writer, engine_mod.sqlStateFor(e), @errorName(e));
+                return;
+            };
+            try sendResult(alloc, writer, res, stmt, t, binary, stmtColumnOids(&local, a, stmt.select, res.columns));
+            continue;
+        }
         if (server.lazy_db) |ldb| {
             const res = lazyQuery(ldb, stmt, a) catch |e| {
                 ldb.releaseDicts();
@@ -1774,6 +1790,14 @@ fn describeQuery(server: *Server, io: std.Io, alloc: std.mem.Allocator, writer: 
         try writeMsg(writer, MSG_NO_DATA, "");
         return;
     };
+    if (server.groups) |source| {
+        var local = engine_mod.Engine.init(std.heap.smp_allocator);
+        local.io = io;
+        defer local.deinit();
+        source.prepare(&local, a, parser.toks, stmt) catch return writeMsg(writer, MSG_NO_DATA, "");
+        const res = local.exec(a, stmt) catch return writeMsg(writer, MSG_NO_DATA, "");
+        return sendRowDescription(alloc, writer, res.columns, if (res.rows.len > 0) res.rows[0] else null, q, stmtColumnOids(&local, a, stmt.select, res.columns));
+    }
     if (stmt == .select) {
         server.mutex.lockUncancelable(io);
         dropTablePages(io, server);
