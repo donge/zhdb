@@ -37,7 +37,7 @@ Same-machine four-way comparison (see `docs/clickbench-100m-comparison.md`):
 |---|---:|---:|---:|---:|---:|
 | **zhdb** | **96.4 s** | 15,922 ms | **3,522 ms** | 25.4 GiB | **4.2 GB** |
 | DuckDB 2.1 | 109.6 s | **14,600 ms** | 8,800 ms | 17.0 GiB | 11 GB |
-| pgrust 0.4 | n/r | 23,598 ms | 15,833 ms | **9.0 GiB** | 5.5 GB |
+| pgrust 0.4 | 1,344.7 s | 23,598 ms | 15,833 ms | **9.0 GiB** | 5.5 GB |
 | Umbra | n/r (100M load OOM at 30 GiB) | 30,074 ms | 23,683 ms | 21.4 GiB | 17 GB |
 
 ## Official 100M x 105-column result (c8g.4xlarge, 30 GiB)

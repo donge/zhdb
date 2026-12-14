@@ -23,12 +23,14 @@ is being prepared.
 |---|---|---:|---:|---:|---:|---:|
 | **zhdb** | `8be4df9` | **96.4 s** | 15,922 ms | **3,522 ms** | 25.4 GiB | **4.2 GB** |
 | DuckDB | `2.1.0.dev2611161157` | 109.6 s | **14,600 ms** | 8,800 ms | 17.0 GiB | 11 GB |
-| pgrust | `0.4-beta 20911cc` | n/r | 23,598 ms | 15,833 ms | **9.0 GiB** | 5.5 GB |
+| pgrust | `0.4-beta 20911cc` | 1,344.7 s | 23,598 ms | 15,833 ms | **9.0 GiB** | 5.5 GB |
 | Umbra | `v0.2-2931-gdd2374de2` | n/r | 30,074 ms | 23,683 ms | 21.4 GiB | 17 GB |
 
-- **Load:** zhdb **96.4 s** vs DuckDB **109.6 s** (12% faster). The 100M
-  pgrust/Umbra load was not recorded in this run; Umbra's separate 100M load
-  attempt OOM'd on the 30 GiB c8g (see `clickbench-ec2.md`).
+- **Load:** zhdb **96.4 s** vs DuckDB **109.6 s** (12% faster) and pgrust
+  **1,344.7 s** (22:24.7, a 100M x 25-column `COPY`, `COUNT=99,997,497`,
+  measured on the same c8g class; the pgrust 4-way row itself used its
+  compressed columnar parts). Umbra's 100M load attempt OOM'd on the 30 GiB
+  c8g; its 10M load is 32.64 s vs zhdb's 15.25 s.
 - zhdb is **2.5× faster than DuckDB 2.1**, **4.5× faster than pgrust** and
   **6.7× faster than Umbra** on the hot pass.
 - DuckDB wins the cold pass by 9% (14.6 s vs 15.9 s); its cold pass includes

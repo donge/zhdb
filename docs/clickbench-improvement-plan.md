@@ -35,7 +35,7 @@ The 25-column same-machine comparison (c8g.4xlarge, best of 3):
 |---|---:|---:|---:|---:|
 | **zhdb** | **96.4 s** | **3,522 ms** | 25.4 GiB | 4.2 GB |
 | DuckDB 2.1 | 109.6 s | 8,800 ms | 17.0 GiB | 11 GB |
-| pgrust 0.4 | n/r | 15,833 ms | 9.0 GiB | 5.5 GB |
+| pgrust 0.4 | 1,344.7 s | 15,833 ms | 9.0 GiB | 5.5 GB |
 | Umbra 0.2 | n/r (100M load OOM at 30 GiB) | 23,683 ms | 21.4 GiB | 17 GB |
 
 zhdb wins the 100M load and hot pass; its 25.4 GiB peak stays under the 30
