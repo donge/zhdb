@@ -50,7 +50,7 @@ fi
 ZHDB_REPO="${ZHDB_REPO:-https://github.com/donge/zhdb}"
 # Pinned to the commit the ClickBench numbers were produced from. Update it
 # together with the results file when the engine changes.
-ZHDB_REF="${ZHDB_REF:-clickbench-20261214}"
+ZHDB_REF="${ZHDB_REF:-clickbench-20261214-tuned}"
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 
 case "$(uname -m)" in
