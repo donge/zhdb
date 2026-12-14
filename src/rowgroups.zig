@@ -286,7 +286,6 @@ pub const Source = struct {
                 start = end;
             }
             for (0..g.rows) |row| {
-                if (mask) |m| if ((m[row / 8] & (@as(u8, 1) << @intCast(row % 8))) == 0) continue;
                 const id: usize = switch (b.width) {
                     1 => try r.read(u8),
                     2 => try r.read(u16),
@@ -294,6 +293,7 @@ pub const Source = struct {
                     else => return error.BadSnapshot,
                 };
                 if (id >= n) return error.BadSnapshot;
+                if (mask) |m| if ((m[row / 8] & (@as(u8, 1) << @intCast(row % 8))) == 0) continue;
                 if (mb[id]) total += 1;
             }
         }
