@@ -24,6 +24,7 @@ const usage =
     \\  zhdb run <file.sql> [--json]
     \\  zhdb query "<sql>"
     \\  zhdb load <file.tsv>        # first line: #schema: name:type<TAB>...
+    \\  zhdb copy <file.tsv> <db.zdb> [--schema=<schema.tsv>]
     \\  zhdb bench <queries.txt> [--repeat=N]
     \\  zhdb stat <db.zdb>          # catalog + block index + compression ratio
     \\  zhdb lookup --db=<db.zdb> --column=<name> --value=<int> [--hi=<int>] [--index=<idx>] [--cache=<pages>]\n    \\  zhdb index  --db=<db.zdb> --column=<name> --out=<idx>   # sorted key index\n    \\  zhdb scan --db=<db.zdb> --column=<name> --agg=count|sum|min|max [--filter-col= --filter-op= --filter-value=]
@@ -255,10 +256,13 @@ pub fn main(init: std.process.Init) !void {
             try stdout.writeStreamingAll(io, usage);
             return;
         };
-        if (std.c.getenv("ZHDB_FUSED_LOAD") != null) {
-            try loadFileFusedToSnapshot(io, gpa, src, dst);
-            return;
-        }
+        const schema = if (args.next()) |arg| blk: {
+            const prefix = "--schema=";
+            if (!std.mem.startsWith(u8, arg, prefix) or arg.len == prefix.len or args.next() != null) return error.InvalidArgument;
+            break :blk arg[prefix.len..];
+        } else null;
+        if (schema != null or std.c.getenv("ZHDB_FUSED_LOAD") != null)
+            return loadFileFusedToSnapshot(io, gpa, src, dst, schema);
         var load_gpa = gpa;
         if (std.c.getenv("ZHDB_MMAP_LOAD")) |size_text| {
             const dir = std.fs.path.dirname(dst) orelse ".";
@@ -1653,11 +1657,12 @@ const ShardedStr = struct {
     }
     fn intern(self: *ShardedStr, text: []const u8) !u32 {
         const h = engine_mod.columnar.DictLoad.hashOf(text);
-        const idx: usize = h % ns;
+        // Reserve the low hash bits for probing within each shard.
+        const idx: usize = h >> @intCast(32 - std.math.log2_int(usize, ns));
         const s = &self.shards[idx];
         s.lock.lockUncancelable(self.io);
         defer s.lock.unlock(self.io);
-        const local = try s.dl.intern(text);
+        const local = try s.dl.internHashed(text, h);
         if (local >= (1 << 24)) return error.TooManySymbols;
         return (@as(u32, @intCast(idx)) << 24) | local;
     }
@@ -1975,65 +1980,11 @@ fn loadFileColumnarSharded(io: std.Io, gpa: std.mem.Allocator, path: []const u8,
 
 const fused_block_rows: usize = 8192;
 
-fn encodeIntValsBlock(vals: []const i64, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-    var mn: i64 = vals[0];
-    var mx: i64 = vals[0];
-    for (vals) |v| {
-        mn = @min(mn, v);
-        mx = @max(mx, v);
-    }
-    const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn));
-    const w: u8 = if (du == 0) 0 else @intCast(64 - @clz(du));
-    try appendBytesMain(out, alloc, &@as(u32, @intCast(vals.len)));
-    try appendBytesMain(out, alloc, &mn);
-    try appendBytesMain(out, alloc, &mx);
-    if (w <= 32) {
-        const enc: u8 = if (w == 0) 64 else w;
-        try appendBytesMain(out, alloc, &enc);
-        var data = std.ArrayList(u8).empty;
-        defer data.deinit(alloc);
-        if (w > 0) {
-            var acc: u64 = 0;
-            var nbits: u32 = 0;
-            for (vals) |v| {
-                const d: u64 = @as(u64, @bitCast(v)) -% @as(u64, @bitCast(mn));
-                acc |= d << @intCast(nbits);
-                nbits += w;
-                while (nbits >= 8) {
-                    try data.append(alloc, @truncate(acc));
-                    acc >>= 8;
-                    nbits -= 8;
-                }
-            }
-            if (nbits > 0) try data.append(alloc, @truncate(acc));
-        }
-        try appendBytesMain(out, alloc, &@as(u32, @intCast(data.items.len)));
-        try out.appendSlice(alloc, data.items);
-    } else {
-        const enc: u8 = 0;
-        try appendBytesMain(out, alloc, &enc);
-        const tmp = try alloc.alloc(i64, vals.len);
-        defer alloc.free(tmp);
-        @memcpy(tmp, vals);
-        try appendBytesMain(out, alloc, &@as(u32, @intCast(tmp.len * 8)));
-        try out.appendSlice(alloc, std.mem.sliceAsBytes(tmp));
-    }
-}
-
-fn encodeFloatValsBlock(vals: []const f64, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-    try appendBytesMain(out, alloc, &@as(u32, @intCast(vals.len)));
-    const zero: i64 = 0;
-    try appendBytesMain(out, alloc, &zero);
-    try appendBytesMain(out, alloc, &zero);
-    const enc: u8 = 0;
-    try appendBytesMain(out, alloc, &enc);
-    try appendBytesMain(out, alloc, &@as(u32, @intCast(vals.len * 8)));
-    try out.appendSlice(alloc, std.mem.sliceAsBytes(vals));
-}
-
 fn appendBytesMain(out: *std.ArrayList(u8), alloc: std.mem.Allocator, v: anytype) !void {
     try out.appendSlice(alloc, std.mem.asBytes(v));
 }
+
+const lz4 = @import("lz4");
 
 const FusedPart = struct {
     io: std.Io,
@@ -2042,15 +1993,14 @@ const FusedPart = struct {
     cols: []const engine_mod.columnar.Column,
     kinds: []const @TypeOf(engine_mod.mapType("int")),
     strs: []?*ShardedStr,
-    idbufs: []std.ArrayList(u32),
-    num_bufs: []std.ArrayList(u8),
+    buffers: []std.ArrayList(u8),
     nulls: []?[]u8,
     ncols: usize,
     nparts: usize,
     part: usize,
     start: usize,
     end: usize,
-    est_rows: usize,
+    empty_ids: []?u32 = &.{},
     rows: usize = 0,
     err: ?anyerror = null,
 
@@ -2062,6 +2012,9 @@ const FusedPart = struct {
 
     fn parse(w: *FusedPart) !void {
         const ncols = w.ncols;
+        w.empty_ids = try w.gpa.alloc(?u32, ncols);
+        defer w.gpa.free(w.empty_ids);
+        @memset(w.empty_ids, null);
         const istage = try w.gpa.alloc(i64, ncols * fused_block_rows);
         defer w.gpa.free(istage);
         const fstage = try w.gpa.alloc(f64, ncols * fused_block_rows);
@@ -2082,7 +2035,7 @@ const FusedPart = struct {
             const want = @min(buf.len - fill, w.end - pos);
             if (want > 0) {
                 const got = try w.file.readPositionalAll(w.io, buf[fill .. fill + want], pos);
-                if (got == 0 and fill == 0) break;
+                if (got == 0) return error.UnexpectedEndOfFile;
                 pos += got;
                 fill += got;
             }
@@ -2122,7 +2075,7 @@ const FusedPart = struct {
     fn setNull(w: *FusedPart, ci: usize, lr: usize) !void {
         const slot = ci * w.nparts + w.part;
         if (w.nulls[slot] == null) {
-            const words = (w.est_rows + 1024 + 7) / 8 + 8;
+            const words = lr / 8 + 1024;
             const b = try w.gpa.alloc(u8, words);
             @memset(b, 0xff);
             w.nulls[slot] = b;
@@ -2146,13 +2099,16 @@ const FusedPart = struct {
         const ncols = w.ncols;
         while (ci < ncols) {
             const tab = std.mem.indexOfScalarPos(u8, text, p, '\t') orelse text.len;
+            if ((tab == text.len) != (ci + 1 == ncols)) return error.BadColumnCount;
             const cell = text[p..tab];
             const is_null = (cell.len == 2 and cell[0] == '\\' and cell[1] == 'N') or (cell.len == 4 and std.ascii.eqlIgnoreCase(cell, "NULL"));
             if (is_null) try w.setNull(ci, lr);
             switch (w.cols[ci].kind) {
                 .str => {
-                    const id = try w.strs[ci].?.intern(if (is_null) "" else cell);
-                    try w.idbufs[ci * w.nparts + w.part].append(w.gpa, id);
+                    const empty = is_null or cell.len == 0;
+                    if (empty and w.empty_ids[ci] == null) w.empty_ids[ci] = try w.strs[ci].?.intern("");
+                    const ids = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(istage[ci * fused_block_rows ..][0..fused_block_rows]));
+                    ids[blk] = if (empty) w.empty_ids[ci].? else try w.strs[ci].?.intern(cell);
                 },
                 .int => {
                     var v: i64 = 0;
@@ -2181,107 +2137,85 @@ const FusedPart = struct {
     fn flushBlocks(w: *FusedPart, rows: usize, istage: []i64, fstage: []f64) !void {
         for (w.cols, 0..) |c, ci| {
             const slot = ci * w.nparts + w.part;
-            switch (c.kind) {
-                .int => try encodeIntValsBlock(istage[ci * fused_block_rows .. ci * fused_block_rows + rows], w.gpa, &w.num_bufs[slot]),
-                .float => try encodeFloatValsBlock(fstage[ci * fused_block_rows .. ci * fused_block_rows + rows], w.gpa, &w.num_bufs[slot]),
-                .str => {},
-            }
+            const start = ci * fused_block_rows;
+            const col: columnar.Data = switch (c.kind) {
+                .int => .{ .ints = istage[start..][0..rows] },
+                .float => .{ .floats = fstage[start..][0..rows] },
+                .str => {
+                    // Keep only compressed shard IDs until global offsets are known.
+                    const raw = std.mem.sliceAsBytes(istage[start..][0..rows])[0 .. rows * 4];
+                    const packed_ids = try lz4.compress(w.gpa, raw);
+                    defer w.gpa.free(packed_ids);
+                    try appendBytesMain(&w.buffers[slot], w.gpa, &@as(u32, @intCast(packed_ids.len)));
+                    try w.buffers[slot].appendSlice(w.gpa, packed_ids);
+                    continue;
+                },
+            };
+            try columnar.Table.encodeIntBlockInto(col, 0, rows, w.gpa, &w.buffers[slot]);
         }
     }
 };
 
+// Each worker encodes its own row range and a stripe of the dictionary.
+// ZDB11 accepts independent prefix-compressed chunks in shard order.
 const FusedStrEnc = struct {
-    ids: []const u32,
-    w: u8,
-    bufs: []std.ArrayList(u8),
-    start: usize,
+    ids: []const u8,
+    rows: usize,
+    width: u8,
+    bases: []const u32,
+    chunks: []DictChunk,
+    part: usize,
     stride: usize,
     alloc: std.mem.Allocator,
-    err: *std.atomic.Value(usize),
+    out: std.ArrayList(u8) = .empty,
+    err: ?anyerror = null,
+
     fn run(e: *@This()) void {
-        var bi = e.start;
-        while (bi < e.bufs.len) : (bi += e.stride) {
-            const r0 = bi * fused_block_rows;
-            const r1 = @min(r0 + fused_block_rows, e.ids.len);
-            encodeFusedStrBlock(e.ids[r0..r1], e.w, e.alloc, &e.bufs[bi]) catch |er| {
-                _ = e.err.cmpxchgStrong(0, @intFromError(er), .seq_cst, .seq_cst);
-                return;
-            };
+        e.encode() catch |err| {
+            e.err = err;
+        };
+    }
+
+    fn encode(e: *@This()) !void {
+        var k = e.part;
+        while (k < e.chunks.len) : (k += e.stride) try e.chunks[k].encode();
+        var scratch: [fused_block_rows]u32 = undefined;
+        var src = e.ids;
+        var start: usize = 0;
+        while (start < e.rows) : (start += fused_block_rows) {
+            const block = scratch[0..@min(fused_block_rows, e.rows - start)];
+            const len = std.mem.readInt(u32, src[0..4], .little);
+            try lz4.decompress(std.mem.sliceAsBytes(block), src[4..][0..len]);
+            src = src[4 + len ..];
+            for (block) |*id| id.* = e.bases[id.* >> 24] + (id.* & 0xffffff);
+            try columnar.Table.encodeStrIdBlockInto(block, e.width, e.alloc, &e.out);
         }
     }
 };
-
-fn encodeFusedStrBlock(ids: []const u32, w: u8, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-    var bits = std.ArrayList(u8).empty;
-    defer bits.deinit(alloc);
-    if (w > 0) {
-        var acc: u64 = 0;
-        var nbits: u32 = 0;
-        for (ids) |id| {
-            acc |= @as(u64, id) << @intCast(nbits);
-            nbits += w;
-            while (nbits >= 8) {
-                try bits.append(alloc, @truncate(acc));
-                acc >>= 8;
-                nbits -= 8;
-            }
-        }
-        if (nbits > 0) try bits.append(alloc, @truncate(acc));
-    }
-    try appendBytesMain(out, alloc, &@as(u32, @intCast(ids.len)));
-    try appendBytesMain(out, alloc, &w);
-    if (std.c.getenv("ZHDB_NO_BLKCOMP") == null) {
-        if (try columnar_mod.Table.deflateForSave(alloc, bits.items)) |c| {
-            defer alloc.free(c);
-            if (c.len + 4 < bits.items.len) {
-                const one: u8 = 1;
-                try appendBytesMain(out, alloc, &one);
-                try appendBytesMain(out, alloc, &@as(u32, @intCast(c.len + 4)));
-                try appendBytesMain(out, alloc, &@as(u32, @intCast(bits.items.len)));
-                try out.appendSlice(alloc, c);
-                return;
-            }
-        }
-    }
-    const zero: u8 = 0;
-    try appendBytesMain(out, alloc, &zero);
-    try appendBytesMain(out, alloc, &@as(u32, @intCast(bits.items.len)));
-    try out.appendSlice(alloc, bits.items);
-}
 
 const DictChunk = struct {
     soffs: []const u32,
     bytes: []const u8,
-    start: usize,
-    end: usize,
     out: []u8 = &.{},
     ulen: usize = 0,
-    err: ?anyerror = null,
-    fn run(c: *DictChunk) void {
-        c.encode() catch |e| {
-            c.err = e;
-        };
-    }
     fn encode(c: *DictChunk) !void {
         const alloc = std.heap.smp_allocator;
         var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 1 << 16);
         errdefer aw.deinit();
         var win: [std.compress.flate.max_window_len]u8 = undefined;
         var comp = try std.compress.flate.Compress.init(&aw.writer, &win, .raw, .level_1);
-        var prev = std.ArrayList(u8).empty;
-        defer prev.deinit(alloc);
+        var prev: []const u8 = "";
         var ulen: usize = 0;
-        for (c.start..c.end) |id| {
+        for (0..c.soffs.len - 1) |id| {
             const key = c.bytes[c.soffs[id]..c.soffs[id + 1]];
             var p2: usize = 0;
-            const lim = @min(prev.items.len, key.len);
-            while (p2 < lim and prev.items[p2] == key[p2]) p2 += 1;
+            const lim = @min(prev.len, key.len);
+            while (p2 < lim and prev[p2] == key[p2]) p2 += 1;
             try writeVarintTo(&comp.writer, p2);
             try writeVarintTo(&comp.writer, key.len - p2);
             try comp.writer.writeAll(key[p2..]);
             ulen += varlenLen(p2) + varlenLen(key.len - p2) + (key.len - p2);
-            try prev.resize(alloc, key.len);
-            @memcpy(prev.items, key);
+            prev = key;
         }
         try comp.finish();
         c.out = try aw.toOwnedSlice();
@@ -2317,73 +2251,42 @@ const FusedOut = struct {
     }
 };
 
-fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, dst: []const u8) !void {
+fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, dst: []const u8, schema: ?[]const u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const hf = try std.Io.Dir.cwd().openFile(io, src, .{});
+    const hf = try std.Io.Dir.cwd().openFile(io, schema orelse src, .{});
+    defer hf.close(io);
     var hbuf: [1 << 20]u8 = undefined;
     const hn = try hf.readPositionalAll(io, &hbuf, 0);
-    hf.close(io);
-    const nl = std.mem.indexOfScalar(u8, hbuf[0..hn], '\n') orelse return error.BadHeader;
+    const nl = std.mem.indexOfScalar(u8, hbuf[0..hn], '\n') orelse if (schema != null and hn < hbuf.len) hn else return error.BadHeader;
     const schema_line = if (std.mem.startsWith(u8, hbuf[0..nl], "#schema:")) hbuf["#schema:".len..nl] else return error.BadHeader;
     const defs = try parseSchemaDefs(a, schema_line);
-    const hdr_end = nl + 1;
-    const bf = try std.Io.Dir.cwd().openFile(io, src, .{});
-    const fsize: usize = @intCast((try bf.stat(io)).size);
-    const nparts: usize = 16;
-    const starts = try gpa.alloc(usize, nparts + 1);
-    defer gpa.free(starts);
+    if (defs.len == 0) return error.BadHeader;
+    const hdr_end = if (schema == null) nl + 1 else 0;
+    const file = try std.Io.Dir.cwd().openFile(io, src, .{});
+    defer file.close(io);
+    const fsize: usize = @intCast((try file.stat(io)).size);
+    const limit = if (std.c.getenv("ZHDB_STREAM_JOBS")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 16;
+    if (limit == 0 or limit > 64) return error.InvalidJobCount;
+    const nparts = @min(limit, 1 + (fsize - hdr_end) / (4 << 20));
+    const starts = try a.alloc(usize, nparts + 1);
     starts[0] = hdr_end;
     starts[nparts] = fsize;
-    if (fsize > hdr_end) {
-        const span = (fsize - hdr_end) / nparts;
-        for (1..nparts) |i| {
-            var b = hdr_end + i * span;
-            var win: [1 << 16]u8 = undefined;
-            while (b < fsize) {
-                const n2 = bf.readPositionalAll(io, &win, b) catch 0;
-                if (n2 == 0) break;
-                if (std.mem.indexOfScalar(u8, win[0..n2], '\n')) |k| {
-                    b += k + 1;
-                    break;
-                }
-                b += n2;
+    for (1..nparts) |i| {
+        var b = hdr_end + i * ((fsize - hdr_end) / nparts);
+        var win: [1 << 16]u8 = undefined;
+        while (b < fsize) {
+            const n = try file.readPositionalAll(io, &win, b);
+            if (n == 0) return error.UnexpectedEndOfFile;
+            if (std.mem.indexOfScalar(u8, win[0..n], '\n')) |k| {
+                b += k + 1;
+                break;
             }
-            starts[i] = @min(b, fsize);
+            b += n;
         }
-        for (1..nparts + 1) |i| {
-            if (starts[i] < starts[i - 1]) starts[i] = starts[i - 1];
-        }
-    } else {
-        for (1..nparts) |i| starts[i] = hdr_end;
+        starts[i] = b;
     }
-    const ests = try gpa.alloc(usize, nparts);
-    defer gpa.free(ests);
-    var est_total: usize = 0;
-    for (0..nparts) |pi| {
-        const s0 = starts[pi];
-        const s1 = starts[pi + 1];
-        const len = s1 - s0;
-        var est = len / 300 + 1024;
-        if (len > 0) {
-            var win: [1 << 16]u8 = undefined;
-            const n2 = bf.readPositionalAll(io, &win, s0) catch 0;
-            var lines: usize = 0;
-            for (win[0..n2]) |b| if (b == '\n') {
-                lines += 1;
-            };
-            if (lines > 0) {
-                const avg = n2 / lines;
-                est = len / @max(avg, 20) + 4096;
-            }
-        }
-        ests[pi] = est;
-        est_total += est;
-    }
-    bf.close(io);
-    logRss(io, "fused-after-stats");
-
     const ncols = defs.len;
     const cols = try a.alloc(engine_mod.columnar.Column, ncols);
     const kinds = try a.alloc(@TypeOf(engine_mod.mapType("int")), ncols);
@@ -2397,90 +2300,53 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     }
     const strs = try a.alloc(?*ShardedStr, ncols);
     @memset(strs, null);
+    defer for (strs) |entry| {
+        if (entry) |sh| {
+            sh.deinit(gpa);
+            gpa.destroy(sh);
+        }
+    };
     for (cols, 0..) |c, ci| {
         if (c.kind != .str) continue;
         const sh = try gpa.create(ShardedStr);
-        sh.* = try ShardedStr.init(io, gpa, est_total, 0);
+        sh.* = try ShardedStr.init(io, gpa, 0, 0);
         strs[ci] = sh;
     }
-    const idbufs = try gpa.alloc(std.ArrayList(u32), ncols * nparts);
-    defer gpa.free(idbufs);
-    for (idbufs) |*b| b.* = .empty;
-    for (0..nparts) |pi| {
-        for (cols, 0..) |c, ci| {
-            if (c.kind == .str) try idbufs[ci * nparts + pi].ensureTotalCapacity(gpa, ests[pi] + 1024);
-        }
-    }
-    const num_bufs = try gpa.alloc(std.ArrayList(u8), ncols * nparts);
-    defer gpa.free(num_bufs);
-    for (num_bufs) |*b| b.* = .empty;
-    for (0..nparts) |pi| {
-        for (cols, 0..) |c, ci| {
-            if (c.kind == .str) continue;
-            try num_bufs[ci * nparts + pi].ensureTotalCapacity(gpa, ests[pi] * 8 + 4096);
-        }
-    }
-    const nulls = try gpa.alloc(?[]u8, ncols * nparts);
+    const buffers = try a.alloc(std.ArrayList(u8), ncols * nparts);
+    for (buffers) |*b| b.* = .empty;
+    defer for (buffers) |*b| b.deinit(gpa);
+    const nulls = try a.alloc(?[]u8, ncols * nparts);
+    defer for (nulls) |mask| if (mask) |b| gpa.free(b);
     @memset(nulls, null);
     const part_rows = try gpa.alloc(usize, nparts);
     defer gpa.free(part_rows);
-    @memset(part_rows, 0);
     const base = try gpa.alloc(usize, nparts);
     defer gpa.free(base);
-    @memset(base, 0);
 
-    const file = try std.Io.Dir.cwd().openFile(io, src, .{});
-    defer file.close(io);
     const ws = try gpa.alloc(FusedPart, nparts);
     defer gpa.free(ws);
     const ths = try gpa.alloc(?std.Thread, nparts);
     defer gpa.free(ths);
     for (0..nparts) |pi| {
-        ws[pi] = .{ .io = io, .file = file, .gpa = gpa, .cols = cols, .kinds = kinds, .strs = strs, .idbufs = idbufs, .num_bufs = num_bufs, .nulls = nulls, .ncols = ncols, .nparts = nparts, .part = pi, .start = starts[pi], .end = starts[pi + 1], .est_rows = ests[pi] };
+        ws[pi] = .{ .io = io, .file = file, .gpa = gpa, .cols = cols, .kinds = kinds, .strs = strs, .buffers = buffers, .nulls = nulls, .ncols = ncols, .nparts = nparts, .part = pi, .start = starts[pi], .end = starts[pi + 1] };
         ths[pi] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, FusedPart.run, .{&ws[pi]}) catch null;
         if (ths[pi] == null) ws[pi].run();
     }
     for (ths) |mth| if (mth) |th| th.join();
-    var ferr: ?anyerror = null;
-    for (ws) |w| if (w.err) |e| {
-        ferr = e;
-    };
-    if (ferr) |e| return e;
     var nrows: usize = 0;
-    for (0..nparts) |pi| {
-        part_rows[pi] = ws[pi].rows;
-        nrows += part_rows[pi];
-    }
-    {
-        var acc: usize = 0;
-        for (0..nparts) |pi| {
-            base[pi] = acc;
-            acc += part_rows[pi];
-        }
-    }
-    const ids = try a.alloc([]u32, ncols);
-    @memset(ids, &.{});
-    for (cols, 0..) |c, ci| {
-        if (c.kind != .str) continue;
-        ids[ci] = try gpa.alloc(u32, nrows);
-        var off: usize = 0;
-        for (0..nparts) |pi| {
-            const b = &idbufs[ci * nparts + pi];
-            @memcpy(ids[ci][off .. off + b.items.len], b.items);
-            off += b.items.len;
-            b.deinit(gpa);
-            b.* = .empty;
-        }
-        if (off != nrows) return error.BadPartRows;
+    for (ws, 0..) |w, pi| {
+        if (w.err) |err| return err;
+        base[pi] = nrows;
+        part_rows[pi] = w.rows;
+        nrows += w.rows;
     }
     logRss(io, "fused-after-parse");
 
     // Merge null bitmaps.
     const valid = try gpa.alloc(?[]u8, ncols);
     defer gpa.free(valid);
+    defer for (valid) |mask| if (mask) |b| gpa.free(b);
     @memset(valid, null);
-    const has_null = try a.alloc(bool, ncols);
-    @memset(has_null, false);
     const words = (nrows + 7) / 8;
     for (0..ncols) |ci| {
         var any = false;
@@ -2491,7 +2357,6 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
             }
         }
         if (!any) continue;
-        has_null[ci] = true;
         const bits = try gpa.alloc(u8, words);
         @memset(bits, 0xff);
         for (0..nparts) |pi| {
@@ -2507,23 +2372,6 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
         }
         valid[ci] = bits;
     }
-
-    // Finish string dictionaries (dense ids) and free interner shards.
-    const soffs = try a.alloc([]u32, ncols);
-    const sbytes = try a.alloc([]u8, ncols);
-    const sndv = try a.alloc(usize, ncols);
-    for (cols, 0..) |c, ci| {
-        if (c.kind != .str) continue;
-        const sh = strs[ci].?;
-        const f = try sh.finish(gpa, gpa, nrows, ids[ci]);
-        soffs[ci] = f.offsets;
-        sbytes[ci] = f.bytes;
-        sndv[ci] = f.offsets.len - 1;
-        sh.deinit(gpa);
-        gpa.destroy(sh);
-        strs[ci] = null;
-    }
-    logRss(io, "fused-after-dict");
 
     // Write the snapshot: header, null masks, then columns in order.
     const out = try std.Io.Dir.cwd().createFile(io, dst, .{});
@@ -2544,7 +2392,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
             .str => 2,
         };
         try appendBytesMain(&hdr, gpa, &k);
-        const hn2: u8 = if (has_null[ci]) 1 else 0;
+        const hn2: u8 = if (valid[ci] != null) 1 else 0;
         try appendBytesMain(&hdr, gpa, &hn2);
     }
     for (0..ncols) |ci| {
@@ -2552,88 +2400,71 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     }
     try wout.write(hdr.items);
 
-    const nt: usize = 16;
+    var nb: usize = 0;
+    for (part_rows) |rows| nb += (rows + fused_block_rows - 1) / fused_block_rows;
+    const enc = try a.alloc(FusedStrEnc, nparts);
     for (cols, 0..) |c, ci| {
         var head = std.ArrayList(u8).empty;
         defer head.deinit(gpa);
-        if (c.kind == .str) {
-            const w: u8 = if (sndv[ci] <= 1) 0 else @intCast(32 - @clz(@as(u32, @intCast(sndv[ci] - 1))));
-            const nblocks = (nrows + fused_block_rows - 1) / fused_block_rows;
-            try appendBytesMain(&head, gpa, &@as(u32, @intCast(nblocks)));
-            const one: u8 = 1;
-            try appendBytesMain(&head, gpa, &one);
-            try appendBytesMain(&head, gpa, &@as(u32, @intCast(sndv[ci])));
-            const nchunks: usize = @min(nt, @max(@as(usize, 1), (sndv[ci] + 499_999) / 500_000));
-            try appendBytesMain(&head, gpa, &@as(u32, @intCast(nchunks)));
-            try appendBytesMain(&head, gpa, &@as(u64, @intCast(sbytes[ci].len)));
+        try appendBytesMain(&head, gpa, &@as(u32, @intCast(nb)));
+        const first = ci * nparts;
+        if (c.kind != .str) {
             try wout.write(head.items);
-            const chunks = try gpa.alloc(DictChunk, nchunks);
-            defer gpa.free(chunks);
-            const cths = try gpa.alloc(?std.Thread, nchunks);
-            defer gpa.free(cths);
-            for (0..nchunks) |k| {
-                const s0 = k * sndv[ci] / nchunks;
-                const s1 = (k + 1) * sndv[ci] / nchunks;
-                chunks[k] = .{ .soffs = soffs[ci], .bytes = sbytes[ci], .start = s0, .end = s1 };
-                cths[k] = std.Thread.spawn(.{ .stack_size = 4 << 20 }, DictChunk.run, .{&chunks[k]}) catch null;
-                if (cths[k] == null) chunks[k].run();
+            for (buffers[first..][0..nparts]) |*b| {
+                try wout.write(b.items);
+                b.deinit(gpa);
+                b.* = .empty;
             }
-            for (cths) |mth| if (mth) |th| th.join();
-            var cerr: ?anyerror = null;
-            for (chunks) |ch| if (ch.err) |e| {
-                cerr = e;
-            };
-            if (cerr) |e| return e;
-            for (chunks) |*ch| {
-                var hd: [5]u8 = undefined;
-                hd[0] = 1;
-                std.mem.writeInt(u32, hd[1..5], @intCast(ch.ulen), .little);
-                try wout.write(&hd);
-                var cl: [4]u8 = undefined;
-                std.mem.writeInt(u32, &cl, @intCast(ch.out.len), .little);
-                try wout.write(&cl);
-                try wout.write(ch.out);
-                std.heap.smp_allocator.free(ch.out);
-                ch.out = &.{};
-            }
-            gpa.free(sbytes[ci]);
-            sbytes[ci] = &.{};
-            const bufs = try gpa.alloc(std.ArrayList(u8), nblocks);
-            defer {
-                for (bufs) |*b| b.deinit(gpa);
-                gpa.free(bufs);
-            }
-            for (bufs) |*b| b.* = .empty;
-            const errv = try gpa.create(std.atomic.Value(usize));
-            defer gpa.destroy(errv);
-            errv.* = std.atomic.Value(usize).init(0);
-            const nth = @min(nt, @max(nblocks, 1));
-            const ews = try gpa.alloc(FusedStrEnc, nth);
-            defer gpa.free(ews);
-            const eths = try gpa.alloc(?std.Thread, nth);
-            defer gpa.free(eths);
-            for (0..nth) |ti| {
-                ews[ti] = .{ .ids = ids[ci], .w = w, .bufs = bufs, .start = ti, .stride = nth, .alloc = gpa, .err = errv };
-                eths[ti] = std.Thread.spawn(.{ .stack_size = 8 << 20 }, FusedStrEnc.run, .{&ews[ti]}) catch null;
-                if (eths[ti] == null) ews[ti].run();
-            }
-            for (eths) |mth| if (mth) |th| th.join();
-            if (errv.load(.seq_cst) != 0) return @errorFromInt(@as(u16, @intCast(errv.load(.seq_cst))));
-            for (bufs[0..nblocks]) |*b| {
-                if (b.items.len > 0) try wout.write(b.items);
-                b.clearRetainingCapacity();
-            }
-        } else {
-            var nb: usize = 0;
-            for (0..nparts) |pi| nb += (part_rows[pi] + fused_block_rows - 1) / fused_block_rows;
-            try appendBytesMain(&head, gpa, &@as(u32, @intCast(nb)));
-            try wout.write(head.items);
-            for (0..nparts) |pi| {
-                const b = &num_bufs[ci * nparts + pi];
-                if (b.items.len > 0) try wout.write(b.items);
-                b.clearRetainingCapacity();
-            }
+            continue;
         }
+
+        const sh = strs[ci].?;
+        var bases: [ShardedStr.ns]u32 = undefined;
+        var chunks: [ShardedStr.ns]DictChunk = undefined;
+        var count: u32 = 0;
+        var ndv: u32 = 0;
+        var raw_len: u64 = 0;
+        for (sh.shards, 0..) |*shard, si| {
+            const dl = &shard.dl;
+            bases[si] = ndv;
+            if (dl.ndv == 0) continue;
+            chunks[count] = .{ .soffs = dl.offs[0..dl.ndv + 1], .bytes = dl.bytes[0..dl.used] };
+            count += 1;
+            ndv += @intCast(dl.ndv);
+            raw_len += dl.used;
+        }
+        if (raw_len > std.math.maxInt(u32)) return error.DictionaryTooLarge;
+        const width: u8 = if (ndv <= 1) 0 else @intCast(32 - @clz(ndv - 1));
+        for (enc, 0..) |*e, pi| {
+            e.* = .{ .ids = buffers[first + pi].items, .rows = part_rows[pi], .width = width, .bases = &bases, .chunks = chunks[0..count], .part = pi, .stride = nparts, .alloc = gpa };
+            ths[pi] = std.Thread.spawn(.{}, FusedStrEnc.run, .{e}) catch null;
+            if (ths[pi] == null) e.run();
+        }
+        for (ths) |thread| if (thread) |th| th.join();
+        defer for (enc) |*e| e.out.deinit(gpa);
+        defer for (chunks[0..count]) |ch| std.heap.smp_allocator.free(ch.out);
+        for (enc) |e| if (e.err) |err| return err;
+        sh.deinit(gpa);
+        gpa.destroy(sh);
+        strs[ci] = null;
+        for (buffers[first..][0..nparts]) |*b| {
+            b.deinit(gpa);
+            b.* = .empty;
+        }
+        try head.append(gpa, 1);
+        try appendBytesMain(&head, gpa, &ndv);
+        try appendBytesMain(&head, gpa, &count);
+        try appendBytesMain(&head, gpa, &raw_len);
+        try wout.write(head.items);
+        for (chunks[0..count]) |ch| {
+            var hd: [9]u8 = undefined;
+            hd[0] = 1;
+            std.mem.writeInt(u32, hd[1..5], @intCast(ch.ulen), .little);
+            std.mem.writeInt(u32, hd[5..9], @intCast(ch.out.len), .little);
+            try wout.write(&hd);
+            try wout.write(ch.out);
+        }
+        for (enc) |e| try wout.write(e.out.items);
     }
     var tail: [5]u8 = .{ 0, 0, 0, 0, 0 };
     try wout.write(&tail);

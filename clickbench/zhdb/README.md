@@ -5,7 +5,20 @@ ClickBench system layout: `benchmark.sh`, `install`, `load`, `start`,
 `stop`, `check`, `query`, `data-size`, `create.sql`, `queries.sql`,
 `schema.tsv`, and `template.json`.
 
-## What works
+## Loading headerless TSV
+
+Run `./zhdb copy hits.tsv hits.zdb --schema=schema.tsv` to keep the input
+for repeated runs. The benchmark's `./load` removes the input on success.
+The schema file contains one `#schema:` line. Each row must have the
+declared field count. Set `ZHDB_STREAM_JOBS` to 1–64 to limit concurrency
+(default 16). Small files use fewer workers.
+
+Workers encode numeric blocks as they parse. They share string dictionaries
+and keep LZ4-compressed ID blocks until the shard offsets are known.
+The writer emits ZDB11 chunks in shard order and row ranges in input order.
+Run `bash bench/fused_copy_check.sh` from the repository root after building.
+
+## Historical baseline
 
 On the official `c8g.4xlarge` (16 vCPU, 30 GiB), the 105-column loader and
 all 43 official queries run end-to-end on a 1,000,000-row slice:
@@ -22,10 +35,11 @@ digit (64 KiB histogram).
 
 ## Why it is not submitted
 
-The full 100M load does not fit the official 30 GiB machine. The columnar
-builder holds the whole table while loading; the 1M slice already peaks at
-638 MiB, so 100M extrapolates to about 64 GiB. The current `load` script
-would be OOM-killed on `c8g.4xlarge`.
+The previous full-table builder exceeded the 30 GiB target. The fused
+path still keeps encoded blocks and dictionaries in RAM until output.
+A full 100M run on c8g.4xlarge is needed to measure peak RSS, load time,
+snapshot size and query performance. Each decoded dictionary must fit
+32-bit byte offsets.
 
 The official Rayforce result on the same machine is `load 130 s`,
 `data 20.94 GB`, `hot 4.036 s`; the 1M zhdb query extrapolates to roughly

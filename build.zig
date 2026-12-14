@@ -80,14 +80,16 @@ pub fn build(b: *std.Build) void {
 /// them unconditionally breaks Linux builds (and CI), so only request the
 /// platform libraries that actually exist.
 fn linkPlatformLibs(b: *std.Build, mod: *std.Build.Module, os: std.Target.Os.Tag, zstd_lib: []const u8) void {
+    if (os == .macos or os == .linux) {
+        if (zstd_lib.len > 0) mod.addLibraryPath(.{ .cwd_relative = zstd_lib });
+        mod.linkSystemLibrary("zstd", .{});
+    }
     switch (os) {
         .macos, .ios, .tvos, .watchos, .visionos => {
             mod.linkSystemLibrary("iconv", .{});
             mod.linkSystemLibrary("icucore", .{});
         },
         .linux => {
-            if (zstd_lib.len > 0) mod.addLibraryPath(.{ .cwd_relative = zstd_lib });
-            mod.linkSystemLibrary("zstd", .{});
             mod.linkSystemLibrary("icuuc", .{});
             mod.addCSourceFile(.{
                 .file = b.path("src/icu_shim.c"),
