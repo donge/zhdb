@@ -26,6 +26,7 @@
 > load peak:  29,977 MB VmHWM
 > serve base: ~16.4 GiB projected
 > result:     results/20261214/c8g.4xlarge.json
+> submission: https://github.com/ClickHouse/ClickBench/pull/4179
 > ```
 >
 > Query 24 (`SELECT * ... LIMIT 10`) uses late materialization; on the 100M

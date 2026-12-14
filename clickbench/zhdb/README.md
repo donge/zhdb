@@ -6,10 +6,12 @@ upstream layout (`benchmark.sh`, `install`, `load`, `start`, `stop`, `check`,
 `template.json`, `results/`) so the shared `lib/benchmark-common.sh` driver can
 run it unmodified.
 
-Status: **100M × 105-column run complete on c8g.4xlarge (PR #55).** The
-streaming loader keeps the load within 30 GiB, and the server projects the 25
-columns referenced by the 43 queries. The 25-column four-way comparison below
-is the same-machine load/hot reference against DuckDB 2.1, pgrust and Umbra.
+Status: **100M × 105-column run complete on c8g.4xlarge; ClickBench
+submission PR [#4179](https://github.com/ClickHouse/ClickBench/pull/4179).**
+The streaming loader keeps the load within 30 GiB, and the server projects the
+25 columns referenced by the 43 queries. The 25-column four-way comparison
+below is the same-machine load/hot reference against DuckDB 2.1, pgrust and
+Umbra.
 
 ## Verified today (development projection, 25 columns)
 
