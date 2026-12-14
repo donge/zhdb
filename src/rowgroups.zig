@@ -264,40 +264,77 @@ pub const Source = struct {
         };
         const cidx = ci orelse return null;
         const pat = l.pattern.string;
-        var total: u64 = 0;
-        var scratch = std.ArrayList(u8).empty;
-        defer scratch.deinit(a);
-        for (s.groups) |g| {
-            const b = g.blocks[cidx];
-            try scratch.resize(a, b.raw);
-            try c.zstdDecompressInto(scratch.items, b.data);
-            var r = Reader{ .rest = scratch.items };
-            const mask = if (b.mask) try r.take((g.rows + 7) / 8) else null;
-            const n: usize = try r.read(u32);
-            if (n == 0 or n > (1 << 20)) return null;
-            const offs = try r.take((n + 1) * 4);
-            const mb = try a.alloc(bool, n);
-            defer a.free(mb);
-            var start: usize = 0;
-            for (0..n) |i| {
-                const end = std.mem.readInt(u32, offs[i * 4 + 4 ..][0..4], .little);
-                if (end < start) return error.BadSnapshot;
-                mb[i] = db.likeMatch(try r.take(end - start), pat);
-                start = end;
+        const Ctx = struct {
+            s: Source, ci: usize, pat: []const u8,
+            next: *std.atomic.Value(usize), total: *std.atomic.Value(u64), failed: *std.atomic.Value(bool),
+            fn one(self: *@This(), g: Group, scratch: *std.ArrayList(u8)) !u64 {
+                const pa = std.heap.page_allocator;
+                const b = g.blocks[self.ci];
+                try scratch.resize(pa, b.raw);
+                try c.zstdDecompressInto(scratch.items, b.data);
+                var r = Reader{ .rest = scratch.items };
+                const mask = if (b.mask) try r.take((g.rows + 7) / 8) else null;
+                const n: usize = try r.read(u32);
+                if (n == 0 or n > (1 << 20)) return error.BadSnapshot;
+                const offs = try r.take((n + 1) * 4);
+                const mb = try pa.alloc(bool, n);
+                defer pa.free(mb);
+                var st: usize = 0;
+                for (0..n) |i| {
+                    const en = std.mem.readInt(u32, offs[i * 4 + 4 ..][0..4], .little);
+                    if (en < st) return error.BadSnapshot;
+                    mb[i] = db.likeMatch(try r.take(en - st), self.pat);
+                    st = en;
+                }
+                var hit: u64 = 0;
+                for (0..g.rows) |row| {
+                    const id: usize = switch (b.width) {
+                        1 => try r.read(u8),
+                        2 => try r.read(u16),
+                        4 => try r.read(u32),
+                        else => return error.BadSnapshot,
+                    };
+                    if (id >= n) return error.BadSnapshot;
+                    if (mask) |m| if ((m[row / 8] & (@as(u8, 1) << @intCast(row % 8))) == 0) continue;
+                    if (mb[id]) hit += 1;
+                }
+                return hit;
             }
-            for (0..g.rows) |row| {
-                const id: usize = switch (b.width) {
-                    1 => try r.read(u8),
-                    2 => try r.read(u16),
-                    4 => try r.read(u32),
-                    else => return error.BadSnapshot,
-                };
-                if (id >= n) return error.BadSnapshot;
-                if (mask) |m| if ((m[row / 8] & (@as(u8, 1) << @intCast(row % 8))) == 0) continue;
-                if (mb[id]) total += 1;
+            fn run(self: *@This()) void {
+                var scratch = std.ArrayList(u8).empty;
+                defer scratch.deinit(std.heap.page_allocator);
+                var t: u64 = 0;
+                while (true) {
+                    const i = self.next.fetchAdd(1, .monotonic);
+                    if (i >= self.s.groups.len) break;
+                    t += self.one(self.s.groups[i], &scratch) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                }
+                _ = self.total.fetchAdd(t, .monotonic);
             }
+        };
+        var next = std.atomic.Value(usize).init(0);
+        var total = std.atomic.Value(u64).init(0);
+        var failed = std.atomic.Value(bool).init(false);
+        var ctx = Ctx{ .s = s, .ci = cidx, .pat = pat, .next = &next, .total = &total, .failed = &failed };
+        const nt = @min(@max(std.Thread.getCpuCount() catch 4, 1), @min(s.groups.len, 8));
+        if (nt <= 1) {
+            ctx.run();
+        } else {
+            const ths = try a.alloc(?std.Thread, nt);
+            defer a.free(ths);
+            var spawned: usize = 0;
+            for (0..nt) |i| ths[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Ctx.run, .{&ctx}) catch null;
+            for (ths) |th| if (th) |t| {
+                t.join();
+                spawned += 1;
+            };
+            if (spawned == 0) ctx.run();
         }
-        return total;
+        if (failed.load(.acquire)) return error.BadSnapshot;
+        return total.load(.acquire);
     }
 
     // For a bounded star query the global top K is contained in the union
