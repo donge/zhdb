@@ -141,7 +141,7 @@ Turn the log into the result file the website consumes:
 
 ```bash
 ./generate-result-json.py --log benchmark.log \
-    --date "$(date -u +%Y%m%d)" --machine r7g.8xlarge \
+    --date "$(date -u +%Y%m%d)" --machine c8g.4xlarge \
     --out results/"$(date -u +%Y%m%d)"/c8g.4xlarge.json
 ```
 
