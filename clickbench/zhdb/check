@@ -9,7 +9,7 @@ if [[ ! -f server.pid ]]; then
     exit 0
 fi
 port="${PORT:-5432}"
-PGSSLMODE=disable PGCONNECT_TIMEOUT=5 \
-    # Wait until the snapshot table is actually queryable; SELECT 1 alone can
+# Wait until the snapshot table is actually queryable; SELECT 1 alone can
 # succeed while the server is still opening a large snapshot.
-psql -X -q -h 127.0.0.1 -p "$port" -U postgres -d postgres -tAc "SELECT 1 FROM hits LIMIT 1" >/dev/null
+PGSSLMODE=disable PGCONNECT_TIMEOUT=5 \
+    psql -X -q -h 127.0.0.1 -p "$port" -U postgres -d postgres -tAc "SELECT 1 FROM hits LIMIT 1" >/dev/null

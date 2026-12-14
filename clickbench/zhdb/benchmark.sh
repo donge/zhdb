@@ -14,8 +14,6 @@ export BENCH_CHECK_TIMEOUT="${BENCH_CHECK_TIMEOUT:-1800}"
 # query is recorded as null by the driver, which is the documented behaviour
 # for queries a system cannot finish.
 export BENCH_QUERY_TIMEOUT="${BENCH_QUERY_TIMEOUT:-1800}"
-# Single-process durable server: skip the optional concurrent-QPS phase.
-export BENCH_CONCURRENT_DURATION="${BENCH_CONCURRENT_DURATION:-0}"
 # 105-column load: row parts + per-column assembly, then project the 25
 # columns referenced by the 43 queries. These are the defaults the submitted
 # c8g.4xlarge result was measured with.
@@ -24,5 +22,6 @@ export ZHDB_STREAM_ROWS="${ZHDB_STREAM_ROWS:-500000}"
 export ZHDB_STREAM_JOBS="${ZHDB_STREAM_JOBS:-2}"
 export ZHDB_NO_BLKCOMP="${ZHDB_NO_BLKCOMP:-1}"
 export ZHDB_NO_DICTCOMP="${ZHDB_NO_DICTCOMP:-1}"
+export ZHDB_NO_QUERY_CACHE="${ZHDB_NO_QUERY_CACHE:-1}"
 export ZHDB_PROJECT="${ZHDB_PROJECT:-$(cat "$(dirname "$0")/projected-columns.txt")}"
 exec ../lib/benchmark-common.sh

@@ -468,6 +468,7 @@ if (ci >= self.cols.len) return null;
 if (self.valid.len > ci and self.valid[ci] != null) return null;
 if (self.tomb != null) return null;
 if (!self.data[ci].isInt()) return null;
+if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) return null;
 while (self.col_sum_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
 defer self.col_sum_lock.store(false, .release);
 if (self.col_sum.len == 0) {
@@ -2236,6 +2237,7 @@ fn orderIsCount(sel: *const sql.Select, e: *sql.Expr) bool {
 
 fn precomputeNearUnique(self: *Table) void {
     if (self.nrows <= 20_000_000) return;
+    if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) return;
     for (self.cols, 0..) |c, ci| {
         if (c.kind != .int) continue;
         if (self.dataLen(ci) < self.nrows) continue;
@@ -2567,7 +2569,7 @@ fn uniqueGroupSelect(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) ?*sq
     return out;
 }
 
-pub fn tryRunScratch(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, s: *Scratch) !?QueryResult { if (sel.from == null or sel.from.? != .table) return null;
+pub fn tryRunScratch(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, s: *Scratch) !?QueryResult { if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) t.like_cache_valid = false; if (sel.from == null or sel.from.? != .table) return null;
 if (t.has_bool or t.has_int2) return null; if (sel.alias_cols.len > 0) return null; if (sel.union_all != null) return null; for (sel.items) |it| { if (it.expr.* == .star) continue;
 if (!supportedExpr(it.expr) or !columnsResolve(t, it.expr)) return null; } if (sel.where) |w| if (!columnsResolve(t, w)) return null; if (sel.where) |w| { if (hasInSubquery(w) and !semiShapeOk(w)) return null;
 } if (sel.having) |h| if (!columnsResolve(t, h)) return null; for (sel.group_by) |g| if (!columnsResolve(t, g)) return null; if (sel.where) |w| if (!supportedExpr(w)) return null;
@@ -4224,6 +4226,7 @@ vals[si] = .{ .float = @as(f64, @floatFromInt(jt)) / @as(f64, @floatFromInt(n)) 
 const n = a.n; const delta: i128 = @as(i128, spec.offset) * n; if (spec.kind == .sum) { if (a.has_float) { vals[si] = .{ .float = a.fsum + @as(f64, @floatFromInt(delta)) }; } else if (a.isum + delta > std.math.maxInt(i64)) {
 vals[si] = .{ .float = @floatFromInt(a.isum + delta) }; } else { vals[si] = .{ .int = @intCast(a.isum + delta) }; } } else { const s: f64 = if (a.has_float) a.fsum else @floatFromInt(a.isum);
 vals[si] = .{ .float = (s + @as(f64, @floatFromInt(delta))) / @as(f64, @floatFromInt(n)) }; } } else { vals[si] = finalize(&total[ui], spec); } } return vals; } pub fn tryCounterLenAgg(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) !?QueryResult {
+    if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) return null;
     if (sel.group_by.len != 1 or sel.items.len != 3 or sel.join != null or sel.union_all != null) return null;
     const gci = colIndex(t, sel.group_by[0]) orelse return null;
     if (gci >= t.data.len or !t.data[gci].isInt()) return null;

@@ -1337,6 +1337,7 @@ fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
     else
         try columnar_mod.Table.loadBytes(gpa, bytes);
     t.narrowIntColumns() catch {};
+    if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) t.like_cache_valid = false;
     const cache_ar = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
     cache_ar.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     t.cache_alloc = cache_ar.allocator();

@@ -4,5 +4,5 @@
   "hardware": "cpu",
   "tuned": "no",
   "category": "enthusiast",
-  "tags": ["Zig", "column-oriented", "PostgreSQL"]
+  "tags": ["Zig", "column-oriented", "PostgreSQL compatible"]
 }
