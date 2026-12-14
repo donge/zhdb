@@ -2294,6 +2294,12 @@ fn gsNullIfAbsent(alloc: std.mem.Allocator, e: *sql.Expr, exprs: []*sql.Expr) En
 /// aggregation per grouping set and concatenating the results. Bare grouping
 /// columns that are not part of a given set become NULL, as in PostgreSQL.
 pub fn execGroupingSets(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!Result {
+    // GROUPING SETS/ROLLUP/CUBE are GROUP BY forms; a locking clause is
+    // rejected exactly like a plain GROUP BY.
+    if (sel.for_update) {
+        setDiag("FOR UPDATE is not allowed with GROUP BY clause", .{});
+        return error.RawDdlError;
+    }
     var cols: []const []const u8 = &[_][]const u8{};
     var rows = std.ArrayList([]Value).empty;
     defer rows.deinit(alloc);

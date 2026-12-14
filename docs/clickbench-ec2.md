@@ -1,5 +1,61 @@
 # ClickBench EC2 verification (c8g.4xlarge spot)
 
+> **Status 2026-12-12 — supersedes the “100M cannot fit” conclusion below.**
+>
+> The engine now loads and serves 100M rows on the official `c8g.4xlarge`
+> class, using an out-of-core loader and a 25-column projection of the
+> dataset (the columns the 43 queries touch):
+>
+> ```text
+> rows:       99,997,497
+> load:       96.4 s
+> snapshot:   4,407,947,749 B
+> server RSS: 8,590 MiB projected peak
+> hot:        3,511-3,522 ms for 43 queries (best of 3)
+> ```
+>
+> The full **105-column** official table now completes on the same 30 GiB
+> machine with the streaming loader:
+>
+> ```text
+> load:       3140.070 s
+> data:       25,361,164,587 B
+> rows:       43 (42 valid; q24 SELECT * null)
+> cold:       29.483 s
+> hot:        16.009 s
+> load peak:  29,977 MB VmHWM
+> serve base: ~16.4 GiB projected
+> result:     results/20261214/c8g.4xlarge.json
+> submission: https://github.com/ClickHouse/ClickBench/pull/4179
+> ```
+>
+> Query 24 (`SELECT * ... LIMIT 10`) uses late materialization; on the 100M
+> stream snapshot the URL dictionary scan does not fit the query budget, so
+> it is recorded as null. The report below is the earlier 1M/10M/105-column
+> investigation and is kept for history; its “100M load does not fit”
+> conclusion applied to the old in-memory loader.
+>
+> A same-machine 4-way comparison against DuckDB 2.1, pgrust and Umbra is in
+> [`clickbench-100m-comparison.md`](clickbench-100m-comparison.md), and the
+> architecture gaps plus the improvement plan are in
+> [`clickbench-improvement-plan.md`](clickbench-improvement-plan.md).
+>
+> **100M x 105-column loader notes.** The table is 10.5B values, beyond 2^32.
+> `streamcopy` parses 500k-row parts, writes per-part raw column bins and
+> validity maps, then assembles the v11 snapshot one column at a time. Each
+> part uses an arena released before the next part, so the load peak is one
+> part plus the largest single column. The older one-pass/two-pass loader
+> broke on this shape (32-bit offsets or an 85 GiB in-memory table); it is
+> kept for the smaller projection runs. High-cardinality columns stay raw and
+> remain queryable; low-cardinality columns keep dictionary encodings.
+>
+> The 105-column path is validated on a 1M-row slice: 43/43 queries, zero
+> errors, with `EventDate` loaded as text so the ISO literals compare
+> correctly. The 1M × 105-column server baseline is 455 MiB; the 100M
+> baseline extrapolates to roughly 45 GiB, so the formal 100M × 105-column
+> run uses a large-memory spot instance (128 GiB `r7g.4xlarge`, with 256 GiB
+> `r6g.8xlarge` as the fallback) rather than the 30 GiB `c8g.4xlarge`.
+
 This is the official-machine check for a potential ClickBench submission. It
 is a verification report, not a submitted result.
 

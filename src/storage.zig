@@ -262,7 +262,7 @@ pub const Column = struct {
     dict_comp: u8 = 0,
     dict_ndv: u32 = 0,
     dict_bytes: ?[]u8 = null,
-    dict_offs: ?[]u32 = null,
+    dict_offs: ?[]u64 = null,
     dict_maxlen: u32 = 0,
     int_dict: ?[]i64 = null,
     int_w: u8 = 0,
@@ -352,6 +352,42 @@ pub const Db = struct {
                     c.dict_clen = if (c.dict_comp != 0) try rdr.readU32(&pos) else c.dict_ulen;
                     c.dict_off = pos;
                     pos += c.dict_clen;
+                    for (0..nblocks) |bi| {
+                        const rows = try rdr.readU32(&pos);
+                        var wb: [1]u8 = undefined;
+                        try rdr.read(&wb, pos);
+                        pos += 1;
+                        var cb: [1]u8 = undefined;
+                        try rdr.read(&cb, pos);
+                        pos += 1;
+                        const dlen = try rdr.readU32(&pos);
+                        const off = pos;
+                        var raw_len: u32 = dlen;
+                        if (cb[0] == 1 or cb[0] == 3) {
+                            if (dlen < 4) return error.BadSnapshot;
+                            var lb: [4]u8 = undefined;
+                            try rdr.read(&lb, off);
+                            raw_len = std.mem.readInt(u32, &lb, .little);
+                        }
+                        var code: u8 = 250;
+                        if (cb[0] == 1) code = 249 else if (cb[0] == 3) code = 254;
+                        blocks[bi] = .{ .off = off, .dlen = dlen, .rows = rows, .min = 0, .max = 0, .enc = code, .raw_len = raw_len, .aux = wb[0] };
+                        pos += dlen;
+                    }
+                    c.blocks = blocks;
+                    continue;
+                } else if (mb[0] == 2 and version >= 11) {
+                    c.dict_ndv = try rdr.readU32(&pos);
+                    var db: [1]u8 = undefined;
+                    try rdr.read(&db, pos);
+                    pos += 1;
+                    c.dict_comp = db[0];
+                    const ulen64 = try rdr.readU64(&pos);
+                    const clen64 = if (c.dict_comp != 0) try rdr.readU64(&pos) else ulen64;
+                    c.dict_ulen = if (ulen64 > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(ulen64);
+                    c.dict_clen = if (clen64 > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(clen64);
+                    c.dict_off = pos;
+                    pos += clen64;
                     for (0..nblocks) |bi| {
                         const rows = try rdr.readU32(&pos);
                         var wb: [1]u8 = undefined;
@@ -558,12 +594,13 @@ pub const Db = struct {
         if (c.dict_bytes != null) return;
         var coded: []u8 = undefined;
         var owned: ?[]u8 = null;
+        var mapped: ?[]align(std.heap.page_size_min) u8 = null;
         if (c.dict_comp == 3) {
             const tmp = try self.alloc.alloc(u8, c.dict_clen);
             defer self.alloc.free(tmp);
             try self.pool.readRange(tmp, c.dict_off);
             const ndv: usize = c.dict_ndv;
-            const offs = try self.alloc.alloc(u32, ndv + 1);
+            const offs = try self.alloc.alloc(u64, ndv + 1);
             errdefer self.alloc.free(offs);
             var total: usize = 0;
             try columnar.streamDictZstd(self.alloc, tmp, offs, ndv, null, &total);
@@ -574,7 +611,7 @@ pub const Db = struct {
             if (bytes.items.len != total) return error.BadSnapshot;
             offs[ndv] = @intCast(total);
             var maxlen: u32 = 0;
-            for (0..ndv) |i| maxlen = @max(maxlen, offs[i + 1] - offs[i]);
+            for (0..ndv) |i| maxlen = @max(maxlen, @as(u32, @intCast(offs[i + 1] - offs[i])));
             c.dict_bytes = try bytes.toOwnedSlice(self.alloc);
             c.dict_offs = offs;
             c.dict_maxlen = maxlen;
@@ -594,16 +631,27 @@ pub const Db = struct {
                 };
             }
             coded = owned.?;
-        } else {
-            coded = try self.alloc.alloc(u8, c.dict_clen);
-            errdefer self.alloc.free(coded);
-            try self.pool.readRange(coded, c.dict_off);
-        }
+        } else if (c.dict_clen > 0) {
+            const pg: u64 = std.heap.page_size_min;
+            const aligned = c.dict_off & ~(pg - 1);
+            const extra: usize = @intCast(c.dict_off - aligned);
+            if (std.posix.mmap(null, extra + c.dict_clen, .{ .READ = true }, .{ .TYPE = .PRIVATE }, self.file.handle, aligned)) |m| {
+                mapped = m;
+                coded = @constCast(m[extra .. extra + c.dict_clen]);
+            } else |_| {
+                coded = try self.alloc.alloc(u8, c.dict_clen);
+                errdefer self.alloc.free(coded);
+                try self.pool.readRange(coded, c.dict_off);
+            }
+        } else coded = &.{};
+        defer if (mapped) |m| std.posix.munmap(m);
         defer if (owned) |od| self.alloc.free(od);
         var bytes = std.ArrayList(u8).empty;
-        var offs = std.ArrayList(u32).empty;
+        var offs = std.ArrayList(u64).empty;
         var prev = std.ArrayList(u8).empty;
         defer prev.deinit(self.alloc);
+        const cap_hint: usize = @as(usize, c.dict_ulen) + @as(usize, c.dict_ulen) / 2 + 4096;
+        try bytes.ensureTotalCapacity(self.alloc, cap_hint);
         var dp: usize = 0;
         var maxlen: u32 = 0;
         for (0..c.dict_ndv) |_| {
@@ -621,7 +669,7 @@ pub const Db = struct {
         c.dict_bytes = try bytes.toOwnedSlice(self.alloc);
         c.dict_offs = try offs.toOwnedSlice(self.alloc);
         c.dict_maxlen = maxlen;
-        if (c.dict_comp == 0) self.alloc.free(coded);
+        if (c.dict_comp == 0 and mapped == null) self.alloc.free(coded);
     }
     pub fn readBlockBytes(self: *Db, ci: usize, bi: usize, out: []u8) ![]const u8 {
         const b = self.cols[ci].blocks[bi];

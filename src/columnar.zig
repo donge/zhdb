@@ -51,7 +51,7 @@ extern "c" fn ZSTD_decompressStream(zds: ?*anyopaque, output: *ZstdOut, input: *
 pub fn streamDictZstd(
     alloc: std.mem.Allocator,
     src: []const u8,
-    offsets: []u32,
+    offsets: []u64,
     ndv: usize,
     out: ?*std.ArrayList(u8),
     total: *usize,
@@ -154,16 +154,16 @@ const jit = @import("jit"); const Value = @import("value").Value; pub const Kind
 pub fn reset(self: *Scratch) void { self.used = 0; } pub fn alloc(self: *Scratch, comptime T: type, count: usize) ?[]T { const al = @alignOf(T); const used = std.mem.alignForward(usize, self.used, al);
 const bytes = count * @sizeOf(T); if (used + bytes > self.buf.len) return null; self.used = used + bytes; const base: [*]u8 = self.buf.ptr + used; return @as([*]T, @ptrCast(@alignCast(base)))[0..count];
 } }; pub const Column = struct { name: []const u8, kind: Kind, numeric: bool = false, }; pub const delta_magic = "ZDBD"; const D_INT: u8 = 0; const D_FLOAT: u8 = 1; const D_TEXT: u8 = 2;
-const D_NULL: u8 = 3; pub const str_none: u32 = std.math.maxInt(u32); pub const StrData = struct { offsets: []u32, bytes: []u8, spill_map: ?[]align(std.heap.page_size_min) u8 = null, row_ref: ?[]u32 = null, row_len: ?[]u32 = null, patched: []u8 = &.{},
+const D_NULL: u8 = 3; pub const str_none: u32 = std.math.maxInt(u32); pub const StrData = struct { offsets: []u64, bytes: []u8, spill_map: ?[]align(std.heap.page_size_min) u8 = null, row_ref: ?[]u32 = null, row_len: ?[]u32 = null, patched: []u8 = &.{},
 patched_cap: usize = 0, patched_owner: ?std.mem.Allocator = null, bytes_owner: ?std.mem.Allocator = null, refs_owner: ?std.mem.Allocator = null, dict_ids: []const u32 = &.{}, bytes_cap: usize = 0,
 offsets_cap: usize = 0, offsets_owner: ?std.mem.Allocator = null, pub inline fn at(self: StrData, i: usize) []const u8 { if (self.row_ref) |rr| { const r = rr[i]; if (r != str_none) return self.patched[r .. r + self.row_len.?[i]];
-} if (self.dict_ids.len != 0) { const id = self.dict_ids[i]; return self.bytes[self.offsets[id]..self.offsets[id + 1]]; } return self.bytes[self.offsets[i]..self.offsets[i + 1]]; }
+} if (self.dict_ids.len != 0) { const id = self.dict_ids[i]; const a0: usize = @intCast(self.offsets[id]); const a1: usize = @intCast(self.offsets[id + 1]); return self.bytes[a0..a1]; } const a0: usize = @intCast(self.offsets[i]); const a1: usize = @intCast(self.offsets[i + 1]); return self.bytes[a0..a1]; }
 pub fn patchAtOwner( self: *StrData, a: std.mem.Allocator, owner: ?std.mem.Allocator, ri: usize, text: []const u8, nrows: usize, ) bool { _ = owner; if (ri >= nrows) return false; if (self.row_ref == null) {
 const rr_alloc = a; const rr = rr_alloc.alloc(u32, nrows) catch return false; const rl = rr_alloc.alloc(u32, nrows) catch return false; @memset(rr, str_none); @memset(rl, 0);
 self.row_ref = rr; self.row_len = rl; self.refs_owner = null; } const off = self.patched.len; const need = off + text.len; if (need > self.patched_cap) { const newcap = @max(need, @max(64, self.patched_cap * 2));
 const buf_alloc = a; const nb = buf_alloc.alloc(u8, newcap) catch return false; if (off > 0) @memcpy(nb[0..off], self.patched); if (self.patched_owner) |o| { if (self.patched_cap > 0) o.free(self.patched.ptr[0..self.patched_cap]);
 } self.patched = nb[0..off]; self.patched_cap = newcap; self.patched_owner = null; } if (text.len > 0) @memcpy(self.patched.ptr[off..need], text); self.patched = self.patched.ptr[0..need]; self.row_ref.?[ri] = @intCast(off);
-self.row_len.?[ri] = @intCast(text.len); return true; } }; pub const DictLoad = struct { tab: []u32 = &.{}, mask: usize = 0, offs: []u32, bytes: []u8, ids: []u32, used: usize = 0,
+self.row_len.?[ri] = @intCast(text.len); return true; } }; pub const DictLoad = struct { tab: []u32 = &.{}, mask: usize = 0, offs: []u64, bytes: []u8, ids: []u32, used: usize = 0,
 ndv: usize = 0, gpa: std.mem.Allocator, pub fn hashOf(text: []const u8) u32 { const len = text.len; var a: u64 = @as(u64, len) *% 0x9E3779B97F4A7C15; if (len >= 8) { a ^= std.mem.readInt(u64, text[0..8], .little);
 a ^= std.mem.readInt(u64, text[len - 8 ..][0..8], .little) *% 0xC2B2AE3D27D4EB4F; if (len >= 32) { const mid = (len / 2) - 4; a ^= std.mem.readInt(u64, text[mid..][0..8], .little) *% 0x165667B19E3779F9;
 } } else if (len > 0) { var v: u64 = 0; for (text, 0..) |b, i| v |= @as(u64, b) << @intCast(8 * i); a ^= v; } a ^= a >> 33; a *%= 0xFF51AFD7ED558CCD; a ^= a >> 33; return @as(u32, @truncate(a)) | 1;
@@ -174,7 +174,7 @@ const h = hashOf(text); var slot = @as(usize, h) & self.mask; while (true) { con
 if (self.used + text.len > self.bytes.len) { var ncap: usize = if (self.bytes.len == 0) 4096 else self.bytes.len * 2; while (ncap < self.used + text.len) ncap *= 2;
 const nb = try self.gpa.alloc(u8, ncap); if (self.used > 0) @memcpy(nb[0..self.used], self.bytes[0..self.used]); if (self.bytes.len > 0) self.gpa.free(self.bytes); self.bytes = nb; }
 if (self.ndv + 1 >= self.offs.len) { var n: usize = if (self.offs.len == 0) 4096 else self.offs.len * 2; while (n < self.ndv + 2) n *= 2;
-const no = try self.gpa.alloc(u32, n); if (self.ndv > 0) @memcpy(no[0..self.ndv], self.offs[0..self.ndv]); if (self.offs.len > 0) self.gpa.free(self.offs); self.offs = no; }
+const no = try self.gpa.alloc(u64, n); if (self.ndv > 0) @memcpy(no[0..self.ndv], self.offs[0..self.ndv]); if (self.offs.len > 0) self.gpa.free(self.offs); self.offs = no; }
 const off = self.used; if (text.len > 0) @memcpy(self.bytes[off .. off + text.len], text); self.used += text.len; self.offs[self.ndv] = @intCast(off); self.ndv += 1; self.offs[self.ndv] = @intCast(self.used);
 const id: u32 = @intCast(self.ndv - 1); self.tab[slot] = id + 1; return id; } const id: u32 = e - 1; if (
 std.mem.eql(u8, text, self.bytes[self.offs[id]..self.offs[id + 1]])) return id; slot = (slot + 1) & self.mask; } } pub fn deinit(self: *DictLoad) void { if (self.tab.len > 0) self.gpa.free(self.tab); self.tab = &.{};
@@ -234,7 +234,7 @@ pub const ChunkArena = struct {
         while (self.mu.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer self.mu.store(false, .release);
         self.req += len;
-        const mem = self.child.alloc(u8, total) catch return null;
+        const mem = self.child.alignedAlloc(u8, .of(Node), total) catch return null;
         const node: *Node = @ptrCast(@alignCast(mem.ptr));
         node.* = .{ .prev = self.nodes, .len = total };
         self.nodes = node;
@@ -268,7 +268,7 @@ pub const ChunkArena = struct {
         var it = self.nodes;
         while (it) |n| {
             it = n.prev;
-            const bytes: [*]u8 = @ptrCast(n);
+            const bytes: [*]align(@alignOf(Node)) u8 = @alignCast(@ptrCast(n));
             self.child.free(bytes[0..n.len]);
         }
         self.nodes = null;
@@ -295,7 +295,7 @@ pub const EqEntry = struct { ci: u32, k: i64, rows: []u32 };
 pub const GrpLenVal = struct { count: u64 = 0, sum: i128 = 0 };
 pub const GrpLenCache = struct { gci: usize, sci: usize, want: bool, map: std.AutoHashMap(i64, GrpLenVal) };
 pub const Table = struct {
-nrows: usize, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
+nrows: usize, projected: bool = false, cols: []Column, data: []Data, enc: []?Encoding, stats: []?[]BlockStat = &.{}, block_rows: usize = 8192, valid: []?[]u8 = &.{}, has_bool: bool = false, has_int2: bool = false,
 tomb: ?[]u8 = null, delta_owner: u64 = 0, delta_inserts: bool = false, row_cap: usize = 0, heap: std.mem.Allocator = std.heap.page_allocator, pair_ndv: []PairNdv = &.{}, pair_req: []PairNdv = &.{},
 triple_req: []TupleNdv = &.{}, triple_ndv: []TupleNdv = &.{}, multi_req: []MultiNdv = &.{}, multi_ndv: []MultiNdv = &.{}, wb_costs: ?WbCosts = null, enc_maps: []?std.StringHashMap(u32) = &.{}, host_cache_src: u32 = 0xFFFF_FFFF, host_cache_tab: ?*Table = null, dord_col: u32 = 0xFFFF_FFFF, dord: []u32 = &.{}, uniq_state: []u8 = &.{},
 keyidx: []?*KeyIndex = &.{}, eq_cache: std.ArrayList(EqEntry) = .empty, like_cache: std.ArrayList(LikeEntry) = .empty, like_lock: std.atomic.Value(bool) = .init(false), like_cache_valid: bool = true, col_sum: []i128 = &.{}, col_sum_ready: []bool = &.{}, col_sum_lock: std.atomic.Value(bool) = .init(false), grp_len_cache: ?*GrpLenCache = null, grp_len_lock: std.atomic.Value(bool) = .init(false), scratch: []u8 = &.{}, dict_load: []?DictLoad = &.{}, scratch_used: usize = 0, page_drop_ctx: ?*anyopaque = null, save_perm_ready: bool = false, dict_ndv: []u32 = &.{}, near_ci: u32 = 0xFFFF_FFFF, near_state: u8 = 0, near_rows: []const u32 = &.{}, dgroup_map: ?[]const u32 = null, dgroup_col: u32 = 0xFFFF_FFFF, dgroup_src: u32 = 0xFFFF_FFFF, page_drop_fn: ?*const fn (?*anyopaque) void = null, cache_alloc: ?std.mem.Allocator = null, arena: ChunkArena, pub fn buildEmpty(gpa: std.mem.Allocator, cols: []const Column, cap: usize, str_bytes: ?[]const usize, int_col: ?[]const bool, int_min: ?[]const i64, int_max: ?[]const i64) !*Table {
@@ -306,9 +306,9 @@ switch (c.kind) { .int => { const want = if (int_col != null and ci < int_col.?.
 if (lo >= std.math.minInt(i8) and hi <= std.math.maxInt(i8)) break :blk @as(u8, 1); if (lo >= std.math.minInt(i16) and hi <= std.math.maxInt(i16)) break :blk @as(u8, 2); if (lo >= std.math.minInt(i32) and hi <= std.math.maxInt(i32)) break :blk @as(u8, 3);
 break :blk @as(u8, 0); } else @as(u8, 0); t.data[ci] = switch (want) { 1 => .{ .ints8 = try a.alloc(i8, cap) }, 2 => .{ .ints16 = try a.alloc(i16, cap) }, 3 => .{ .ints32 = try a.alloc(i32, cap) },
 else => .{ .ints = try gpa.alloc(i64, cap) }, }; }, .float => t.data[ci] = .{ .floats = try a.alloc(f64, cap) }, .str => { if (str_bytes != null) { const want = if (ci < str_bytes.?.len) str_bytes.?[ci] + 4096 else cap * 8 + 4096;
-const bbuf = try gpa.alloc(u8, want); const boffs = try gpa.alloc(u32, cap + 1); const bids = try gpa.alloc(u32, cap); @memset(boffs, 0); t.data[ci] = .{ .strs = .{ .offsets = &.{}, .bytes = &.{}, .dict_ids = &.{} } };
+const bbuf = try gpa.alloc(u8, want); const boffs = try gpa.alloc(u64, cap + 1); const bids = try gpa.alloc(u32, cap); @memset(boffs, 0); t.data[ci] = .{ .strs = .{ .offsets = &.{}, .bytes = &.{}, .dict_ids = &.{} } };
 if (t.dict_load.len == 0) { t.dict_load = try a.alloc(?DictLoad, cols.len); for (t.dict_load) |*d| d.* = null; } t.dict_load[ci] = .{ .offs = boffs, .bytes = bbuf, .ids = bids, .gpa = gpa,
-}; continue; } const offsets = try gpa.alloc(u32, cap + 1); @memset(offsets, 0); var sd = StrData{ .offsets = offsets, .bytes = &.{}, .offsets_owner = gpa, .offsets_cap = cap + 1 };
+}; continue; } const offsets = try gpa.alloc(u64, cap + 1); @memset(offsets, 0); var sd = StrData{ .offsets = offsets, .bytes = &.{}, .offsets_owner = gpa, .offsets_cap = cap + 1 };
 if (str_bytes) |caps| { if (ci < caps.len) { const want = caps[ci] + 4096; const buf = try gpa.alloc(u8, want); sd.patched = buf[0..0]; sd.patched_cap = want; sd.patched_owner = gpa;
 } } t.data[ci] = .{ .strs = sd }; }, } } t.heap = gpa; t.scratch = &.{}; t.scratch_used = 0; t.stats = try a.alloc(?[]BlockStat, cols.len); @memset(t.stats, null); return t; } pub fn build(gpa: std.mem.Allocator, cols: []const Column, rows: []const []Value) !*Table {
 return self_build(gpa, cols, rows, null); } pub fn buildForView(gpa: std.mem.Allocator, cols: []const Column, rows: []const []Value) !*Table { return self_build2(gpa, cols, rows, null, true);
@@ -320,22 +320,22 @@ return self_build2(gpa, cols, rows, nulls, false); } fn self_build2( gpa: std.me
 const n = @min(bits.len, words); @memcpy(flags[0..n], bits[0..n]); t.valid[ci] = flags; continue; } } } var has_null = false; for (rows) |row| { if (row[ci] == .null) { has_null = true; break;
 } } if (!has_null) continue; const flags = try a.alloc(u8, words); @memset(flags, 0); for (rows, 0..) |row, ri| { if (row[ci] != .null) flags[ri / 8] |= @as(u8, 1) << @intCast(ri % 8);
 } t.valid[ci] = flags; } for (cols, 0..) |c, ci| { switch (c.kind) { .int => { const arr = try a.alloc(i64, rows.len); for (rows, 0..) |row, ri| arr[ri] = asInt(row[ci]); t.data[ci] = .{ .ints = arr };
-}, .float => { const arr = try a.alloc(f64, rows.len); for (rows, 0..) |row, ri| arr[ri] = asFloat(row[ci]); t.data[ci] = .{ .floats = arr }; }, .str => { const offsets = try a.alloc(u32, rows.len + 1);
+}, .float => { const arr = try a.alloc(f64, rows.len); for (rows, 0..) |row, ri| arr[ri] = asFloat(row[ci]); t.data[ci] = .{ .floats = arr }; }, .str => { const offsets = try a.alloc(u64, rows.len + 1);
 var bytes = std.ArrayList(u8).empty; offsets[0] = 0; for (rows, 0..) |row, ri| { const s = asText(row[ci]); try bytes.appendSlice(a, s); offsets[ri + 1] = @intCast(bytes.items.len);
 } t.data[ci] = .{ .strs = .{ .offsets = offsets, .bytes = bytes.items } }; }, } } t.heap = gpa; t.scratch = &.{}; t.scratch_used = 0; t.stats = try a.alloc(?[]BlockStat, cols.len);
 @memset(t.stats, null); for (cols, 0..) |c, ci| { if (c.kind != .int) continue; try t.computeStats(a, ci); } if (!skip_enc) try t.buildEncodings(a); return t; } pub fn compactStrings(self: *Table) void {
 const a = self.arena.allocator(); for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; const sd = &self.data[ci].strs; if (sd.row_ref == null) continue; if (sd.dict_ids.len != 0) continue;
-const off = if (sd.offsets.len > self.nrows) sd.offsets else (a.alloc(u32, self.nrows + 1) catch continue); off[0] = 0; var acc: u64 = 0; for (0..self.nrows) |i| { acc += sd.row_len.?[i]; off[i + 1] = @intCast(acc);
+const off = if (sd.offsets.len > self.nrows) sd.offsets else (a.alloc(u64, self.nrows + 1) catch continue); off[0] = 0; var acc: u64 = 0; for (0..self.nrows) |i| { acc += sd.row_len.?[i]; off[i + 1] = @intCast(acc);
 } sd.offsets = off; sd.bytes = sd.patched; sd.bytes_owner = sd.patched_owner; sd.bytes_cap = sd.patched_cap; sd.offsets_cap = 0; if (sd.refs_owner) |o| { if (sd.row_ref) |rr| o.free(rr); if (sd.row_len) |rl| o.free(rl);
-sd.refs_owner = null; } sd.row_ref = null; sd.row_len = null; sd.patched = &.{}; sd.patched_cap = 0; sd.patched_owner = null; } } fn finishDictLoad(self: *Table) !void { const a = self.arena.allocator();
+sd.refs_owner = null; } sd.row_ref = null; sd.row_len = null; sd.patched = &.{}; sd.patched_cap = 0; sd.patched_owner = null; } } pub fn finishDictLoad(self: *Table) !void { const a = self.arena.allocator();
 for (0..self.dict_load.len) |ci| { const dlp = &self.dict_load[ci]; if (dlp.* == null) continue; const dl = &dlp.*.?; const nrows = self.nrows; if (dl.ndv == 0) { self.data[ci] = .{ .strs = .{ .offsets = &.{}, .bytes = &.{} } };
 dl.deinit(); dlp.* = null; continue; } if (dl.tab.len > 0) { self.heap.free(dl.tab); dl.tab = &.{}; } const first = try a.alloc(u32, dl.ndv); @memset(first, std.math.maxInt(u32)); for (dl.ids[0..nrows], 0..) |id, ri| { if (first[id] == std.math.maxInt(u32)) first[id] = @intCast(ri);
 } const counts = try a.alloc(u32, dl.ndv); @memset(counts, 0); for (dl.ids[0..nrows]) |id| counts[id] += 1; var rank: []u32 = &.{}; var byrank: []u32 = &.{}; if (dl.ndv <= 100_000 and dl.ndv > 1) {
 const ord_opt: ?[]u32 = a.alloc(u32, dl.ndv) catch null; const rk_opt: ?[]u32 = a.alloc(u32, dl.ndv) catch null; if (ord_opt != null and rk_opt != null) { const ord = ord_opt.?; const rk = rk_opt.?; for (ord, 0..) |*o, i| o.* = @intCast(i);
-const Ctx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { const sx = ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]]; const sy = ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]];
+const Ctx = struct { offs: []const u64, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { const sx = ctx.bytes[@intCast(ctx.offs[x])..@intCast(ctx.offs[x + 1])]; const sy = ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]];
 return std.mem.order(u8, sx, sy) == .lt; } }; std.mem.sort(u32, ord, Ctx{ .offs = dl.offs, .bytes = dl.bytes[0..dl.used] }, Ctx.less); for (ord, 0..) |id, pos| rk[id] = @intCast(pos); rank = rk;
-byrank = ord; } } self.enc[ci] = .{ .ids = dl.ids[0..nrows], .first = first, .rank = rank, .byrank = byrank, .counts = counts, }; var offs: []u32 = dl.offs[0 .. dl.ndv + 1];
-if (dl.offs.len > offs.len) { if (a.alloc(u32, offs.len)) |sh| { @memcpy(sh, offs); if (dl.offs.len > 0) self.heap.free(dl.offs.ptr[0..dl.offs.len]); offs = sh; } else |_| {} } var bytes: []u8 = dl.bytes[0..dl.used];
+byrank = ord; } } self.enc[ci] = .{ .ids = dl.ids[0..nrows], .first = first, .rank = rank, .byrank = byrank, .counts = counts, }; var offs: []u64 = dl.offs[0 .. dl.ndv + 1];
+if (dl.offs.len > offs.len) { if (a.alloc(u64, offs.len)) |sh| { @memcpy(sh, offs); if (dl.offs.len > 0) self.heap.free(dl.offs.ptr[0..dl.offs.len]); offs = sh; } else |_| {} } var bytes: []u8 = dl.bytes[0..dl.used];
 if (dl.bytes.len > bytes.len + 65536) { if (self.heap.remap(dl.bytes[0..dl.bytes.len], bytes.len)) |nb| bytes = nb; } self.data[ci] = .{ .strs = .{ .offsets = offs, .bytes = bytes,
 .dict_ids = dl.ids[0..nrows], } }; dl.deinit(); dlp.* = null; } } pub fn finalizeLoad(self: *Table) !void { try self.finishDictLoad(); self.compactStrings(); const a = self.arena.allocator();
 {
@@ -351,11 +351,11 @@ if (dl.bytes.len > bytes.len + 65536) { if (self.heap.remap(dl.bytes[0..dl.bytes
 for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (ci >= self.enc.len) continue; const e = self.enc[ci] orelse continue; const sd = &self.data[ci].strs; if (sd.dict_ids.len != 0 or sd.row_ref != null) continue;
 if (sd.bytes_owner == null) continue; const ndv = e.first.len; if (ndv == 0 or ndv >= self.nrows or ndv > e.ids.len) continue; var total: usize = 0; for (e.first) |row| total += sd.at(row).len;
 const row_cost = sd.bytes.len + (self.nrows + 1) * 4; const dict_cost = total + (ndv + 1) * 4; if (dict_cost * 10 > row_cost * 8) continue; const buf = a.alloc(u8, total) catch continue;
-const doffs = a.alloc(u32, ndv + 1) catch continue; var pos: usize = 0; doffs[0] = 0; for (e.first, 0..) |row, id| { const s = sd.at(row); @memcpy(buf[pos .. pos + s.len], s); pos += s.len; doffs[id + 1] = @intCast(pos);
+const doffs = a.alloc(u64, ndv + 1) catch continue; var pos: usize = 0; doffs[0] = 0; for (e.first, 0..) |row, id| { const s = sd.at(row); @memcpy(buf[pos .. pos + s.len], s); pos += s.len; doffs[id + 1] = @intCast(pos);
 } if (sd.bytes_owner) |o| { if (sd.bytes_cap > 0) o.free(sd.bytes.ptr[0..sd.bytes_cap]); } if (sd.offsets_owner) |o| { if (sd.offsets_cap > 0) o.free(sd.offsets.ptr[0..sd.offsets_cap]);
 } sd.offsets = doffs; sd.offsets_owner = null; sd.offsets_cap = 0; sd.bytes_owner = null; sd.bytes_cap = 0; sd.bytes = buf; sd.dict_ids = e.ids; } } pub fn demoteDictStrings(self: *Table) void {
 if (self.data.len == 0) return; const a = self.arena.allocator(); for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; const sd = &self.data[ci].strs; if (sd.dict_ids.len == 0) continue;
-const offs = a.alloc(u32, self.nrows + 1) catch return; var total: usize = 0; for (0..self.nrows) |i| total += sd.at(i).len; const buf = a.alloc(u8, total) catch return; var pos: usize = 0; offs[0] = 0;
+const offs = a.alloc(u64, self.nrows + 1) catch return; var total: usize = 0; for (0..self.nrows) |i| total += sd.at(i).len; const buf = a.alloc(u8, total) catch return; var pos: usize = 0; offs[0] = 0;
 for (0..self.nrows) |i| { const s = sd.at(i); @memcpy(buf[pos .. pos + s.len], s); pos += s.len; offs[i + 1] = @intCast(pos); } sd.offsets = offs; sd.offsets_owner = null; sd.offsets_cap = 0; sd.bytes = buf;
 sd.bytes_owner = null; sd.bytes_cap = 0; sd.dict_ids = &.{}; } } pub fn isDeleted(self: *const Table, ri: usize) bool { const tb = self.tomb orelse return false; return (tb[ri / 8] >> @intCast(ri % 8)) & 1 != 0;
 } pub fn anyDeleted(self: *const Table) bool { const tb = self.tomb orelse return false; for (tb) |b| { if (b != 0) return true; } return false; } pub fn isNull(self: *const Table, ci: usize, ri: usize) bool {
@@ -370,7 +370,7 @@ const need = self.nrows + 1; if (need > self.row_cap) { const newcap = @max(need
 const nb = a.alloc(i64, newcap) catch return false; @memcpy(nb[0..old.len], old); slot.* = .{ .ints = nb }; }, .ints8 => |old| { const nb = a.alloc(i8, newcap) catch return false;
 @memcpy(nb[0..old.len], old); slot.* = .{ .ints8 = nb }; }, .ints16 => |old| { const nb = a.alloc(i16, newcap) catch return false; @memcpy(nb[0..old.len], old); slot.* = .{ .ints16 = nb };
 }, .ints32 => |old| { const nb = a.alloc(i32, newcap) catch return false; @memcpy(nb[0..old.len], old); slot.* = .{ .ints32 = nb }; }, .floats => |old| { const nb = a.alloc(f64, newcap) catch return false;
-@memcpy(nb[0..old.len], old); slot.* = .{ .floats = nb }; }, .strs => |*sd| { const no = a.alloc(u32, newcap + 1) catch return false; @memcpy(no[0 .. sd.offsets.len], sd.offsets);
+@memcpy(nb[0..old.len], old); slot.* = .{ .floats = nb }; }, .strs => |*sd| { const no = a.alloc(u64, newcap + 1) catch return false; @memcpy(no[0 .. sd.offsets.len], sd.offsets);
 var rr = sd.row_ref orelse blk: { const nr0 = a.alloc(u32, newcap) catch return false; @memset(nr0, str_none); break :blk nr0; }; var rl = sd.row_len orelse blk: { const nl0 = a.alloc(u32, newcap) catch return false;
 @memset(nl0, 0); break :blk nl0; }; if (rr.len < newcap) { const nr = a.alloc(u32, newcap) catch return false; @memcpy(nr[0..rr.len], rr); @memset(nr[rr.len..], str_none); rr = nr;
 const nl = a.alloc(u32, newcap) catch return false; @memcpy(nl[0..rl.len], rl); @memset(nl[rl.len..], 0); rl = nl; } sd.offsets = no; sd.row_ref = rr; sd.row_len = rl; }, } } self.row_cap = newcap;
@@ -468,6 +468,7 @@ if (ci >= self.cols.len) return null;
 if (self.valid.len > ci and self.valid[ci] != null) return null;
 if (self.tomb != null) return null;
 if (!self.data[ci].isInt()) return null;
+if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) return null;
 while (self.col_sum_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
 defer self.col_sum_lock.store(false, .release);
 if (self.col_sum.len == 0) {
@@ -552,7 +553,7 @@ if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)
     }
     if (taken > 1000 and uniq.count() * 100 > taken * 98) return;
 }
-const limit: usize = @max(1024, self.nrows / 4); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
+const limit: usize = @min(@max(1024, self.nrows / 4), 2_000_000); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
 var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } } const ids: []u32 = if (ok) try a.alloc(u32, self.nrows) else try a.alloc(u32, 0); if (ok) { for (0..self.nrows) |ri| { ids[ri] = map.get(self.data[ci].intAt(ri)).?; }
 const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
@@ -595,20 +596,36 @@ fn parColumns(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void
 }
 
 pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void {
+    // Encodings are an optional query accelerator. A wide table at 100M rows
+    // would need hundreds of GB for per-column dictionaries; keep the raw
+    // columns and skip the encodings so the load fits a single large VM.
+    if (self.nrows > 50_000_000 and self.cols.len > 64) return;
     const ICtx = struct { t: *Table, a: std.mem.Allocator };
     try parColumns(ICtx{ .t = self, .a = a }, struct {
         fn run(c: ICtx, ci: usize) anyerror!void {
             try c.t.buildIntEncoding(c.a, ci);
         }
     }.run);
-for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len < self.nrows and strs0.offsets.len < self.nrows + 1) continue; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 64 * 1024 * 1024) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
-var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); for (0..self.nrows) |ri| { const gop = try map.getOrPut(strs.at(ri)); if (!gop.found_existing) { gop.value_ptr.* = @intCast(first.items.len);
-try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
+for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len < self.nrows and strs0.offsets.len < self.nrows + 1) continue; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 64 * 1024 * 1024) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u64, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[@intCast(ctx.offs[x])..@intCast(ctx.offs[x + 1])], ctx.bytes[@intCast(ctx.offs[y])..@intCast(ctx.offs[y + 1])]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
+var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); var too_many = false;
+for (0..self.nrows) |ri| {
+    if (first.items.len >= 2_000_000) {
+        too_many = true;
+        break;
+    }
+    const gop = try map.getOrPut(strs.at(ri));
+    if (!gop.found_existing) {
+        gop.value_ptr.* = @intCast(first.items.len);
+        try first.append(a, @intCast(ri));
+    }
+    ids[ri] = @intCast(gop.value_ptr.*);
+}
+if (too_many) continue; const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
 for (ids, 0..) |id, ri| { if (has_nulls_s and self.isNull(ci, ri)) continue; counts[@intCast(id)] += 1; } if (first.items.len > 100_000) { self.enc[ci] = .{ .ids = ids, .first = first.items,
 .counts = if (first.items.len <= 2_000_000) counts else &.{}, }; continue; } const rank = try a.alloc(u32, first.items.len); const ord = try a.alloc(u32, first.items.len); for (ord, 0..) |*o, i| o.* = @intCast(i);
 const Ctx = struct { strs: StrData, first: []const u32, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.strs.at(ctx.first[x]), ctx.strs.at(ctx.first[y])) == .lt;
 } }; std.mem.sort(u32, ord, Ctx{ .strs = strs, .first = first.items }, Ctx.less); for (ord, 0..) |id, pos| rank[id] = @intCast(pos); self.enc[ci] = .{ .ids = ids, .first = first.items, .rank = rank, .byrank = ord, .counts = counts };
-} } const snapshot_block_rows: usize = 8192; fn ci_has_nulls(self: *Table, ci: usize) bool { if (self.valid.len <= ci) return false; return self.valid[ci] != null; } pub fn compactBlocks(self: *Table, gpa: std.mem.Allocator, map: []const u32) !*Table {
+} } pub const snapshot_block_rows: usize = 8192; fn ci_has_nulls(self: *Table, ci: usize) bool { if (self.valid.len <= ci) return false; return self.valid[ci] != null; } pub fn compactBlocks(self: *Table, gpa: std.mem.Allocator, map: []const u32) !*Table {
 const dead_mark: u32 = 0xFFFF_FFFF; if (map.len != self.nrows) return error.BadRemap; var survivors: usize = 0; for (map) |nn| { if (nn != dead_mark) survivors += 1; } const br: usize = if (self.block_rows == 0) 8192 else self.block_rows;
 const nblocks = (self.nrows + br - 1) / br; var order_ok = true; var expect: u32 = 0; for (map) |nn| { if (nn == dead_mark) continue; if (nn != expect) { order_ok = false; break; }
 expect += 1; } const class = try gpa.alloc(u8, @max(nblocks, 1)); defer gpa.free(class); var copied: usize = 0; var rewritten: usize = 0; var dropped: usize = 0; { var b: usize = 0;
@@ -622,7 +639,7 @@ const r0 = b * br; const r1 = @min(r0 + br, self.nrows); switch (class[b]) { 0 =
 const nn = map[ri]; if (nn != dead_mark) out[nn] = self.data[ci].intAt(ri); } }, } } t.data[ci] = .{ .ints = out }; }, .float => { const old = self.data[ci].floats; const out = try a.alloc(f64, survivors);
 var b: usize = 0; while (b < nblocks) : (b += 1) { const r0 = b * br; const r1 = @min(r0 + br, self.nrows); switch (class[b]) { 0 => @memcpy(out[map[r0]..][0 .. r1 - r0], old[r0..r1]),
 2 => {}, else => { var ri = r0; while (ri < r1) : (ri += 1) { const nn = map[ri]; if (nn != dead_mark) out[nn] = old[ri]; } }, } } t.data[ci] = .{ .floats = out }; }, .str => { const old_s = self.data[ci].strs;
-const offsets = try a.alloc(u32, survivors + 1); var bytes = std.ArrayList(u8).empty; offsets[0] = 0; var b: usize = 0; while (b < nblocks) : (b += 1) { const r0 = b * br; const r1 = @min(r0 + br, self.nrows);
+const offsets = try a.alloc(u64, survivors + 1); var bytes = std.ArrayList(u8).empty; offsets[0] = 0; var b: usize = 0; while (b < nblocks) : (b += 1) { const r0 = b * br; const r1 = @min(r0 + br, self.nrows);
 switch (class[b]) { 0 => { const base: usize = map[r0]; var k: usize = 0; while (k < r1 - r0) : (k += 1) { const txt = old_s.at(r0 + k); offsets[base + k] = @intCast(bytes.items.len);
 try bytes.appendSlice(a, txt); offsets[base + k + 1] = @intCast(bytes.items.len); } }, 2 => {}, else => { var ri = r0; while (ri < r1) : (ri += 1) { const nn = map[ri]; if (nn == dead_mark) continue;
 const txt = old_s.at(ri); offsets[nn] = @intCast(bytes.items.len); try bytes.appendSlice(a, txt); offsets[nn + 1] = @intCast(bytes.items.len); } }, } } if (bytes.items.len != offsets[survivors]) return error.BadRemap;
@@ -714,8 +731,8 @@ fn inflateInto(out: []u8, comp: []const u8) !void {
             if (comp.len + 4 < dict.items.len) {
                 const two: u8 = 2;
                 try appendBytes(out, alloc, &two);
-                try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
-                try appendBytes(out, alloc, &@as(u32, @intCast(comp.len)));
+                try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
+                try appendBytes(out, alloc, &@as(u64, @intCast(comp.len)));
                 try out.appendSlice(alloc, comp);
                 const nblocks0 = (nrows + snapshot_block_rows - 1) / snapshot_block_rows;
                 var bi0: usize = 0;
@@ -769,19 +786,19 @@ fn inflateInto(out: []u8, comp: []const u8) !void {
         if (c2.len + 4 < dict.items.len) {
             const one: u8 = 1;
             try appendBytes(out, alloc, &one);
-            try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
-            try appendBytes(out, alloc, &@as(u32, @intCast(c2.len)));
+            try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
+            try appendBytes(out, alloc, &@as(u64, @intCast(c2.len)));
             try out.appendSlice(alloc, c2);
         } else {
             const zero: u8 = 0;
             try appendBytes(out, alloc, &zero);
-            try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+            try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
             try out.appendSlice(alloc, dict.items);
         }
     } else {
         const zero: u8 = 0;
         try appendBytes(out, alloc, &zero);
-        try appendBytes(out, alloc, &@as(u32, @intCast(dict.items.len)));
+        try appendBytes(out, alloc, &@as(u64, @intCast(dict.items.len)));
         try out.appendSlice(alloc, dict.items);
     }
     const nblocks = (nrows + snapshot_block_rows - 1) / snapshot_block_rows;
@@ -872,7 +889,7 @@ fn buildIntDict(self: *Table, alloc: std.mem.Allocator, ci: usize) !?IntDictPlan
     const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn));
     const width: u8 = if (du == 0) 0 else @intCast(64 - @clz(du));
     if (width == 0) return null;
-    if (width <= 28) {
+    {
         var smap = std.AutoHashMap(i64, void).init(alloc);
         defer smap.deinit();
         const step: usize = @max(n / 4096, 1);
@@ -980,11 +997,11 @@ fn saveIntDictColumn(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList
     return true;
 }
 
-fn encodeColumnBuf(self: *Table, alloc: std.mem.Allocator, ci: usize, out: *std.ArrayList(u8)) !void {
+pub fn encodeColumnBuf(self: *Table, alloc: std.mem.Allocator, ci: usize, out: *std.ArrayList(u8)) !void {
  const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows;
  if (self.cols[ci].kind == .int) { if (try self.saveIntDictColumn(alloc, out, ci, nblocks)) return; }
  try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
-if (self.cols[ci].kind == .str) { const one: u8 = 1; try appendBytes(out, alloc, &one); try self.saveStringColumn(alloc, out, ci); return; } var b: usize = 0; while (b < nblocks) : (b += 1) {
+if (self.cols[ci].kind == .str) { const two: u8 = 2; try appendBytes(out, alloc, &two); try self.saveStringColumn(alloc, out, ci); return; } var b: usize = 0; while (b < nblocks) : (b += 1) {
 const r0 = b * snapshot_block_rows; const r1 = @min(r0 + snapshot_block_rows, self.nrows); const rows = r1 - r0; var mn: i64 = 0; var mx: i64 = 0; var data = std.ArrayList(u8).empty; defer data.deinit(alloc);
 var enc: u8 = 0; switch (self.data[ci]) { .ints, .ints8, .ints16, .ints32 => { mn = self.data[ci].intAt(r0); mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
 mx = @max(mx, v); } const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn)); const w: u8 = if (du == 0) 0 else @intCast(64 - @clz(du)); if (w <= 32) { enc = if (w == 0) 64 else w;
@@ -1058,7 +1075,7 @@ fn encodeIntBlockInto(t: *Table, ci: usize, r0: usize, r1: usize, alloc: std.mem
     try out.appendSlice(alloc, data.items);
 }
 
-fn encodeStrIdBlockInto(ids: []const u32, w: u8, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+pub fn encodeStrIdBlockInto(ids: []const u32, w: u8, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     var bits = std.ArrayList(u8).empty;
     defer bits.deinit(alloc);
     if (w > 0) {
@@ -1135,11 +1152,15 @@ fn compressBlockBest(alloc: std.mem.Allocator, data: []const u8) !CompBest {
     return best;
 }
 
+fn readDictLen(rd: anytype, bytes: []const u8, pos: *usize, wide: bool) !usize {
+    return if (wide) @intCast(try rd.u64at(bytes, pos)) else @intCast(try rd.u32at(bytes, pos));
+}
+
 fn tryWriteDict(alloc: std.mem.Allocator, out: *std.ArrayList(u8), dict: []const u8) !void {
     if (std.c.getenv("ZHDB_NO_DICTCOMP") != null) {
         const zero: u8 = 0;
         try appendBytes(out, alloc, &zero);
-        try appendBytes(out, alloc, &@as(u32, @intCast(dict.len)));
+        try appendBytes(out, alloc, &@as(u64, @intCast(dict.len)));
         try out.appendSlice(alloc, dict);
         return;
     }
@@ -1165,14 +1186,14 @@ fn tryWriteDict(alloc: std.mem.Allocator, out: *std.ArrayList(u8), dict: []const
     }
     if (best) |b| {
         try appendBytes(out, alloc, &best_tag);
-        try appendBytes(out, alloc, &@as(u32, @intCast(dict.len)));
-        try appendBytes(out, alloc, &@as(u32, @intCast(b.len)));
+        try appendBytes(out, alloc, &@as(u64, @intCast(dict.len)));
+        try appendBytes(out, alloc, &@as(u64, @intCast(b.len)));
         try out.appendSlice(alloc, b);
         return;
     }
     const zero: u8 = 0;
     try appendBytes(out, alloc, &zero);
-    try appendBytes(out, alloc, &@as(u32, @intCast(dict.len)));
+    try appendBytes(out, alloc, &@as(u64, @intCast(dict.len)));
     try out.appendSlice(alloc, dict);
 }
 
@@ -1343,7 +1364,7 @@ pub fn saveToFile(self: *Table, io: std.Io, file: std.Io.File, alloc: std.mem.Al
 
 pub fn saveParallel(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), costs: ?WbCosts, threads: usize) !void {
 
-try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 9)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
+try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 11)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
 for (self.cols, 0..) |c, ci| { try appendBytes(out, alloc, &@as(u16, @intCast(c.name.len))); try out.appendSlice(alloc, c.name); const k: u8 = switch (c.kind) { .int => 0, .float => 1,
 .str => 2, }; try appendBytes(out, alloc, &k); const has_nulls: u8 = if (ci_has_nulls(self, ci)) 1 else 0; try appendBytes(out, alloc, &has_nulls); } for (0..self.cols.len) |ci| {
 if (!ci_has_nulls(self, ci)) continue; const words = (self.nrows + 7) / 8; const buf = try alloc.alloc(u8, words); defer alloc.free(buf); const flags = self.valid[ci].?; @memcpy(buf, flags[0..words]);
@@ -1478,12 +1499,12 @@ fn prepareSaveRowOrder(self: *Table, alloc: std.mem.Allocator) !void {
 pub fn saveWithCosts(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8), costs: ?WbCosts) !void {
 try self.prepareSaveRowOrder(alloc);
 if (std.c.getenv("ZHDB_SAVE_PAR") != null) { const n = std.fmt.parseInt(usize, std.mem.span(std.c.getenv("ZHDB_SAVE_PAR").?), 10) catch 8; return self.saveParallel(alloc, out, costs, n); }
-try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 9)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
+try out.appendSlice(alloc, "ZDB1"); try appendBytes(out, alloc, &@as(u32, 11)); try appendBytes(out, alloc, &@as(u64, @intCast(self.nrows))); try appendBytes(out, alloc, &@as(u32, @intCast(self.cols.len)));
 for (self.cols, 0..) |c, ci| { try appendBytes(out, alloc, &@as(u16, @intCast(c.name.len))); try out.appendSlice(alloc, c.name); const k: u8 = switch (c.kind) { .int => 0, .float => 1,
 .str => 2, }; try appendBytes(out, alloc, &k); const has_nulls: u8 = if (ci_has_nulls(self, ci)) 1 else 0; try appendBytes(out, alloc, &has_nulls); } for (0..self.cols.len) |ci| {
 if (!ci_has_nulls(self, ci)) continue; const words = (self.nrows + 7) / 8; const buf = try alloc.alloc(u8, words); defer alloc.free(buf); const flags = self.valid[ci].?; @memcpy(buf, flags[0..words]);
 try out.appendSlice(alloc, buf); } var ci: usize = 0; while (ci < self.cols.len) : (ci += 1) { const nblocks = (self.nrows + snapshot_block_rows - 1) / snapshot_block_rows; if (self.cols[ci].kind == .int) { if (try self.saveIntDictColumn(alloc, out, ci, nblocks)) continue; } try appendBytes(out, alloc, &@as(u32, @intCast(nblocks)));
-if (self.cols[ci].kind == .str) { const one: u8 = 1; try appendBytes(out, alloc, &one); try self.saveStringColumn(alloc, out, ci); continue; } var b: usize = 0; while (b < nblocks) : (b += 1) {
+if (self.cols[ci].kind == .str) { const two: u8 = 2; try appendBytes(out, alloc, &two); try self.saveStringColumn(alloc, out, ci); continue; } var b: usize = 0; while (b < nblocks) : (b += 1) {
 const r0 = b * snapshot_block_rows; const r1 = @min(r0 + snapshot_block_rows, self.nrows); const rows = r1 - r0; var mn: i64 = 0; var mx: i64 = 0; var data = std.ArrayList(u8).empty; defer data.deinit(alloc);
 var enc: u8 = 0; switch (self.data[ci]) { .ints, .ints8, .ints16, .ints32 => { mn = self.data[ci].intAt(r0); mx = mn; for (r0..r1) |ri2| { const v = self.data[ci].intAt(ri2); mn = @min(mn, v);
 mx = @max(mx, v); } const du: u64 = @as(u64, @bitCast(mx)) -% @as(u64, @bitCast(mn)); const w: u8 = if (du == 0) 0 else @intCast(64 - @clz(du)); if (w <= 32) { enc = if (w == 0) 64 else w;
@@ -1533,8 +1554,8 @@ var pos: usize = 0; if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ZDB1")) 
 pos = 4; const rd = struct { fn u32at(b: []const u8, p: *usize) !u32 { if (p.* + 4 > b.len) return error.BadSnapshot; const v = std.mem.readInt(u32, b[p.*..][0..4], .little); p.* += 4;
 return v; } fn u64at(b: []const u8, p: *usize) !u64 { if (p.* + 8 > b.len) return error.BadSnapshot; const v = std.mem.readInt(u64, b[p.*..][0..8], .little); p.* += 8; return v; }
 }; const version = try rd.u32at(bytes, &pos); const nrows: usize = @intCast(try rd.u64at(bytes, &pos)); const ncols: usize = @intCast(try rd.u32at(bytes, &pos)); const t = try gpa.create(Table); errdefer gpa.destroy(t);
-t.* = .{ .nrows = nrows, .cols = &.{}, .data = &.{}, .enc = &.{}, .stats = &.{}, .arena = ChunkArena.init(gpa), .heap = gpa, .page_drop_ctx = page_ctx, .page_drop_fn = page_fn, }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, ncols);
-t.data = try a.alloc(Data, ncols); t.enc = try a.alloc(?Encoding, ncols); t.stats = try a.alloc(?[]BlockStat, ncols); @memset(t.enc, null); @memset(t.stats, null); t.dict_ndv = try a.alloc(u32, ncols); @memset(t.dict_ndv, 0); var has_nulls = try a.alloc(bool, ncols); @memset(has_nulls, false);
+t.* = .{ .nrows = nrows, .projected = keep != null, .cols = &.{}, .data = &.{}, .enc = &.{}, .stats = &.{}, .arena = ChunkArena.init(gpa), .heap = gpa, .page_drop_ctx = page_ctx, .page_drop_fn = page_fn, }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, ncols);
+t.data = try a.alloc(Data, ncols); for (t.data) |*d| d.* = .{ .ints = &.{} }; t.enc = try a.alloc(?Encoding, ncols); t.stats = try a.alloc(?[]BlockStat, ncols); @memset(t.enc, null); @memset(t.stats, null); t.dict_ndv = try a.alloc(u32, ncols); @memset(t.dict_ndv, 0); var has_nulls = try a.alloc(bool, ncols); @memset(has_nulls, false);
 t.valid = try a.alloc(?[]u8, ncols); @memset(t.valid, null); for (0..ncols) |ci| { if (pos + 2 > bytes.len) return error.BadSnapshot; const nlen = std.mem.readInt(u16, bytes[pos..][0..2], .little); pos += 2;
 if (pos + nlen + 1 > bytes.len) return error.BadSnapshot; const name = try a.dupe(u8, bytes[pos .. pos + nlen]); pos += nlen; const k = bytes[pos]; pos += 1; t.cols[ci] = .{ .name = name, .kind = switch (k) {
 0 => .int, 1 => .float, else => .str, } }; if (version >= 2) { if (pos >= bytes.len) return error.BadSnapshot; has_nulls[ci] = bytes[pos] != 0; pos += 1; } } for (0..ncols) |ci| {
@@ -1543,6 +1564,7 @@ t.valid[ci] = flags; } col_loop: for (0..ncols) |ci| {
     defer dropper.to(pos);
     defer if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("  [meml] col{d} {s} rss={d}\n", .{ ci, t.cols[ci].name, rssMb() });
     t.releaseSpillMaps();
+    if (std.c.getenv("ZHDB_KEEP_DEBUG") != null) std.debug.print("[col] ci={d} kind={d} keep={d} pos={d}\n", .{ ci, @intFromEnum(t.cols[ci].kind), if (keep) |kp| @intFromBool(kp[ci]) else @as(u8, 1), pos });
     const nblocks_word = try rd.u32at(bytes, &pos); const int_dict_mode = (nblocks_word & 0x8000_0000) != 0; const nblocks: usize = @intCast(nblocks_word & 0x7FFFFFFF); switch (t.cols[ci].kind) { .int => {
     if (keep) |kp| {
         if (!kp[ci]) {
@@ -1767,6 +1789,7 @@ pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => {
     if (keep) |kp| {
         if (!kp[ci]) {
         var sp = pos;
+        if (std.c.getenv("ZHDB_KEEP_DEBUG") != null) std.debug.print("[keep-str] ci={d} ver={d} nb={d} start={d}\n", .{ ci, version, nblocks, pos });
         var mode2: u8 = 0;
         if (version >= 9) {
             if (sp >= bytes.len) return error.BadSnapshot;
@@ -1785,16 +1808,36 @@ pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => {
                 if (sp + cl > bytes.len) return error.BadSnapshot;
                 sp += cl;
             }
-        } else if (mode2 == 1) {
+            if (version >= 11) {
+                // v11 string columns carry per-block id payloads after the
+                // chunked dictionary; skip them too or the next column
+                // header is read from the middle of this column.
+                for (0..nblocks) |_| {
+                    _ = try rd.u32at(bytes, &sp);
+                    _ = try rd.u64at(bytes, &sp);
+                    _ = try rd.u64at(bytes, &sp);
+                    if (sp + 2 > bytes.len) return error.BadSnapshot;
+                    sp += 2; // id width + bits compression
+                    const bl: usize = @intCast(try rd.u32at(bytes, &sp));
+                    if (sp + bl > bytes.len) return error.BadSnapshot;
+                    sp += bl;
+                }
+            }
+        } else if (mode2 == 1 or (mode2 == 2 and version >= 11)) {
             _ = try rd.u32at(bytes, &sp);
             if (sp >= bytes.len) return error.BadSnapshot;
             const dc = bytes[sp];
             sp += 1;
-            const ul: usize = @intCast(try rd.u32at(bytes, &sp));
-            var dl = ul;
-            if (dc != 0) dl = @intCast(try rd.u32at(bytes, &sp));
-            if (sp + dl > bytes.len) return error.BadSnapshot;
-            sp += dl;
+            const wide = mode2 == 2 and version >= 11;
+            const ul: usize = try readDictLen(rd, bytes, &sp, wide);
+            if (dc == 0) {
+                if (sp + ul > bytes.len) return error.BadSnapshot;
+                sp += ul;
+            } else {
+                const cl: usize = try readDictLen(rd, bytes, &sp, wide);
+                if (sp + cl > bytes.len) return error.BadSnapshot;
+                sp += cl;
+            }
             for (0..nblocks) |_| {
                 _ = try rd.u32at(bytes, &sp);
                 if (sp + 2 > bytes.len) return error.BadSnapshot;
@@ -1817,6 +1860,7 @@ pos += dlen; r += rows; } t.data[ci] = .{ .floats = arr }; }, .str => {
                 sp += bl;
             }
         }
+        if (std.c.getenv("ZHDB_KEEP_DEBUG") != null) std.debug.print("[keep-str] ci={d} end={d}\n", .{ ci, sp });
         pos = sp;
         t.data[ci] = .{ .strs = .{ .offsets = &.{}, .bytes = &.{} } };
         t.stats[ci] = null;
@@ -1829,7 +1873,7 @@ var mode: u8 = 0; if (version >= 9) { if (pos >= bytes.len) return error.BadSnap
 } if (mode == 1 and version >= 10) {
     const ndv: usize = @intCast(try rd.u32at(bytes, &pos));
     const nchunks: usize = @intCast(try rd.u32at(bytes, &pos));
-    const offsets = try a.alloc(u32, ndv + 1);
+    const offsets = try a.alloc(u64, ndv + 1);
     var dict_bytes = std.ArrayList(u8).empty;
     var prev = std.ArrayList(u8).empty;
     defer prev.deinit(gpa);
@@ -1917,13 +1961,14 @@ if (ids_dec.items.len < ul) try ids_dec.resize(tmp_alloc, ul); if (comp == 1) { 
 for (ids[r .. r + rows]) |*v| { var d: u64 = 0; var got: u32 = 0; while (got < w) { if (bitpos / 8 >= dec.len) return error.BadSnapshot; const byte = dec[bitpos / 8]; const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8));
 const take = @min(w - got, avail); const chunk: u64 = (byte >> @intCast(bitpos % 8)) & (@as(u64, 1) << @intCast(take)) - 1; d |= chunk << @intCast(got); got += take; bitpos += take;
 } if (d >= ndv) return error.BadSnapshot; v.* = @intCast(d); } } r += rows; } if (r != nrows) return error.BadSnapshot; { const dbcopy = try a.alloc(u8, dict_bytes.items.len); @memcpy(dbcopy, dict_bytes.items); dict_bytes.deinit(tmp_alloc); t.data[ci] = .{ .strs = .{ .offsets = offsets, .bytes = dbcopy, .dict_ids = ids } }; }
-} else if (mode == 1) {
-const ndv: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos >= bytes.len) return error.BadSnapshot; const dcomp = bytes[pos]; pos += 1; const ulen: usize = @intCast(try rd.u32at(bytes, &pos));
-const offsets = try a.alloc(u32, ndv + 1);
+} else if (mode == 1 or mode == 2) {
+const wide = mode == 2 and version >= 11;
+const ndv: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos >= bytes.len) return error.BadSnapshot; const dcomp = bytes[pos]; pos += 1; const ulen: usize = try readDictLen(rd, bytes, &pos, wide);
+const offsets = try a.alloc(u64, ndv + 1);
 var dict_bytes = std.ArrayList(u8).empty;
 var dict_in_arena = false;
 if (dcomp == 3) {
-    const clen: usize = @intCast(try rd.u32at(bytes, &pos));
+    const clen: usize = try readDictLen(rd, bytes, &pos, wide);
     if (pos + clen > bytes.len) return error.BadSnapshot;
     const dsrc = bytes[pos .. pos + clen];
     pos += clen;
@@ -1962,8 +2007,8 @@ if (dcomp == 3) {
         offsets[ndv] = @intCast(total);
     }
 } else {
-    var coded: []const u8 = undefined; var owned_dict: ?[]u8 = null; if (dcomp == 1) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
-    owned_dict = try inflateAlloc(tmp_alloc, bytes[pos .. pos + clen], ulen); coded = owned_dict.?; pos += clen; } else if (dcomp == 2) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
+    var coded: []const u8 = undefined; var owned_dict: ?[]u8 = null; if (dcomp == 1) { const clen: usize = try readDictLen(rd, bytes, &pos, wide); if (pos + clen > bytes.len) return error.BadSnapshot;
+    owned_dict = try inflateAlloc(tmp_alloc, bytes[pos .. pos + clen], ulen); coded = owned_dict.?; pos += clen; } else if (dcomp == 2) { const clen: usize = try readDictLen(rd, bytes, &pos, wide); if (pos + clen > bytes.len) return error.BadSnapshot;
     owned_dict = try tmp_alloc.alloc(u8, ulen); if (lz4.decompress(owned_dict.?, bytes[pos .. pos + clen])) |_| { coded = owned_dict.?; } else |_| { tmp_alloc.free(owned_dict.?); owned_dict = null; coded = &.{}; }
     pos += clen; } else { if (pos + ulen > bytes.len) return error.BadSnapshot; coded = bytes[pos .. pos + ulen]; pos += ulen;
     } defer if (owned_dict) |od| tmp_alloc.free(od); try dict_bytes.ensureTotalCapacity(tmp_alloc, coded.len); var prev = std.ArrayList(u8).empty; defer prev.deinit(tmp_alloc); var dp: usize = 0; for (0..ndv) |g| { const plen = try readVarintLen(coded, &dp); const slen = try readVarintLen(coded, &dp); if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
@@ -1976,7 +2021,7 @@ if (ids_dec.items.len < ul) try ids_dec.resize(tmp_alloc, ul); if (comp == 1) { 
 for (ids[r .. r + rows]) |*v| { var d: u64 = 0; var got: u32 = 0; while (got < w) { if (bitpos / 8 >= dec.len) return error.BadSnapshot; const byte = dec[bitpos / 8]; const avail: u32 = 8 - @as(u32, @intCast(bitpos % 8));
 const take = @min(w - got, avail); const chunk: u64 = (byte >> @intCast(bitpos % 8)) & (@as(u64, 1) << @intCast(take)) - 1; d |= chunk << @intCast(got); got += take; bitpos += take;
 } if (d >= ndv) return error.BadSnapshot; v.* = @intCast(d); } } r += rows; } if (r != nrows) return error.BadSnapshot; { const dblen = dict_bytes.items.len; const dbptr: []u8 = if (spill_map) |m| m else if (dict_in_arena) dict_bytes.items else blk: { const c = try a.alloc(u8, dblen); @memcpy(c, dict_bytes.items); dict_bytes.deinit(tmp_alloc); break :blk c; }; t.data[ci] = .{ .strs = .{ .offsets = offsets, .bytes = dbptr, .dict_ids = ids, .spill_map = spill_map } }; }
-} else { const offsets = try a.alloc(u32, nrows + 1); var blob = std.ArrayList(u8).empty; var dec = std.ArrayList(u8).empty; defer dec.deinit(tmp_alloc); var r: usize = 0; for (0..nblocks) |_| {
+} else { const offsets = try a.alloc(u64, nrows + 1); var blob = std.ArrayList(u8).empty; var dec = std.ArrayList(u8).empty; defer dec.deinit(tmp_alloc); var r: usize = 0; for (0..nblocks) |_| {
 const rows: usize = @intCast(try rd.u32at(bytes, &pos)); _ = try rd.u64at(bytes, &pos); _ = try rd.u64at(bytes, &pos); var blk_enc: u8 = 0; if (version >= 3) { if (pos >= bytes.len) return error.BadSnapshot;
 blk_enc = bytes[pos]; pos += 1; } const dlen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + dlen > bytes.len) return error.BadSnapshot; const raw = bytes[pos .. pos + dlen]; pos += dlen;
 const blk: []const u8 = if (blk_enc == 200) blk: { if (raw.len < 4) return error.BadSnapshot; const ulen: usize = @intCast(std.mem.readInt(u32, raw[0..4], .little)); if (dec.items.len < ulen) try dec.resize(tmp_alloc, ulen);
@@ -2192,6 +2237,7 @@ fn orderIsCount(sel: *const sql.Select, e: *sql.Expr) bool {
 
 fn precomputeNearUnique(self: *Table) void {
     if (self.nrows <= 20_000_000) return;
+    if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) return;
     for (self.cols, 0..) |c, ci| {
         if (c.kind != .int) continue;
         if (self.dataLen(ci) < self.nrows) continue;
@@ -2523,7 +2569,7 @@ fn uniqueGroupSelect(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) ?*sq
     return out;
 }
 
-pub fn tryRunScratch(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, s: *Scratch) !?QueryResult { if (sel.from == null or sel.from.? != .table) return null;
+pub fn tryRunScratch(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, s: *Scratch) !?QueryResult { if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) t.like_cache_valid = false; if (sel.from == null or sel.from.? != .table) return null;
 if (t.has_bool or t.has_int2) return null; if (sel.alias_cols.len > 0) return null; if (sel.union_all != null) return null; for (sel.items) |it| { if (it.expr.* == .star) continue;
 if (!supportedExpr(it.expr) or !columnsResolve(t, it.expr)) return null; } if (sel.where) |w| if (!columnsResolve(t, w)) return null; if (sel.where) |w| { if (hasInSubquery(w) and !semiShapeOk(w)) return null;
 } if (sel.having) |h| if (!columnsResolve(t, h)) return null; for (sel.group_by) |g| if (!columnsResolve(t, g)) return null; if (sel.where) |w| if (!supportedExpr(w)) return null;
@@ -4180,6 +4226,7 @@ vals[si] = .{ .float = @as(f64, @floatFromInt(jt)) / @as(f64, @floatFromInt(n)) 
 const n = a.n; const delta: i128 = @as(i128, spec.offset) * n; if (spec.kind == .sum) { if (a.has_float) { vals[si] = .{ .float = a.fsum + @as(f64, @floatFromInt(delta)) }; } else if (a.isum + delta > std.math.maxInt(i64)) {
 vals[si] = .{ .float = @floatFromInt(a.isum + delta) }; } else { vals[si] = .{ .int = @intCast(a.isum + delta) }; } } else { const s: f64 = if (a.has_float) a.fsum else @floatFromInt(a.isum);
 vals[si] = .{ .float = (s + @as(f64, @floatFromInt(delta))) / @as(f64, @floatFromInt(n)) }; } } else { vals[si] = finalize(&total[ui], spec); } } return vals; } pub fn tryCounterLenAgg(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) !?QueryResult {
+    if (std.c.getenv("ZHDB_NO_QUERY_CACHE") != null) return null;
     if (sel.group_by.len != 1 or sel.items.len != 3 or sel.join != null or sel.union_all != null) return null;
     const gci = colIndex(t, sel.group_by[0]) orelse return null;
     if (gci >= t.data.len or !t.data[gci].isInt()) return null;
@@ -5951,8 +5998,8 @@ const cols = try alloc.alloc(Column, ncols + 1); @memcpy(cols[0..ncols], t.cols)
 const enc = try alloc.alloc(?Encoding, ncols + 1); @memcpy(enc[0..ncols], t.enc); enc[ncols] = null; const valid = try alloc.alloc(?[]u8, ncols + 1); @memcpy(valid[0..ncols], t.valid);
 valid[ncols] = null; const keyidx = try alloc.alloc(?*KeyIndex, ncols + 1); @memset(keyidx, null); const stats = try alloc.alloc(?[]BlockStat, ncols + 1); @memset(stats, null); var keep: ?[]u64 = null;
 if (selection.list) |list| { if (list.len < n) { const bits = try alloc.alloc(u64, (n + 63) / 64); @memset(bits, 0); for (list) |r| bits[r >> 6] |= @as(u64, 1) << @intCast(r & 63); keep = bits;
-} } const offs = try alloc.alloc(u32, n + 1); @memset(offs, 0); var bytes = std.ArrayList(u8).empty; try bytes.ensureTotalCapacity(alloc, n * 16 + 1024); var blen: u32 = 0; if (caseColLit(t, expr)) |shape| {
-if (t.enc[shape.col]) |be| { const sd = t.data[shape.col].strs; const map_ids = try alloc.alloc(i32, be.first.len); @memset(map_ids, -1); var hoffs = std.ArrayList(u32).empty; try hoffs.append(alloc, 0);
+} } const offs = try alloc.alloc(u64, n + 1); @memset(offs, 0); var bytes = std.ArrayList(u8).empty; try bytes.ensureTotalCapacity(alloc, n * 16 + 1024); var blen: u64 = 0; if (caseColLit(t, expr)) |shape| {
+if (t.enc[shape.col]) |be| { const sd = t.data[shape.col].strs; const map_ids = try alloc.alloc(i32, be.first.len); @memset(map_ids, -1); var hoffs = std.ArrayList(u64).empty; try hoffs.append(alloc, 0);
 var hbytes = std.ArrayList(u8).empty; try hbytes.appendSlice(alloc, shape.lit); try hoffs.append(alloc, @intCast(hbytes.items.len)); var hfirst = std.ArrayList(u32).empty; try hfirst.append(alloc, std.math.maxInt(u32));
 const ids = try alloc.alloc(u32, n); @memset(ids, 0); const nsel = selection.len(); var si: usize = 0; while (si < nsel) : (si += 1) { const ri = selection.at(si); const cv = evalScalar(t, shape.cond, ri);
 const truth = switch (cv) { .null => false, .int => |x| x != 0, .float => |x| x != 0, .str => |x| x.len != 0, .boolean => |b| b, }; if (!truth) { if (hfirst.items[0] == std.math.maxInt(u32)) hfirst.items[0] = @intCast(ri);
@@ -5962,7 +6009,7 @@ continue; } const bid = be.ids[ri]; var mid = map_ids[bid]; if (mid < 0) { if (s
 counts[ids[ri]] += 1; } } else { for (ids) |id| { counts[id] += 1; } } for (hfirst.items) |*f| { if (f.* == std.math.maxInt(u32)) f.* = 0; } data[ncols] = .{ .strs = .{ .offsets = hoffs.items, .bytes = hbytes.items } };
 enc[ncols] = .{ .ids = ids, .first = hfirst.items, .counts = counts }; t2.cols = cols; t2.data = data; t2.enc = enc; t2.valid = valid; t2.keyidx = keyidx; t2.stats = stats; try rankStrDict(t2, alloc, ncols); prof("materialize-dict");
 return t2; } } const host_src = hostExprCol(t, expr); if (host_src) |src| { if (t.enc[src]) |be| { const sd = t.data[src].strs; var map = std.StringHashMap(u32).init(t.heap); defer map.deinit();
-const host_of_src = try alloc.alloc(u32, be.first.len); var hoffs = std.ArrayList(u32).empty; try hoffs.append(alloc, 0); var hbytes = std.ArrayList(u8).empty; try hbytes.ensureTotalCapacity(alloc, be.first.len * 16 + 1024);
+const host_of_src = try alloc.alloc(u32, be.first.len); var hoffs = std.ArrayList(u64).empty; try hoffs.append(alloc, 0); var hbytes = std.ArrayList(u8).empty; try hbytes.ensureTotalCapacity(alloc, be.first.len * 16 + 1024);
 for (be.first, 0..) |row, k| { const u = sd.at(row); const hs = hostOfUrl(u) orelse u; const gop = try map.getOrPut(hs); if (!gop.found_existing) { gop.value_ptr.* = @intCast(hoffs.items.len - 1);
 try hbytes.appendSlice(alloc, hs); try hoffs.append(alloc, @intCast(hbytes.items.len)); } host_of_src[k] = gop.value_ptr.*; } const nh = hoffs.items.len - 1; const ids = try alloc.alloc(u32, n);
 const bidi = be.ids; for (0..n) |ri| ids[ri] = host_of_src[bidi[ri]]; const counts = try alloc.alloc(u32, nh); @memset(counts, 0); const firsts = try alloc.alloc(u32, nh); @memset(firsts, std.math.maxInt(u32));

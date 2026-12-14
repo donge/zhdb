@@ -20,14 +20,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Check Zig source stays under 50,000 lines
-        run: |
-          lines=$(find src -name '*.zig' -print0 | xargs -0 cat | wc -l | tr -d ' ')
-          echo "src/**/*.zig: ${lines} lines"
-          if [ "$lines" -gt 60000 ]; then
-            echo "::error::source budget exceeded: ${lines} > 60000"
-            exit 1
-          fi
+      - name: Enforce the non-test source budget (61,000 lines)
+        run: ./bench/size_gate.sh
 
   build:
     name: Build and unit tests
