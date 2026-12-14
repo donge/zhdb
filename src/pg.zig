@@ -1328,6 +1328,14 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             return;
         }
         if (server.groups) |source| {
+            if (source.fastCountLike(a, stmt) catch null) |cnt| {
+                var val = [_]Value{.{ .int = @intCast(cnt) }};
+                var row = [_][]Value{val[0..]};
+                const cols = [_][]const u8{"count"};
+                const res = engine_mod.Result{ .columns = &cols, .rows = &row };
+                try sendResult(alloc, writer, res, stmt, t, binary, null);
+                continue;
+            }
             var local = engine_mod.Engine.init(std.heap.smp_allocator);
             local.io = io;
             defer local.deinit();

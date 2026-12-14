@@ -37,7 +37,10 @@ comparisons can skip groups. Limited star queries with a single non-null
 integer sort key and optional simple LIKE can probe each group for the top
 candidates before fetching full rows. A shared cache retains decoded
 full-range text columns up to `ZHDB_RG_CACHE_MB` MiB of payload (default
-512, zero disables it). It admits columns that fit and does not evict them.
+1024, zero disables it). It admits columns that fit and does not evict them.
+`COUNT(*)` with a case-sensitive `LIKE` predicate evaluates the pattern on
+each group's local dictionary and counts matching codes without building the
+global dictionary.
 Partial projections and numeric data are released after the statement.
 Memory use still depends on projected columns, concurrency and dictionary size. Decoded dictionaries use 32-bit
 offsets. ZRG1 serves read-only SELECTs on `hits` and does not support

@@ -39,6 +39,8 @@ SELECT count(*) FROM hits WHERE id > 200000;
         '131074\tend\t50000\t0.5', '0']
     # Damage the first column of group 1. Projection and group pruning
     # should still work, while reading that block must fail.
+    Path('q').write_text("SELECT count(*) FROM hits WHERE label LIKE '%end%';")
+    assert run('bench', '--db=db', 'q') == ['2']
     data = bytearray(Path('db').read_bytes())
     pos = 14
     for _ in table.schema:

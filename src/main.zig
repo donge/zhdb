@@ -5459,10 +5459,20 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
             var parser = sql.Parser.init(a, q) catch continue;
             const stmt = parser.parseStatement() catch continue;
             var local: engine_mod.Engine = undefined;
-            defer if (groups != null) local.deinit();
+            var local_ok = false;
+            defer if (local_ok) local.deinit();
             if (groups) |source| {
+                if (try source.fastCountLike(a, stmt)) |cnt| {
+                    const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
+                    const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
+                    if (ms < best) best = ms;
+                    rows = 1;
+                    std.debug.print("   -> {d}\n", .{cnt});
+                    break;
+                }
                 local = engine_mod.Engine.init(gpa);
                 local.io = io;
+                local_ok = true;
                 try source.prepare(&local, a, parser.toks, stmt);
             }
             const active = if (groups != null) &local else engine;

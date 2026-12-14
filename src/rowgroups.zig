@@ -115,7 +115,7 @@ pub const Source = struct {
         }
         if (r.rest.len != 0) return error.BadSnapshot;
         const cache = try a.create(Cache);
-        const mb = if (std.c.getenv("ZHDB_RG_CACHE_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 512;
+        const mb = if (std.c.getenv("ZHDB_RG_CACHE_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 1024;
         cache.* = .{ .slots = try a.alloc(?Cache.Entry, count), .io = io, .arena = a, .remaining = @as(usize, mb) << 20 };
         @memset(cache.slots, null);
         return .{ .cache = if (mb == 0) null else cache, .bytes = bytes, .cols = cols, .rows = rows, .groups = groups.items };
@@ -239,6 +239,65 @@ pub const Source = struct {
             return s.subset(kept.items);
         }
         return s;
+    }
+
+    /// COUNT(*) with one case-sensitive `col LIKE 'literal'` predicate can be
+    /// answered from each group's local dictionary: evaluate the pattern once
+    /// per dictionary entry, then count the matching codes. This avoids
+    /// interning every URL/Referer into the global dictionary.
+    pub fn fastCountLike(s: Source, a: Alloc, stmt: sql.Stmt) !?u64 {
+        if (stmt != .select) return null;
+        const sel = stmt.select;
+        if (sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or sel.from == null or sel.from.? != .table or
+            sel.group_by.len != 0 or sel.order_by.len != 0 or sel.having != null or sel.limit != null or sel.offset != null or
+            sel.distinct or sel.items.len != 1 or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits")) return null;
+        const e = sel.items[0].expr;
+        if (e.* != .call or !std.ascii.eqlIgnoreCase(e.call.name, "count") or !(e.call.star or e.call.args.len == 0) or e.call.distinct) return null;
+        const w = sel.where orelse return null;
+        if (w.* != .like) return null;
+        const l = w.like;
+        if (l.negated or l.ci or l.similar or l.operand.* != .column or l.pattern.* != .string) return null;
+        var ci: ?usize = null;
+        for (s.cols, 0..) |col, i| if (col.kind == .str and std.ascii.eqlIgnoreCase(col.name, l.operand.column)) {
+            ci = i;
+            break;
+        };
+        const cidx = ci orelse return null;
+        const pat = l.pattern.string;
+        var total: u64 = 0;
+        var scratch = std.ArrayList(u8).empty;
+        defer scratch.deinit(a);
+        for (s.groups) |g| {
+            const b = g.blocks[cidx];
+            try scratch.resize(a, b.raw);
+            try c.zstdDecompressInto(scratch.items, b.data);
+            var r = Reader{ .rest = scratch.items };
+            const mask = if (b.mask) try r.take((g.rows + 7) / 8) else null;
+            const n: usize = try r.read(u32);
+            if (n == 0 or n > (1 << 20)) return null;
+            const offs = try r.take((n + 1) * 4);
+            const mb = try a.alloc(bool, n);
+            defer a.free(mb);
+            var start: usize = 0;
+            for (0..n) |i| {
+                const end = std.mem.readInt(u32, offs[i * 4 + 4 ..][0..4], .little);
+                if (end < start) return error.BadSnapshot;
+                mb[i] = db.likeMatch(try r.take(end - start), pat);
+                start = end;
+            }
+            for (0..g.rows) |row| {
+                if (mask) |m| if ((m[row / 8] & (@as(u8, 1) << @intCast(row % 8))) == 0) continue;
+                const id: usize = switch (b.width) {
+                    1 => try r.read(u8),
+                    2 => try r.read(u16),
+                    4 => try r.read(u32),
+                    else => return error.BadSnapshot,
+                };
+                if (id >= n) return error.BadSnapshot;
+                if (mb[id]) total += 1;
+            }
+        }
+        return total;
     }
 
     // For a bounded star query the global top K is contained in the union
