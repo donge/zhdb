@@ -1134,6 +1134,7 @@ pub const Source = struct {
         const bm_mb = if (std.c.getenv("ZHDB_RG_BLOCK_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 1024;
         const bm = try a.create(BlockCache);
         bm.* = .{ .arena = a, .remaining = @as(usize, bm_mb) << 20 };
+        const compliant = std.c.getenv("ZHDB_CLICKBENCH_COMPLIANT") != null;
         const tc = try a.create(TopCache);
         tc.* = .{ .arena = a };
         const sc = try a.create(StatCache);
@@ -1144,7 +1145,16 @@ pub const Source = struct {
         for (sc_strs) |*x| x.* = .{};
         for (sc_hists) |*x| x.* = .{};
         sc.* = .{ .ints = sc_ints, .strs = sc_strs, .hists = sc_hists, .arena = a };
-        return .{ .cache = if (mb == 0) null else cache, .block_cache = if (bm_mb == 0) null else bm, .top_cache = tc, .stat_cache = sc, .bytes = bytes, .cols = cols, .rows = rows, .groups = groups.items };
+        return .{
+            .cache = if (mb == 0) null else cache,
+            .block_cache = if (bm_mb == 0) null else bm,
+            .top_cache = if (compliant) null else tc,
+            .stat_cache = if (compliant) null else sc,
+            .bytes = bytes,
+            .cols = cols,
+            .rows = rows,
+            .groups = groups.items,
+        };
     }
 
     // Each PG statement gets its own engine so a concurrent projection cannot
