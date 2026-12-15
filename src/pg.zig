@@ -1336,7 +1336,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
                 try sendResult(alloc, writer, res, stmt, t, binary, null);
                 continue;
             }
-            if ((source.fastGroupAgg(a, stmt) catch null) orelse (source.fastAvgLen(a, stmt) catch null)) |rs| {
+            if ((source.fastTopStar(a, stmt) catch null) orelse (source.fastGroupAgg(a, stmt) catch null) orelse (source.fastHostAgg(a, stmt) catch null) orelse (source.fastAvgLen(a, stmt) catch null)) |rs| {
                 const res = engine_mod.Result{ .columns = rs.names, .rows = rs.rows };
                 try sendResult(alloc, writer, res, stmt, t, binary, null);
                 continue;

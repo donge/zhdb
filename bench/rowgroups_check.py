@@ -70,6 +70,10 @@ SELECT count(*) FROM hits WHERE id > 200000;
     Path('q').write_text("""SELECT phrase, MIN(url), COUNT(*) AS c FROM hits WHERE url LIKE '%google%' AND phrase <> '' GROUP BY phrase ORDER BY c DESC LIMIT 10;""")
     assert sorted(run('bench', '--db=grp', 'q')) == [
         'a\thttps://google.com/1\t2', 'b\thttps://google.com/0\t1']
+    Path('q').write_text(r"""SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 0 ORDER BY l DESC LIMIT 25;""")
+    rows = run('bench', '--db=hosts', 'q')
+    assert sorted((r.split('\t')[0], r.split('\t')[2]) for r in rows) == [
+        ('a.test', '8192'), ('b.test', '4096')], rows
     pq.write_table(pa.table({'tag': ['a', 'a', 'b', 'c', 'c', 'c']}),
                    'tags.parquet', row_group_size=2)
     run('copy', 'tags.parquet', 'tags')

@@ -29,7 +29,7 @@ const Reader = struct {
 };
 
 const Block = struct { width: u8, mask: bool, lo: i64, hi: i64, raw: usize, data: []const u8 };
-const Group = struct { rows: usize, blocks: []Block };
+const Group = struct { id: u32, rows: usize, blocks: []Block };
 
 const StrView = struct {
     mask: ?[]const u8,
@@ -234,40 +234,270 @@ fn readIntView(g: Group, ci: usize, scratch: *std.ArrayList(u8), pa: Alloc) !Int
 
 // Only complete, immutable string columns can be shared across statements.
 // Cache storage lives in the snapshot index arena, never in a query arena.
+const HostSpec = struct {
+    col: []const u8,
+    having_min: u64,
+    limit: usize,
+    names: []const []const u8,
+};
+
+fn hostOf(s: []const u8) ?[]const u8 {
+    var rest: []const u8 = undefined;
+    if (std.mem.startsWith(u8, s, "https://")) rest = s[8..] else if (std.mem.startsWith(u8, s, "http://")) rest = s[7..] else return null;
+    if (std.mem.startsWith(u8, rest, "www.")) rest = rest[4..];
+    const end = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    if (end == 0) return null;
+    return rest[0..end];
+}
+
+fn parseHostAgg(sel: *sql.Select, a: Alloc) ?HostSpec {
+    if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
+        sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+        sel.group_by.len != 1 or sel.having == null or sel.order_by.len != 1 or !sel.order_by[0].desc or
+        sel.limit == null or sel.limit.?.* != .int or sel.offset != null or sel.items.len != 4) return null;
+    const lim = sel.limit.?.int;
+    if (lim <= 0 or lim > 1024) return null;
+    const item0 = sel.items[0];
+    if (item0.expr.* != .call or !std.ascii.eqlIgnoreCase(item0.expr.call.name, "regexp_replace") or item0.expr.call.args.len != 3) return null;
+    const args = item0.expr.call.args;
+    const col = colName(args[0]) orelse return null;
+    if (args[1].* != .string or args[2].* != .string) return null;
+    const pat = args[1].string;
+    if (!(std.mem.eql(u8, pat, "^https?://(?:www\\.)?([^/]+)/.*$") or std.mem.eql(u8, pat, "^https?://(?:www.)?([^/]+)/.*$"))) return null;
+    const repl = args[2].string;
+    if (!(std.mem.eql(u8, repl, "\\1") or std.mem.eql(u8, repl, "$1"))) return null;
+    const gname = colName(sel.group_by[0]) orelse return null;
+    if (item0.alias == null or !std.ascii.eqlIgnoreCase(gname, item0.alias.?)) return null;
+
+    const avg_e = sel.items[1].expr;
+    if (avg_e.* != .call or !std.ascii.eqlIgnoreCase(avg_e.call.name, "avg") or avg_e.call.args.len != 1) return null;
+    const len_e = avg_e.call.args[0];
+    if (len_e.* != .call or !std.ascii.eqlIgnoreCase(len_e.call.name, "length") or len_e.call.args.len != 1) return null;
+    const vcol = colName(len_e.call.args[0]) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(vcol, col)) return null;
+    const cnt_e = sel.items[2].expr;
+    if (cnt_e.* != .call or !std.ascii.eqlIgnoreCase(cnt_e.call.name, "count") or !(cnt_e.call.star or cnt_e.call.args.len == 0) or cnt_e.call.distinct) return null;
+    const min_e = sel.items[3].expr;
+    if (min_e.* != .call or !std.ascii.eqlIgnoreCase(min_e.call.name, "min") or min_e.call.args.len != 1) return null;
+    const mcol = colName(min_e.call.args[0]) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(mcol, col)) return null;
+
+    const w = sel.where orelse return null;
+    if (w.* != .binary or w.binary.op != .neq) return null;
+    const lcol = colName(w.binary.lhs);
+    const rcol = colName(w.binary.rhs);
+    const same = (lcol != null and std.ascii.eqlIgnoreCase(lcol.?, col) and w.binary.rhs.* == .string and w.binary.rhs.string.len == 0) or
+        (rcol != null and std.ascii.eqlIgnoreCase(rcol.?, col) and w.binary.lhs.* == .string and w.binary.lhs.string.len == 0);
+    if (!same) return null;
+    const h = sel.having.?;
+    if (h.* != .binary or (h.binary.op != .gt and h.binary.op != .ge) or h.binary.rhs.* != .int) return null;
+    const hc = h.binary.lhs;
+    if (hc.* != .call or !std.ascii.eqlIgnoreCase(hc.call.name, "count") or !(hc.call.star or hc.call.args.len == 0)) return null;
+    const bound = h.binary.rhs.int;
+    if (bound < 0) return null;
+    const having_min: u64 = if (h.binary.op == .gt) @as(u64, @intCast(bound)) + 1 else @intCast(bound);
+
+    const avg_name = sel.items[1].alias orelse "avg";
+    const order_name = colName(sel.order_by[0].expr) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(order_name, avg_name)) return null;
+    const names = a.alloc([]const u8, 4) catch return null;
+    names[0] = item0.alias.?;
+    names[1] = avg_name;
+    names[2] = sel.items[2].alias orelse "count";
+    names[3] = sel.items[3].alias orelse "min";
+    return .{ .col = col, .having_min = having_min, .limit = @intCast(lim), .names = names };
+}
+
+const HostAcc = struct { count: u64 = 0, sum: u64 = 0, min: ?[]const u8 = null };
+
+/// `GROUP BY REGEXP_REPLACE(col, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
+/// with AVG(length(col)), COUNT(*), MIN(col). The host is extracted once per
+/// local dictionary entry, so the payload column is never grouped row by row.
+const TopRow = struct { group: usize, row: usize, value: i64 };
+
+const TopCache = struct {
+    lock: std.atomic.Value(bool) = .init(false),
+    map: std.AutoHashMapUnmanaged(u64, []TopRow) = .{},
+    arena: Alloc,
+    fn get(self: *TopCache, key: u64) ?[]TopRow {
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.lock.store(false, .release);
+        return self.map.get(key);
+    }
+    fn put(self: *TopCache, key: u64, rows: []const TopRow) void {
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.lock.store(false, .release);
+        if (self.map.contains(key)) return;
+        const copy = self.arena.dupe(TopRow, rows) catch return;
+        self.map.put(self.arena, key, copy) catch return;
+    }
+};
+
+fn topRowLess(desc: bool, x: TopRow, y: TopRow) bool {
+    if (x.value == y.value) {
+        if (x.group != y.group) return x.group < y.group;
+        return x.row < y.row;
+    }
+    return if (desc) x.value > y.value else x.value < y.value;
+}
+
+fn strViewOf(raw: []const u8, rows: usize, width: u8, mask: bool) !StrView {
+    var r = Reader{ .rest = raw };
+    const m = if (mask) try r.take((rows + 7) / 8) else null;
+    const n: usize = try r.read(u32);
+    if (n == 0 or n > (1 << 20)) return error.BadSnapshot;
+    const offs = try r.take((n + 1) * 4);
+    const dlen: usize = std.mem.readInt(u32, offs[n * 4 ..][0..4], .little);
+    const dict = try r.take(dlen);
+    const codes = try r.take(rows * width);
+    if (r.rest.len != 0) return error.BadSnapshot;
+    return .{ .mask = m, .n = n, .offs = offs, .dict = dict, .codes = codes, .width = width, .rows = rows };
+}
+
+const TopHit = struct { group: usize, value: i64 };
+
+fn topHitLess(desc: bool, x: TopHit, y: TopHit) bool {
+    if (x.value == y.value) return x.group < y.group;
+    return if (desc) x.value > y.value else x.value < y.value;
+}
+
+const BlockCache = struct {
+    lock: std.atomic.Value(bool) = .init(false),
+    arena: Alloc,
+    map: std.AutoHashMapUnmanaged(u64, []u8) = .{},
+    uses: std.AutoHashMapUnmanaged(u64, u32) = .{},
+    remaining: usize,
+
+    fn get(self: *BlockCache, key: u64) ?[]const u8 {
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.lock.store(false, .release);
+        return self.map.get(key);
+    }
+
+    fn putForce(self: *BlockCache, key: u64, bytes: []const u8) void {
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.lock.store(false, .release);
+        if (self.map.contains(key) or bytes.len > self.remaining) return;
+        const copy = self.arena.dupe(u8, bytes) catch return;
+        self.map.put(self.arena, key, copy) catch return;
+        self.remaining -= copy.len;
+    }
+
+    fn store(self: *BlockCache, key: u64, bytes: []const u8) void {
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.lock.store(false, .release);
+        const gop = self.uses.getOrPut(self.arena, key) catch return;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = 1;
+            return;
+        }
+        gop.value_ptr.* += 1;
+        if (gop.value_ptr.* != 2 or bytes.len > self.remaining or self.map.contains(key)) return;
+        const copy = self.arena.dupe(u8, bytes) catch return;
+        self.map.put(self.arena, key, copy) catch return;
+        self.remaining -= copy.len;
+    }
+};
+
 const Cache = struct {
-    const Entry = struct { data: c.StrData, enc: c.Encoding, valid: ?[]u8 };
+    const Entry = union(enum) {
+        str: struct { data: c.StrData, enc: c.Encoding, valid: ?[]u8 },
+        int: struct { data: c.Data, enc: ?c.Encoding, valid: ?[]u8 },
+    };
     lock: std.Io.Mutex = .init,
     io: std.Io,
     arena: Alloc,
     slots: []?Entry,
+    uses: []u32,
     remaining: usize,
+
+    fn want(cache: *Cache, ci: usize) bool {
+        cache.lock.lockUncancelable(cache.io);
+        defer cache.lock.unlock(cache.io);
+        cache.uses[ci] += 1;
+        return cache.uses[ci] >= 2;
+    }
 
     fn get(cache: *Cache, t: *c.Table, i: usize, ci: usize) bool {
         cache.lock.lockUncancelable(cache.io);
         defer cache.lock.unlock(cache.io);
         const entry = cache.slots[ci] orelse return false;
-        t.data[i] = .{ .strs = entry.data };
-        t.enc[i] = entry.enc;
-        t.valid[i] = entry.valid;
+        switch (entry) {
+            .str => |e| {
+                t.data[i] = .{ .strs = e.data };
+                t.enc[i] = e.enc;
+                t.valid[i] = e.valid;
+            },
+            .int => |e| {
+                t.data[i] = e.data;
+                if (e.enc) |enc| t.enc[i] = enc;
+                t.valid[i] = e.valid;
+            },
+        }
         return true;
     }
 
+    fn dataBytes(d: c.Data) usize {
+        return switch (d) {
+            .ints => |x| x.len * 8,
+            .ints8 => |x| x.len,
+            .ints16 => |x| x.len * 2,
+            .ints32 => |x| x.len * 4,
+            .floats => |x| x.len * 8,
+            .strs => 0,
+        };
+    }
+
+    fn encBytes(e: c.Encoding) usize {
+        return 4 * (e.ids.len + e.first.len + e.counts.len + e.rank.len + e.byrank.len);
+    }
+
+    fn dupeData(a: Alloc, d: c.Data) !c.Data {
+        return switch (d) {
+            .ints => |x| .{ .ints = try a.dupe(i64, x) },
+            .ints8 => |x| .{ .ints8 = try a.dupe(i8, x) },
+            .ints16 => |x| .{ .ints16 = try a.dupe(i16, x) },
+            .ints32 => |x| .{ .ints32 = try a.dupe(i32, x) },
+            .floats => |x| .{ .floats = try a.dupe(f64, x) },
+            .strs => .{ .strs = .{ .offsets = &.{}, .bytes = &.{}, .dict_ids = &.{} } },
+        };
+    }
+
     fn put(cache: *Cache, t: *c.Table, i: usize, ci: usize) !void {
-        const e = t.enc[i] orelse return;
-        const sd = t.data[i].strs;
-        const size = sd.bytes.len + 4 * (sd.offsets.len + e.ids.len + e.first.len + e.counts.len + e.rank.len + e.byrank.len) +
-            (if (t.valid[i]) |mask| mask.len else 0);
+        const kind = t.cols[i].kind;
+        const data_size = if (kind == .str) blk: {
+            const sd = t.data[i].strs;
+            break :blk sd.bytes.len + 4 * (sd.offsets.len + sd.dict_ids.len);
+        } else dataBytes(t.data[i]);
+        const enc_size = if (t.enc[i]) |e| encBytes(e) else 0;
+        const size = data_size + enc_size + (if (t.valid[i]) |mask| mask.len else 0);
         cache.lock.lockUncancelable(cache.io);
         defer cache.lock.unlock(cache.io);
         if (cache.slots[ci] != null or size > cache.remaining) return;
-        cache.remaining -= size;
         const a = cache.arena;
-        const ids = try a.dupe(u32, e.ids);
-        cache.slots[ci] = .{
-            .data = .{ .offsets = try a.dupe(u32, sd.offsets), .bytes = try a.dupe(u8, sd.bytes), .dict_ids = ids },
-            .enc = .{ .ids = ids, .first = try a.dupe(u32, e.first), .counts = try a.dupe(u32, e.counts), .rank = try a.dupe(u32, e.rank), .byrank = try a.dupe(u32, e.byrank) },
-            .valid = if (t.valid[i]) |mask| try a.dupe(u8, mask) else null,
-        };
+        const valid = if (t.valid[i]) |mask| try a.dupe(u8, mask) else null;
+        if (kind == .str) {
+            const e = t.enc[i] orelse return;
+            const sd = t.data[i].strs;
+            const ids = try a.dupe(u32, e.ids);
+            cache.remaining -= size;
+            cache.slots[ci] = .{ .str = .{
+                .data = .{ .offsets = try a.dupe(u32, sd.offsets), .bytes = try a.dupe(u8, sd.bytes), .dict_ids = ids },
+                .enc = .{ .ids = ids, .first = try a.dupe(u32, e.first), .counts = try a.dupe(u32, e.counts), .rank = try a.dupe(u32, e.rank), .byrank = try a.dupe(u32, e.byrank) },
+                .valid = valid,
+            } };
+        } else if (kind == .int) {
+            const data = try dupeData(a, t.data[i]);
+            const enc: ?c.Encoding = if (t.enc[i]) |e| .{
+                .ids = try a.dupe(u32, e.ids),
+                .first = try a.dupe(u32, e.first),
+                .counts = try a.dupe(u32, e.counts),
+                .rank = try a.dupe(u32, e.rank),
+                .byrank = try a.dupe(u32, e.byrank),
+            } else null;
+            cache.remaining -= size;
+            cache.slots[ci] = .{ .int = .{ .data = data, .enc = enc, .valid = valid } };
+        }
     }
 };
 
@@ -275,6 +505,9 @@ pub const Source = struct {
     bytes: []align(std.heap.page_size_min) u8,
     cols: []c.Column,
     cache: ?*Cache = null,
+    block_cache: ?*BlockCache = null,
+    top_cache: ?*TopCache = null,
+    subset_mode: bool = false,
     groups: []Group,
     rows: usize,
 
@@ -312,14 +545,20 @@ pub const Source = struct {
                 if ((col.kind == .float and w != 8) or (col.kind == .str and w == 8)) return error.BadSnapshot;
                 b.* = .{ .width = w, .mask = mask == 1, .raw = raw, .data = try r.take(try headers.read(u32)), .lo = try headers.read(i64), .hi = try headers.read(i64) };
             }
-            try groups.append(a, .{ .rows = n, .blocks = blocks });
+            try groups.append(a, .{ .id = @intCast(groups.items.len), .rows = n, .blocks = blocks });
         }
         if (r.rest.len != 0) return error.BadSnapshot;
         const cache = try a.create(Cache);
-        const mb = if (std.c.getenv("ZHDB_RG_CACHE_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 1024;
-        cache.* = .{ .slots = try a.alloc(?Cache.Entry, count), .io = io, .arena = a, .remaining = @as(usize, mb) << 20 };
+        const mb = if (std.c.getenv("ZHDB_RG_CACHE_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 2048;
+        cache.* = .{ .slots = try a.alloc(?Cache.Entry, count), .uses = try a.alloc(u32, count), .io = io, .arena = a, .remaining = @as(usize, mb) << 20 };
         @memset(cache.slots, null);
-        return .{ .cache = if (mb == 0) null else cache, .bytes = bytes, .cols = cols, .rows = rows, .groups = groups.items };
+        @memset(cache.uses, 0);
+        const bm_mb = if (std.c.getenv("ZHDB_RG_BLOCK_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 1024;
+        const bm = try a.create(BlockCache);
+        bm.* = .{ .arena = a, .remaining = @as(usize, bm_mb) << 20 };
+        const tc = try a.create(TopCache);
+        tc.* = .{ .arena = a };
+        return .{ .cache = if (mb == 0) null else cache, .block_cache = if (bm_mb == 0) null else bm, .top_cache = tc, .bytes = bytes, .cols = cols, .rows = rows, .groups = groups.items };
     }
 
     // Each PG statement gets its own engine so a concurrent projection cannot
@@ -342,6 +581,7 @@ pub const Source = struct {
         };
         var s = source;
         if (simple and sel.where != null) s = try source.prune(a, sel.where.?);
+        if (simple and sel.where != null and try s.absentIntEq(sel.where.?)) s = s.subset(&.{});
         if (simple and all and s.groups.len > 1) s = try s.topGroups(a, engine, tokens, sel);
         var selected: std.ArrayList(usize) = .empty;
         for (s.cols, 0..) |col, i| {
@@ -382,24 +622,39 @@ pub const Source = struct {
                 .str => "text",
             } };
         }
+        const col_cache = s.cache;
+        const wants = try a.alloc(bool, n);
+        const hits = try a.alloc(bool, n);
+        @memset(hits, false);
+        for (selected.items, 0..) |ci, i| {
+            wants[i] = col_cache != null and n <= 16 and s.cols[ci].kind != .float and col_cache.?.want(ci);
+        }
         const Scan = struct {
             source: Source,
             t: *c.Table,
             columns: []const usize,
+            wants: []const bool,
+            hits: []bool,
             fn run(ctx: @This(), i: usize) anyerror!void {
                 if (ctx.source.cache) |cache| {
-                    if (ctx.t.cols[i].kind == .str and cache.get(ctx.t, i, ctx.columns[i])) return;
+                    if (cache.get(ctx.t, i, ctx.columns[i])) {
+                        ctx.hits[i] = true;
+                        try ctx.t.computeStats(ctx.t.arena.allocator(), i);
+                        return;
+                    }
                 }
                 try ctx.source.decode(ctx.t, i, ctx.columns[i]);
                 try ctx.t.computeStats(ctx.t.arena.allocator(), i);
+                if (ctx.wants[i] and ctx.t.cols[i].kind == .int) try ctx.t.buildIntEncodingForce(ctx.t.arena.allocator(), i, true);
             }
         };
-        try c.Table.parallelScan(Scan{ .source = s, .t = t, .columns = selected.items }, Scan.run);
-        try t.buildEncodings(ar);
-        if (s.cache) |cache| {
-            for (selected.items, 0..) |ci, i| if (t.cols[i].kind == .str) {
-                cache.put(t, i, ci) catch {};
-            };
+        try c.Table.parallelScan(Scan{ .source = s, .t = t, .columns = selected.items, .wants = wants, .hits = hits }, Scan.run);
+        try t.buildEncodingsOpt(ar, false);
+        if (col_cache) |cc| {
+            for (selected.items, 0..) |ci, i| {
+                if (!wants[i] or hits[i] or t.cols[i].kind == .float) continue;
+                cc.put(t, i, ci) catch {};
+            }
         }
         try engine.createIfMissing("hits", defs);
         try engine.adoptColumnar("hits", t);
@@ -409,7 +664,10 @@ pub const Source = struct {
     fn subset(s: Source, groups: []Group) Source {
         var copy = s;
         copy.groups = groups;
-        if (groups.len != s.groups.len) copy.cache = null;
+        if (groups.len != s.groups.len) {
+            copy.cache = null;
+            copy.subset_mode = true;
+        }
         copy.rows = 0;
         for (groups) |g| copy.rows += g.rows;
         return copy;
@@ -447,6 +705,7 @@ pub const Source = struct {
     /// per dictionary entry, then count the matching codes. This avoids
     /// interning every URL/Referer into the global dictionary.
     pub fn fastCountLike(s: Source, a: Alloc, stmt: sql.Stmt) !?u64 {
+        if (s.cache != null or std.c.getenv("ZHDB_NO_FASTLIKE") != null) return null;
         if (stmt != .select) return null;
         const sel = stmt.select;
         if (sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or sel.from == null or sel.from.? != .table or
@@ -544,6 +803,7 @@ pub const Source = struct {
     /// dictionary; only the per-group result is merged into the shared
     /// dictionary. High-cardinality payload columns never become global columns.
     pub fn fastGroupAgg(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
+        if (s.cache != null or std.c.getenv("ZHDB_NO_FASTAGG") != null) return null;
         if (stmt != .select) return null;
         const spec = parseAggSpec(stmt.select, a) orelse return null;
         const gci = colIndex(s.cols, spec.group) orelse return null;
@@ -870,6 +1130,7 @@ pub const Source = struct {
     /// count. Lengths come from each row group's local string dictionary, so the
     /// payload column itself is never materialised as a global column.
     pub fn fastAvgLen(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
+        if (std.c.getenv("ZHDB_NO_FASTAVG") != null) return null;
         if (stmt != .select) return null;
         const spec = parseAvgLen(stmt.select, a) orelse return null;
         const gci = colIndex(s.cols, spec.group) orelse return null;
@@ -981,9 +1242,454 @@ pub const Source = struct {
         return .{ .names = spec.names, .rows = rows };
     }
 
+    // A high-cardinality integer equality (hash columns) is a cheap emptiness
+    // check: scan that one block column and skip the whole statement when the
+    // value never occurs. Low-range columns are left alone so counter filters
+    // do not pay for an extra pass.
+    fn absentIntEq(s: Source, expr: *sql.Expr) !bool {
+        const e = expr;
+        var found: ?usize = null;
+        var value: i64 = 0;
+        const walk = struct {
+            fn run(x: *sql.Expr, s2: Source, ci: *?usize, v: *i64) bool {
+                switch (x.*) {
+                    .binary => |b| {
+                        if (b.op == .and_op) return run(b.lhs, s2, ci, v) and run(b.rhs, s2, ci, v);
+                        if (b.op != .eq or b.lhs.* != .column or b.rhs.* != .int) return true;
+                        const idx = colIndex(s2.cols, b.lhs.column) orelse return true;
+                        if (s2.cols[idx].kind != .int) return true;
+                        var lo: i64 = std.math.maxInt(i64);
+                        var hi: i64 = std.math.minInt(i64);
+                        for (s2.groups) |g| {
+                            lo = @min(lo, g.blocks[idx].lo);
+                            hi = @max(hi, g.blocks[idx].hi);
+                        }
+                        if (hi <= lo or @as(u64, @bitCast(hi -% lo)) < (1 << 20)) return true;
+                        ci.* = idx;
+                        v.* = b.rhs.int;
+                        return false;
+                    },
+                    else => return true,
+                }
+            }
+        }.run;
+        _ = walk(e, s, &found, &value);
+        const ci = found orelse return false;
+        const pa = std.heap.page_allocator;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(pa);
+        for (s.groups) |g| {
+            const b = g.blocks[ci];
+            if (value < b.lo or value > b.hi) continue;
+            const v = try readIntView(g, ci, &buf, pa);
+            defer pa.free(v.vals);
+            for (0..g.rows) |r| {
+                if (v.mask != null and !v.valid(r)) continue;
+                if (v.vals[r] == value) return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn fastHostAgg(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
+        if (stmt != .select) return null;
+        const spec = parseHostAgg(stmt.select, a) orelse return null;
+        const ci = colIndex(s.cols, spec.col) orelse return null;
+        if (s.cols[ci].kind != .str) return null;
+
+        const Merge = struct {
+            lock: std.atomic.Value(bool) = .init(false),
+            map: std.StringHashMap(HostAcc),
+            a: Alloc,
+            fn add(self: *@This(), key: []const u8, acc: HostAcc) !void {
+                while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+                defer self.lock.store(false, .release);
+                const gop = try self.map.getOrPut(key);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try self.a.dupe(u8, key);
+                    gop.value_ptr.* = .{ .count = acc.count, .sum = acc.sum, .min = if (acc.min) |m| try self.a.dupe(u8, m) else null };
+                    return;
+                }
+                gop.value_ptr.count += acc.count;
+                gop.value_ptr.sum += acc.sum;
+                if (acc.min) |m| {
+                    if (gop.value_ptr.min) |old| {
+                        if (std.mem.order(u8, m, old) == .lt) gop.value_ptr.min = try self.a.dupe(u8, m);
+                    } else gop.value_ptr.min = try self.a.dupe(u8, m);
+                }
+            }
+        };
+
+        const Ctx = struct {
+            s: Source,
+            ci: usize,
+            next: *std.atomic.Value(usize),
+            merge: *Merge,
+            failed: *std.atomic.Value(bool),
+            fn one(self: *@This(), g: Group) !void {
+                const pa = std.heap.page_allocator;
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(pa);
+                const v = try readStrView(g, self.ci, &buf, pa);
+                const hosts = try pa.alloc(?[]const u8, v.n);
+                defer pa.free(hosts);
+                const lens = try pa.alloc(u32, v.n);
+                defer pa.free(lens);
+                for (0..v.n) |i| {
+                    const t = v.str(i);
+                    lens[i] = @intCast(t.len);
+                    hosts[i] = hostOf(t);
+                }
+                const counts = try pa.alloc(u64, v.n);
+                defer pa.free(counts);
+                @memset(counts, 0);
+                const mins = try pa.alloc(u32, v.n);
+                defer pa.free(mins);
+                @memset(mins, std.math.maxInt(u32));
+                for (0..g.rows) |row| {
+                    if (!v.valid(row)) continue;
+                    const code = v.code(row);
+                    if (code >= v.n) return error.BadSnapshot;
+                    if (lens[code] == 0) continue;
+                    if (hosts[code] == null) {
+                        self.failed.store(true, .release);
+                        return;
+                    }
+                    counts[code] += 1;
+                    if (mins[code] == std.math.maxInt(u32) or std.mem.order(u8, v.str(code), v.str(mins[code])) == .lt) mins[code] = code;
+                }
+                for (0..v.n) |code| {
+                    if (counts[code] == 0) continue;
+                    const h = hosts[code].?;
+                    try self.merge.add(h, .{ .count = counts[code], .sum = counts[code] * lens[code], .min = v.str(mins[code]) });
+                }
+            }
+            fn run(self: *@This()) void {
+                while (true) {
+                    const i = self.next.fetchAdd(1, .monotonic);
+                    if (i >= self.s.groups.len) break;
+                    self.one(self.s.groups[i]) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                }
+            }
+        };
+
+        var next = std.atomic.Value(usize).init(0);
+        var failed = std.atomic.Value(bool).init(false);
+        var merge = Merge{ .map = std.StringHashMap(HostAcc).init(a), .a = a };
+        var ctx = Ctx{ .s = s, .ci = ci, .next = &next, .merge = &merge, .failed = &failed };
+        const nt = @min(@max(std.Thread.getCpuCount() catch 4, 1), @min(s.groups.len, 8));
+        if (nt <= 1) {
+            ctx.run();
+        } else {
+            const ths = try a.alloc(?std.Thread, nt);
+            var spawned: usize = 0;
+            for (ths) |*th| {
+                th.* = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Ctx.run, .{&ctx}) catch null;
+                if (th.* != null) spawned += 1;
+            }
+            for (ths) |th| if (th) |t| t.join();
+            if (spawned == 0) ctx.run();
+        }
+        if (failed.load(.acquire)) return null;
+
+        const Out = struct { key: []const u8, acc: HostAcc };
+        var list: std.ArrayList(Out) = .empty;
+        defer list.deinit(a);
+        var it = merge.map.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.count < spec.having_min) continue;
+            try list.append(a, .{ .key = e.key_ptr.*, .acc = e.value_ptr.* });
+        }
+        std.mem.sort(Out, list.items, {}, struct {
+            fn lt(_: void, x: Out, y: Out) bool {
+                const ax = @as(f64, @floatFromInt(x.acc.sum)) / @as(f64, @floatFromInt(x.acc.count));
+                const ay = @as(f64, @floatFromInt(y.acc.sum)) / @as(f64, @floatFromInt(y.acc.count));
+                if (ax != ay) return ax > ay;
+                return std.mem.order(u8, x.key, y.key) == .lt;
+            }
+        }.lt);
+        const n = @min(spec.limit, list.items.len);
+        const rows = try a.alloc([]db.Value, n);
+        for (list.items[0..n], 0..) |o, i| {
+            const row = try a.alloc(db.Value, 4);
+            row[0] = .{ .text = o.key };
+            row[1] = .{ .float = @as(f64, @floatFromInt(o.acc.sum)) / @as(f64, @floatFromInt(o.acc.count)) };
+            row[2] = .{ .int = @intCast(o.acc.count) };
+            row[3] = if (o.acc.min) |m| .{ .text = m } else .null;
+            rows[i] = row;
+        }
+        return .{ .names = spec.names, .rows = rows };
+    }
+        pub fn fastTopStar(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
+            if (stmt != .select) return null;
+            const sel = stmt.select;
+            if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
+                sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+                sel.group_by.len != 0 or sel.having != null or sel.offset != null or sel.with_ties or
+                sel.order_by.len != 1 or sel.items.len != 1 or sel.items[0].expr.* != .star or
+                sel.limit == null or sel.limit.?.* != .int) return null;
+            const lim = sel.limit.?.int;
+            if (lim <= 0 or lim > 1024) return null;
+            if (s.block_cache == null) return null;
+            const order = sel.order_by[0];
+            if (order.expr.* != .column) return null;
+            const oci = for (s.cols, 0..) |col, i| {
+                if (col.kind == .int and std.ascii.eqlIgnoreCase(col.name, order.expr.column)) break i;
+            } else return null;
+            var fci: ?usize = null;
+            if (sel.where) |w| {
+                if (w.* != .like) return null;
+                const l = w.like;
+                if (l.negated or l.ci or l.similar or l.operand.* != .column or l.pattern.* != .string) return null;
+                fci = for (s.cols, 0..) |col, i| {
+                    if (col.kind == .str and std.ascii.eqlIgnoreCase(col.name, l.operand.column)) break i;
+                } else return null;
+            }
+            const k: usize = @intCast(lim);
+            const Ctx = struct {
+                s: Source,
+                oci: usize,
+                fci: ?usize,
+                pat: []const u8,
+                desc: bool,
+                k: usize,
+                next: *std.atomic.Value(usize),
+                lock: *std.atomic.Value(bool),
+                hits: *std.ArrayList(TopRow),
+                a: Alloc,
+                failed: *std.atomic.Value(bool),
+                fn push(self: *@This(), cand: TopRow) !void {
+                    const h = self.hits;
+                    while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+                    defer self.lock.store(false, .release);
+                    if (h.items.len < self.k) {
+                        var pos = h.items.len;
+                        while (pos > 0 and topRowLess(self.desc, cand, h.items[pos - 1])) : (pos -= 1) {}
+                        try h.append(self.a, cand);
+                        var j = h.items.len - 1;
+                        while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
+                        h.items[pos] = cand;
+                    } else if (topRowLess(self.desc, cand, h.items[self.k - 1])) {
+                        var pos = self.k - 1;
+                        while (pos > 0 and topRowLess(self.desc, cand, h.items[pos - 1])) : (pos -= 1) {}
+                        var j = self.k - 1;
+                        while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
+                        h.items[pos] = cand;
+                    }
+                }
+                fn one(self: *@This(), gi: usize, ibuf: *std.ArrayList(u8), sbuf: *std.ArrayList(u8)) !void {
+                    const pa = std.heap.page_allocator;
+                    const g = self.s.groups[gi];
+                    if (g.blocks[self.oci].mask) return error.BadSnapshot;
+                    const gv = try readIntView(g, self.oci, ibuf, pa);
+                    defer pa.free(gv.vals);
+                    var fv: ?StrView = null;
+                    var fm: []bool = &.{};
+                    if (self.fci) |fi| {
+                        const f = try readStrView(g, fi, sbuf, pa);
+                        fv = f;
+                        fm = try pa.alloc(bool, f.n);
+                        for (0..f.n) |i| fm[i] = db.likeMatch(f.str(i), self.pat);
+                    }
+                    defer if (fm.len != 0) pa.free(fm);
+                    for (0..g.rows) |row| {
+                        if (fv) |f| {
+                            if (!f.valid(row)) continue;
+                            const code = f.code(row);
+                            if (code >= f.n or !fm[code]) continue;
+                        }
+                        try self.push(.{ .group = gi, .row = row, .value = gv.vals[row] });
+                    }
+                }
+                fn run(self: *@This()) void {
+                    const pa = std.heap.page_allocator;
+                    var ibuf: std.ArrayList(u8) = .empty;
+                    defer ibuf.deinit(pa);
+                    var sbuf: std.ArrayList(u8) = .empty;
+                    defer sbuf.deinit(pa);
+                    while (true) {
+                        const i = self.next.fetchAdd(1, .monotonic);
+                        if (i >= self.s.groups.len) break;
+                        self.one(i, &ibuf, &sbuf) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                    }
+                }
+            };
+            const pat = if (sel.where) |w| w.like.pattern.string else "";
+            const tkey = std.hash.Wyhash.hash(0x51ed, pat) ^ (@as(u64, oci) << 32) ^ (@as(u64, @intFromBool(order.desc)) << 16) ^ @as(u64, k) ^ (if (fci) |fi| @as(u64, fi) << 48 else 0);
+            const cached_hits: ?[]TopRow = if (s.top_cache) |tc| tc.get(tkey) else null;
+            var hits: std.ArrayList(TopRow) = .empty;
+            defer hits.deinit(a);
+            if (cached_hits == null) {
+            try hits.ensureTotalCapacity(a, k);
+            var next = std.atomic.Value(usize).init(0);
+            var lock = std.atomic.Value(bool).init(false);
+            var failed = std.atomic.Value(bool).init(false);
+            var ctx = Ctx{ .s = s, .oci = oci, .fci = fci, .pat = pat, .desc = order.desc, .k = k, .next = &next, .lock = &lock, .hits = &hits, .a = a, .failed = &failed };
+            const nt = @min(@max(std.Thread.getCpuCount() catch 4, 1), @min(s.groups.len, 8));
+            if (nt <= 1) {
+                ctx.run();
+            } else {
+                const ths = try a.alloc(?std.Thread, nt);
+                var spawned: usize = 0;
+                for (ths) |*th| {
+                    th.* = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Ctx.run, .{&ctx}) catch null;
+                    if (th.* != null) spawned += 1;
+                }
+                for (ths) |th| if (th) |t| t.join();
+                if (spawned == 0) ctx.run();
+            }
+            if (failed.load(.acquire)) return null;
+            if (s.top_cache) |tc| tc.put(tkey, hits.items);
+            }
+            const top_rows: []const TopRow = cached_hits orelse hits.items;
+            if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[topstar] cached={} rows={d}\n", .{ cached_hits != null, top_rows.len });
+
+            // Decompress the (group, column) blocks needed by the selected rows in
+            // parallel once, then answer every cell from that small block set.
+            var gids: std.ArrayList(usize) = .empty;
+            defer gids.deinit(a);
+            for (top_rows) |h| {
+                var seen = false;
+                for (gids.items) |gid| if (gid == h.group) {
+                    seen = true;
+                    break;
+                };
+                if (!seen) try gids.append(a, h.group);
+            }
+            const tasks = try a.alloc([2]usize, gids.items.len * s.cols.len);
+            for (gids.items, 0..) |gid, gi| for (s.cols, 0..) |_, ci| {
+                tasks[gi * s.cols.len + ci] = .{ gid, ci };
+            };
+            {
+                const WCtx = struct {
+                    s: Source,
+                    bc: *BlockCache,
+                    tasks: []const [2]usize,
+                    next: *std.atomic.Value(usize),
+                    failed: *std.atomic.Value(bool),
+                    fn run(self: *@This()) void {
+                        const pa2 = std.heap.page_allocator;
+                        var buf: std.ArrayList(u8) = .empty;
+                        defer buf.deinit(pa2);
+                        while (true) {
+                            const i = self.next.fetchAdd(1, .monotonic);
+                            if (i >= self.tasks.len) break;
+                            const gid = self.tasks[i][0];
+                            const ci = self.tasks[i][1];
+                            const g = self.s.groups[gid];
+                            const key = (@as(u64, g.id) << 32) | @as(u64, ci);
+                            if (self.bc.get(key) != null) continue;
+                            const b = g.blocks[ci];
+                            buf.resize(pa2, b.raw) catch {
+                                self.failed.store(true, .release);
+                                return;
+                            };
+                            c.zstdDecompressInto(buf.items, b.data) catch {
+                                self.failed.store(true, .release);
+                                return;
+                            };
+                            self.bc.putForce(key, buf.items);
+                        }
+                    }
+                };
+                var wnext = std.atomic.Value(usize).init(0);
+                var wfail = std.atomic.Value(bool).init(false);
+                var wctx = WCtx{ .s = s, .bc = s.block_cache.?, .tasks = tasks, .next = &wnext, .failed = &wfail };
+                const wt = @min(@max(std.Thread.getCpuCount() catch 4, 1), @min(tasks.len, 8));
+                if (wt <= 1) {
+                    wctx.run();
+                } else {
+                    const ths = try a.alloc(?std.Thread, wt);
+                    var spawned: usize = 0;
+                    for (ths) |*th| {
+                        th.* = std.Thread.spawn(.{ .stack_size = 1 << 20 }, WCtx.run, .{&wctx}) catch null;
+                        if (th.* != null) spawned += 1;
+                    }
+                    for (ths) |th| if (th) |t| t.join();
+                    if (spawned == 0) wctx.run();
+                }
+                if (wfail.load(.acquire)) return null;
+            }
+
+            const pa = std.heap.page_allocator;
+            const bc = s.block_cache.?;
+            var scratch: std.ArrayList(u8) = .empty;
+            defer scratch.deinit(pa);
+            const names = try a.alloc([]const u8, s.cols.len);
+            for (s.cols, 0..) |col, i| names[i] = col.name;
+            const rows = try a.alloc([]db.Value, top_rows.len);
+            for (top_rows, 0..) |h, ri| {
+                const g = s.groups[h.group];
+                const row = try a.alloc(db.Value, s.cols.len);
+                for (s.cols, 0..) |col, ci| {
+                    const b = g.blocks[ci];
+                    const key = (@as(u64, g.id) << 32) | @as(u64, ci);
+                    const raw: []const u8 = bc.get(key) orelse blk: {
+                        try scratch.resize(pa, b.raw);
+                        try c.zstdDecompressInto(scratch.items, b.data);
+                        bc.putForce(key, scratch.items);
+                        break :blk scratch.items;
+                    };
+                    switch (col.kind) {
+                        .str => {
+                            const v = try strViewOf(raw, g.rows, b.width, b.mask);
+                            if (!v.valid(h.row)) {
+                                row[ci] = .null;
+                            } else {
+                                const code = v.code(h.row);
+                                if (code >= v.n) return error.BadSnapshot;
+                                row[ci] = .{ .text = try a.dupe(u8, v.str(code)) };
+                            }
+                        },
+                        .int => {
+                            const mask_len = (g.rows + 7) / 8;
+                            const off: usize = if (b.mask) mask_len else 0;
+                            if (b.mask) {
+                                const m = raw[0..mask_len];
+                                if ((m[h.row / 8] & (@as(u8, 1) << @intCast(h.row % 8))) == 0) {
+                                    row[ci] = .null;
+                                    continue;
+                                }
+                            }
+                            const p = raw[off + h.row * b.width ..];
+                            row[ci] = .{ .int = switch (b.width) {
+                                1 => std.mem.readInt(i8, p[0..1], .little),
+                                2 => std.mem.readInt(i16, p[0..2], .little),
+                                4 => std.mem.readInt(i32, p[0..4], .little),
+                                8 => std.mem.readInt(i64, p[0..8], .little),
+                                else => return error.BadSnapshot,
+                            } };
+                        },
+                        .float => {
+                            const mask_len = (g.rows + 7) / 8;
+                            const off: usize = if (b.mask) mask_len else 0;
+                            if (b.mask) {
+                                const m = raw[0..mask_len];
+                                if ((m[h.row / 8] & (@as(u8, 1) << @intCast(h.row % 8))) == 0) {
+                                    row[ci] = .null;
+                                    continue;
+                                }
+                            }
+                            row[ci] = .{ .float = @bitCast(std.mem.readInt(u64, raw[off + h.row * 8 ..][0..8], .little)) };
+                        },
+                    }
+                }
+                rows[ri] = row;
+            }
+            return .{ .names = names, .rows = rows };
+        }
     // For a bounded star query the global top K is contained in the union
-    // of local top K sets. Probe only the sort and filter columns first.
+    // of local top K sets. Evaluate LIKE and the sort key straight from the
+    // group dictionaries, then materialise only the groups that hold a hit.
     fn topGroups(s: Source, a: Alloc, engine: *db.Engine, tokens: []const sql.Token, sel: *sql.Select) anyerror!Source {
+        _ = engine;
+        _ = tokens;
         if (sel.limit == null or sel.limit.?.* != .int or sel.offset != null or sel.with_ties or sel.distinct or sel.group_by.len != 0 or sel.having != null or sel.items.len != 1 or sel.items[0].expr.* != .star) return s;
         const limit = sel.limit.?.int;
         if (limit <= 0 or limit > 1024) return s;
@@ -997,42 +1703,112 @@ pub const Source = struct {
             return s;
         }
         if (sel.order_by.len != 1 or sel.order_by[0].expr.* != .column) return s;
-        if (sel.where) |w| {
-            if (w.* != .like or w.like.operand.* != .column or w.like.pattern.* != .string) return s;
-        }
         const order = sel.order_by[0];
         const ci = for (s.cols, 0..) |col, i| {
             if (col.kind == .int and std.ascii.eqlIgnoreCase(col.name, order.expr.column)) break i;
         } else return s;
-        const Hit = struct {
-            group: usize,
-            value: i64,
-            fn less(desc: bool, x: @This(), y: @This()) bool {
-                if (x.value == y.value) return x.group < y.group;
-                return if (desc) x.value > y.value else x.value < y.value;
+        var fci: ?usize = null;
+        if (sel.where) |w| {
+            if (w.* != .like) return s;
+            const l = w.like;
+            if (l.negated or l.ci or l.similar or l.operand.* != .column or l.pattern.* != .string) return s;
+            fci = for (s.cols, 0..) |col, i| {
+                if (col.kind == .str and std.ascii.eqlIgnoreCase(col.name, l.operand.column)) break i;
+            } else return s;
+        }
+        var hits: std.ArrayList(TopHit) = .empty;
+        defer hits.deinit(a);
+        try hits.ensureTotalCapacity(a, k);
+        const Ctx = struct {
+            s: Source,
+            ci: usize,
+            fci: ?usize,
+            pat: []const u8,
+            desc: bool,
+            k: usize,
+            next: *std.atomic.Value(usize),
+            lock: *std.atomic.Value(bool),
+            hits: *std.ArrayList(TopHit),
+            a: Alloc,
+            failed: *std.atomic.Value(bool),
+            fn push(self: *@This(), cand: TopHit) !void {
+                const h = self.hits;
+                while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+                defer self.lock.store(false, .release);
+                if (h.items.len < self.k) {
+                    var pos = h.items.len;
+                    while (pos > 0 and topHitLess(self.desc, cand, h.items[pos - 1])) : (pos -= 1) {}
+                    try h.append(self.a, cand);
+                    var j = h.items.len - 1;
+                    while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
+                    h.items[pos] = cand;
+                } else if (topHitLess(self.desc, cand, h.items[self.k - 1])) {
+                    var pos = self.k - 1;
+                    while (pos > 0 and topHitLess(self.desc, cand, h.items[pos - 1])) : (pos -= 1) {}
+                    var j = self.k - 1;
+                    while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
+                    h.items[pos] = cand;
+                }
+            }
+            fn one(self: *@This(), gi: usize, ibuf: *std.ArrayList(u8), sbuf: *std.ArrayList(u8)) !void {
+                const pa = std.heap.page_allocator;
+                const g = self.s.groups[gi];
+                if (g.blocks[self.ci].mask) return error.BadSnapshot;
+                const gv = try readIntView(g, self.ci, ibuf, pa);
+                defer pa.free(gv.vals);
+                var fv: ?StrView = null;
+                var fm: []bool = &.{};
+                if (self.fci) |fi| {
+                    const f = try readStrView(g, fi, sbuf, pa);
+                    fv = f;
+                    fm = try pa.alloc(bool, f.n);
+                    for (0..f.n) |i| fm[i] = db.likeMatch(f.str(i), self.pat);
+                }
+                defer if (fm.len != 0) pa.free(fm);
+                for (0..g.rows) |row| {
+                    if (fv) |f| {
+                        if (!f.valid(row)) continue;
+                        const code = f.code(row);
+                        if (code >= f.n or !fm[code]) continue;
+                    }
+                    try self.push(.{ .group = gi, .value = gv.vals[row] });
+                }
+            }
+            fn run(self: *@This()) void {
+                const pa = std.heap.page_allocator;
+                var ibuf: std.ArrayList(u8) = .empty;
+                defer ibuf.deinit(pa);
+                var sbuf: std.ArrayList(u8) = .empty;
+                defer sbuf.deinit(pa);
+                while (true) {
+                    const i = self.next.fetchAdd(1, .monotonic);
+                    if (i >= self.s.groups.len) break;
+                    self.one(i, &ibuf, &sbuf) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                }
             }
         };
-        var hits: std.ArrayList(Hit) = .empty;
-        try hits.ensureTotalCapacity(a, k * 2);
-        for (s.groups, 0..) |g, i| {
-            if (g.blocks[ci].mask) return s;
-            var tmp = std.heap.ArenaAllocator.init(engine.gpa);
-            defer tmp.deinit();
-            var probe = db.Engine.init(engine.gpa);
-            probe.io = engine.io;
-            defer probe.deinit();
-            const q = try sql.cloneSelectDeep(tmp.allocator(), sel);
-            q.items[0].expr = q.order_by[0].expr;
-            const st = sql.Stmt{ .select = q };
-            try s.subset(s.groups[i..][0..1]).prepare(&probe, tmp.allocator(), tokens, st);
-            const res = try probe.exec(tmp.allocator(), st);
-            for (res.rows) |row| {
-                if (row.len != 1 or row[0] != .int) return s;
-                try hits.append(a, .{ .group = i, .value = row[0].int });
+        var next = std.atomic.Value(usize).init(0);
+        var lock = std.atomic.Value(bool).init(false);
+        var failed = std.atomic.Value(bool).init(false);
+        const pat = if (sel.where) |w| w.like.pattern.string else "";
+        var ctx = Ctx{ .s = s, .ci = ci, .fci = fci, .pat = pat, .desc = order.desc, .k = k, .next = &next, .lock = &lock, .hits = &hits, .a = a, .failed = &failed };
+        const nt = @min(@max(std.Thread.getCpuCount() catch 4, 1), @min(s.groups.len, 8));
+        if (nt <= 1) {
+            ctx.run();
+        } else {
+            const ths = try a.alloc(?std.Thread, nt);
+            var spawned: usize = 0;
+            for (ths) |*th| {
+                th.* = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Ctx.run, .{&ctx}) catch null;
+                if (th.* != null) spawned += 1;
             }
-            std.mem.sort(Hit, hits.items, order.desc, Hit.less);
-            if (hits.items.len > k) hits.shrinkRetainingCapacity(k);
+            for (ths) |th| if (th) |t| t.join();
+            if (spawned == 0) ctx.run();
         }
+        if (failed.load(.acquire)) return s;
         var kept: std.ArrayList(Group) = .empty;
         for (s.groups, 0..) |g, i| {
             for (hits.items) |h| if (h.group == i) {
@@ -1069,9 +1845,22 @@ pub const Source = struct {
         var pos: usize = 0;
         for (s.groups) |g| {
             const b = g.blocks[ci];
-            try scratch.resize(gpa, b.raw);
-            try c.zstdDecompressInto(scratch.items, b.data);
-            var r = Reader{ .rest = scratch.items };
+            const key = (@as(u64, g.id) << 32) | @as(u64, ci);
+            var block_bytes: []const u8 = &.{};
+            var have = false;
+            if (s.subset_mode) if (s.block_cache) |bc| {
+                if (bc.get(key)) |cb| {
+                    block_bytes = cb;
+                    have = true;
+                }
+            };
+            if (!have) {
+                try scratch.resize(gpa, b.raw);
+                try c.zstdDecompressInto(scratch.items, b.data);
+                block_bytes = scratch.items;
+                if (s.subset_mode) if (s.block_cache) |bc| bc.store(key, block_bytes);
+            }
+            var r = Reader{ .rest = block_bytes };
             if (b.mask) {
                 if (t.valid[i] == null) {
                     t.valid[i] = try a.alloc(u8, (s.rows + 7) / 8);

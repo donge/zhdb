@@ -83,7 +83,7 @@ def load(src, dst, schema):
         columns, batches = reader.schema, reader
     else:
         reader = pq.ParquetFile(src, pre_buffer=False)
-        columns, batches = reader.schema_arrow, reader.iter_batches(batch_size=131072)
+        columns, batches = reader.schema_arrow, reader.iter_batches(batch_size=int(os.environ.get("ZHDB_RG_ROWS", "131072")))
     if not 0 < len(columns) <= 4096 or len(set(n.lower() for n in columns.names)) != len(columns):
         raise ValueError("invalid columns")
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst) or ".", delete=False) as f:

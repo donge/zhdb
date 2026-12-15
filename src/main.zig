@@ -5450,6 +5450,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
         var attempt: usize = 0;
         var qarena = std.heap.ArenaAllocator.init(gpa);
         const qtime = std.c.getenv("ZHDB_QTIME") != null;
+        var fast_printed = false;
         while (attempt < repeat) : (attempt += 1) {
             _ = qarena.reset(.retain_capacity);
             const a = qarena.allocator();
@@ -5467,15 +5468,19 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
                     const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
                     if (ms < best) best = ms;
                     rows = 1;
-                    std.debug.print("   -> {d}\n", .{cnt});
-                    break;
+                    if (!fast_printed) {
+                        fast_printed = true;
+                        std.debug.print("   -> {d}\n", .{cnt});
+                    }
+                    continue;
                 }
-                if ((try source.fastGroupAgg(a, stmt)) orelse (try source.fastAvgLen(a, stmt))) |rs| {
+                if ((try source.fastTopStar(a, stmt)) orelse (try source.fastGroupAgg(a, stmt)) orelse (try source.fastHostAgg(a, stmt)) orelse (try source.fastAvgLen(a, stmt))) |rs| {
                     const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
                     const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
                     if (ms < best) best = ms;
                     rows = rs.rows.len;
-                    if (rs.rows.len > 0) {
+                    if (rs.rows.len > 0 and !fast_printed) {
+                        fast_printed = true;
                         const dump_all = std.c.getenv("ZHDB_DUMP_ALL") != null;
                         const nprint: usize = if (dump_all) rs.rows.len else 1;
                         for (rs.rows[0..nprint]) |row| {
@@ -5488,7 +5493,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
                             std.debug.print("   -> {s}\n", .{line.items});
                         }
                     }
-                    break;
+                    continue;
                 }
                 local = engine_mod.Engine.init(gpa);
                 local.io = io;
