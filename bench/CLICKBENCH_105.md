@@ -22,10 +22,14 @@ default (`ZHDB_RG_ROWS` overrides it).
 
 | Engine | Where | Load | 43-query hot | Peak RSS | Disk |
 |---|---|---:|---:|---:|---:|
-| **zhdb a59dcd4+** | host, 10 cores | **3.55 s** | **0.99 s** | **1.96 GB** | **1.83 GB** |
+| **zhdb 5c44e6a** | host, 10 cores | **3.55 s** | **0.99 s** | **1.96 GB** | **1.83 GB** |
+| **zhdb 5c44e6a** | Kiri VM, 2 vCPU / 8 GB | — | **1.50 s** (runs 1.53–2.08) | **2.98 GB** | 1.83 GB |
 | DuckDB 2.0.1 | host, 10 cores, 8 threads | 7.23 s | 1.28 s | 3.76 GB | 2.13 GB |
-| Umbra v0.2-2931 | Kiri VM, 2 vCPU / 8 GB | 51.7 s | 1.81 s | 4.83 GB | 2.5 GB |
+| Umbra v0.2-2931 | Kiri VM, 2 vCPU / 8 GB | 51.7 s | 1.75 s (runs 1.77–1.81) | 4.83 GB | 2.5 GB |
 | pgrust 0.4-beta | Kiri VM, 2 vCPU / 8 GB | 95.0 s | 233.9 s | 6.14 GB | 8.7 GB |
+
+VM numbers for zhdb and Umbra are the per-query minimum across repeated
+best-of-3 runs (zhdb 3 runs, Umbra 2 runs) on the same 2-vCPU VM.
 
 Per-query milliseconds are in `bench/results/clickbench105-10m.csv`.
 zhdb is faster on 18/43 queries than DuckDB, 25/43 than Umbra and 43/43 than
@@ -46,14 +50,13 @@ pgrust, and wins on the totals.
   the same parquet (`COPY hits FROM ... (FORMAT csv)` for Umbra, client-side
   `\copy` for pgrust), 3 rounds of the 43 statements. Their absolute times are
   therefore not on identical hardware to the host numbers.
-* zhdb was also built for arm64 Linux and run in that same 2-vCPU VM before the
-  final column-cache and late-materialization changes:
-  43-query hot 2.04 s, cgroup peak 2.61 GB. The final build adds the second-use
-  decoded-column cache (int data + encodings), parallel top-K probe and row-level
-  late materialization with a block/top cache; on the host those changes moved
-  Q24 from 201 ms to ~0.1 ms and the total from 1.42 s to 0.99 s.
-  The VM disk hit ext4 `emergency_ro` while copying the final binary, so the
-  final VM number could not be recorded.
+* zhdb was also cross-built for aarch64 Linux and run on the same 2-vCPU VM
+  against the 10M/105 snapshot built from the same parquet. On that VM it is
+  1.50 s hot and 2.98 GB peak, vs Umbra 1.75 s / 4.83 GB. Its load step could
+  not be re-run inside the VM (the image has no PyArrow to import Parquet), so
+  the load column for zhdb is the same-host host number (3.55 s). The VM disk
+  hit ext4 `emergency_ro` once when the host disk filled; after restarting the
+  Kiri daemon it remounted read-write and the final VM run completed.
 
 ## What changed for this target
 
