@@ -2126,6 +2126,21 @@ fn colIsUnique(t: *Table, ci: usize) bool {
     }
     if (t.uniq_state[ci] != 0) return t.uniq_state[ci] == 1;
     if (t.nrows > 20_000_000) {
+        // Most group-key columns repeat within the first few thousand rows.
+        // Reject those without scanning 100M rows to compute an exact NDV.
+        var sample = std.AutoHashMap(i64, void).init(t.heap);
+        defer sample.deinit();
+        sample.ensureTotalCapacity(65536) catch {};
+        const lim: usize = @min(t.nrows, 65536);
+        var si: usize = 0;
+        while (si < lim) : (si += 1) {
+            const v = t.data[ci].intAt(si);
+            if (sample.contains(v)) {
+                t.uniq_state[ci] = 2;
+                return false;
+            }
+            sample.put(v, {}) catch {};
+        }
         if (t.data[ci].i64Slice()) |arr| {
             var scratch = Scratch{};
             const d = countDistinctInts(t, t.heap, ci, arr, .{ .n = t.nrows }, &scratch) catch {
@@ -2302,7 +2317,9 @@ fn specIsCount(sp: AggSpec) bool {
 }
 
 fn tryNearUniqueTopK(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) !?QueryResult {
-    if (std.c.getenv("ZHDB_NO_NEAR") != null) return null;
+    // The sharded fastGroupAgg path is faster than scanning for near-unique
+    // keys on 100M rows; keep this rewrite available for explicit testing.
+    if (std.c.getenv("ZHDB_NEAR") == null) return null;
     if (sel.having != null or sel.group_by.len == 0 or sel.group_by.len > 4) return null;
     if (sel.order_by.len != 1 or !sel.order_by[0].desc or sel.limit == null) return null;
     const lim = switch (sel.limit.?.*) {
@@ -2492,6 +2509,9 @@ fn addSpecialRow(t: *Table, sp: anytype, specs: []const AggSpec, ri: u32) !void 
 
 fn uniqueGroupSelect(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) ?*sql.Select {
     if (std.c.getenv("ZHDB_NO_UNIQUE") != null) return null;
+    // Exact uniqueness is expensive on 100M-row near-unique int columns, and
+    // composite group keys are already handled efficiently by fastGroupAgg.
+    if (sel.group_by.len != 1) return null;
     if (sel.having != null or sel.group_by.len == 0 or sel.order_by.len == 0 or sel.limit == null) return null;
     var found = false;
     for (sel.group_by) |g| {
