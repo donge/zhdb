@@ -5463,7 +5463,11 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
             var local_ok = false;
             defer if (local_ok) local.deinit();
             if (groups) |source| {
-                if (try source.fastCountLike(a, stmt)) |cnt| {
+                var psource = source;
+                if (stmt == .select) {
+                    if (stmt.select.where) |w| psource = try source.pruneWhere(a, w);
+                }
+                if (try psource.fastCountLike(a, stmt)) |cnt| {
                     const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
                     const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
                     if (ms < best) best = ms;
@@ -5474,7 +5478,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
                     }
                     continue;
                 }
-                if ((try source.fastTopStar(a, stmt)) orelse (try source.fastGroupAgg(a, stmt)) orelse (try source.fastUrlTop(a, stmt)) orelse (try source.fastTopStr(a, stmt)) orelse (try source.fastCompositeAgg(a, stmt)) orelse (try source.fastHostAgg(a, stmt)) orelse (try source.fastAvgLen(a, stmt))) |rs| {
+                if ((try psource.fastScalarAgg(a, stmt)) orelse (try psource.fastIntHistogram(a, stmt)) orelse (try psource.fastTopStar(a, stmt)) orelse (try psource.fastGroupAgg(a, stmt)) orelse (try psource.fastUrlTop(a, stmt)) orelse (try psource.fastTopStr(a, stmt)) orelse (try psource.fastCompositeAgg(a, stmt)) orelse (try psource.fastHostAgg(a, stmt)) orelse (try psource.fastAvgLen(a, stmt))) |rs| {
                     const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
                     const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
                     if (ms < best) best = ms;
@@ -5498,7 +5502,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
                 local = engine_mod.Engine.init(gpa);
                 local.io = io;
                 local_ok = true;
-                try source.prepare(&local, a, parser.toks, stmt);
+                try psource.prepare(&local, a, parser.toks, stmt);
             }
             const active = if (groups != null) &local else engine;
             const res = active.exec(a, stmt) catch |e| {

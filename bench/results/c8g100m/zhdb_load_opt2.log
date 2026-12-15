@@ -1,0 +1,41 @@
++ cd /data
++ B=zhdb-bench-493077779132
++ P=zhdb105
++ rm -f /data/hits100m.zdb
+++ date +%s%N
++ t0=1797336331997245789
++ /usr/bin/time -v env ZHDB_ROW_GROUPS=1 ZHDB_STREAM_JOBS=16 ZHDB_PYTHON=/data/py/bin/python3 /data/zhdb.native copy /data/hits.tsv /data/hits100m.zdb --schema=/data/schema105.tsv
+99997497 rows, 105 columns, 8837385608 bytes
+	Command being timed: "env ZHDB_ROW_GROUPS=1 ZHDB_STREAM_JOBS=16 ZHDB_PYTHON=/data/py/bin/python3 /data/zhdb.native copy /data/hits.tsv /data/hits100m.zdb --schema=/data/schema105.tsv"
+	User time (seconds): 366.59
+	System time (seconds): 51.11
+	Percent of CPU this job got: 173%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 4:01.00
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 3793312
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 531
+	Minor (reclaiming a frame) page faults: 31585168
+	Voluntary context switches: 2235119
+	Involuntary context switches: 17835
+	Swaps: 0
+	File system inputs: 110458352
+	File system outputs: 17261040
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
++ rc=0
+++ date +%s%N
++ t1=1797336573004779567
++ echo 'ZHDB_LOAD_RC=0 WALL_MS=241007'
+ZHDB_LOAD_RC=0 WALL_MS=241007
++ ls -lh /data/hits100m.zdb
+-rw-------. 1 root root 8.3G Dec 15 12:09 /data/hits100m.zdb
++ echo LOAD_DONE
+LOAD_DONE
++ aws s3 cp /data/logs/load.log s3://zhdb-bench-493077779132/zhdb105/results/load.log
