@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
 MASK = np.uint64(0xFFFFFFFFFFFFFFFF)
@@ -144,6 +145,14 @@ def main():
         schema.append((name.strip(), ty.strip()))
 
     step = 250_000
+    if out.endswith(".csv"):
+        opts = pacsv.WriteOptions(include_header=False)
+        with open(out, "wb") as f:
+            for start in range(0, n, step):
+                m = min(step, n - start)
+                pacsv.write_csv(build(schema, start, m), f, opts)
+        print(f"wrote {out} {n} rows {len(schema)} cols (csv)")
+        return
     writer = None
     try:
         for start in range(0, n, step):

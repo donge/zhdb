@@ -27,6 +27,29 @@ def values(a):
     return memoryview(a.buffers()[1])[a.offset * size:(a.offset + len(a)) * size]
 
 
+def merge_batches(pending):
+    if len(pending) == 1:
+        return pending[0]
+    return pa.Table.from_batches(pending).combine_chunks().to_batches()[0]
+
+
+def grouped(batches):
+    target = int(os.getenv("ZHDB_RG_ROWS", "131072"))
+    pending = []
+    n = 0
+    for b in batches:
+        if not b.num_rows:
+            continue
+        pending.append(b)
+        n += b.num_rows
+        if n >= target:
+            yield merge_batches(pending)
+            pending = []
+            n = 0
+    if pending:
+        yield merge_batches(pending)
+
+
 def encode(a):
     k = kind(a.type)
     lo = hi = 0
@@ -76,8 +99,9 @@ def load(src, dst, schema):
                  "date": pa.string(), "timestamp": pa.timestamp("s")}
         fields = [item.strip().split(":") for item in header[8:].split("\t")]
         names = [name for name, _ in fields]
-        reader = csv.open_csv(src, csv.ReadOptions(column_names=names, block_size=32 << 20),
-            csv.ParseOptions(delimiter="\t", quote_char=False, ignore_empty_lines=False),
+        reader = csv.open_csv(src, csv.ReadOptions(column_names=names, block_size=int(os.environ.get("ZHDB_RG_CSV_BLOCK", str(8 << 20)))),
+            csv.ParseOptions(delimiter=",", ignore_empty_lines=False) if src.endswith(".csv")
+            else csv.ParseOptions(delimiter="\t", quote_char=False, ignore_empty_lines=False),
             csv.ConvertOptions(column_types={n: types[t] for n, t in fields},
                                null_values=["\\N", "NULL"], strings_can_be_null=True))
         columns, batches = reader.schema, reader
@@ -96,7 +120,7 @@ def load(src, dst, schema):
                 f.write(struct.pack("<BH", kind(field.type), len(name)) + name)
             rows = 0
             with ThreadPoolExecutor(jobs) as pool:
-                for batch in batches:
+                for batch in grouped(batches):
                     if not batch.num_rows:
                         continue
                     chunks = list(pool.map(encode, batch.columns))

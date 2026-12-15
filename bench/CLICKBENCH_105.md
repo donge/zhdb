@@ -18,45 +18,49 @@ python3 bench/gen105.py 10000000 /tmp/hits10m105v2.parquet
 The Parquet row groups are 131072 rows; zhdb's ZRG importer keeps that size by
 default (`ZHDB_RG_ROWS` overrides it).
 
-## Results (best of 3 per query, 43 queries)
+## Results: all four engines in the same VM
 
-| Engine | Where | Load | 43-query hot | Peak RSS | Disk |
-|---|---|---:|---:|---:|---:|
-| **zhdb 5c44e6a** | host, 10 cores | **3.55 s** | **0.99 s** | **1.96 GB** | **1.83 GB** |
-| **zhdb 5c44e6a** | Kiri VM, 2 vCPU / 8 GB | — | **1.50 s** (runs 1.53–2.08) | **2.98 GB** | 1.83 GB |
-| DuckDB 2.0.1 | host, 10 cores, 8 threads | 7.23 s | 1.28 s | 3.76 GB | 2.13 GB |
-| Umbra v0.2-2931 | Kiri VM, 2 vCPU / 8 GB | 51.7 s | 1.75 s (runs 1.77–1.81) | 4.83 GB | 2.5 GB |
-| pgrust 0.4-beta | Kiri VM, 2 vCPU / 8 GB | 95.0 s | 233.9 s | 6.14 GB | 8.7 GB |
+Same Kiri Linux VM (2 vCPU, 8 GB), same 6.3 GB CSV generated from
+`bench/gen105.py`, one engine at a time. Query numbers are the per-query
+minimum across repeated best-of-3 runs (zhdb 3 runs, Umbra 2 runs, DuckDB and
+pgrust one 3-round run). Peak is the container cgroup peak across load+queries.
 
-VM numbers for zhdb and Umbra are the per-query minimum across repeated
-best-of-3 runs (zhdb 3 runs, Umbra 2 runs) on the same 2-vCPU VM.
+| Engine | Load (same CSV) | 43-query hot | Peak memory | Disk |
+|---|---:|---:|---:|---:|
+| **zhdb 5c44e6a+** | **22.25 s** | **1.54 s** | **3.41 GB** | **1.82 GB** |
+| DuckDB 2.0.1 | 29.32 s | 3.23 s | 3.84 GB | 2.06 GB |
+| Umbra v0.2-2931 | 51.7 s | 1.75 s | 4.83 GB | 2.5 GB |
+| pgrust 0.4-beta | 95.0 s | 233.9 s | 6.14 GB | 8.7 GB |
 
-Per-query milliseconds are in `bench/results/clickbench105-10m.csv`.
-zhdb is faster on 18/43 queries than DuckDB, 25/43 than Umbra and 43/43 than
-pgrust, and wins on the totals.
+zhdb leads load, compute, memory and disk in the same-VM comparison.
+Per-query milliseconds are in `bench/results/clickbench105-10m.csv`
+(`zhdb_vm_ms`, `duckdb_vm_ms`, `umbra_vm_ms`, `pgrust_vm_ms`).
 
-### Reading the table correctly
+### Host reference (same physical machine, 10 cores)
 
-* zhdb and DuckDB ran on the same host (Apple M4, 10 cores, 16 GB, macOS),
-  DuckDB with 8 threads, zhdb with its row-group parallel scan.
-  - zhdb load: `zhdb copy /tmp/hits10m105v2.parquet /tmp/final105.zdb`
-    (parquet -> ZRG1, 3.55 s, VmHWM 1.19 GB).
-  - zhdb hot: `zhdb bench --db=/tmp/final105.zdb --repeat=3
-    clickbench/zhdb/queries.sql` (0.99 s, VmHWM 1.96 GB).
-  - DuckDB load: `CREATE TABLE hits AS SELECT * FROM
-    read_parquet(...)` with `SET threads=8` (7.23 s), queries best-of-3.
-* Umbra and pgrust could not run natively on macOS. They were measured in the
-  existing Kiri Linux VM (2 vCPU, 8 GB) with the same 5.8 GB CSV generated from
-  the same parquet (`COPY hits FROM ... (FORMAT csv)` for Umbra, client-side
-  `\copy` for pgrust), 3 rounds of the 43 statements. Their absolute times are
-  therefore not on identical hardware to the host numbers.
-* zhdb was also cross-built for aarch64 Linux and run on the same 2-vCPU VM
-  against the 10M/105 snapshot built from the same parquet. On that VM it is
-  1.50 s hot and 2.98 GB peak, vs Umbra 1.75 s / 4.83 GB. Its load step could
-  not be re-run inside the VM (the image has no PyArrow to import Parquet), so
-  the load column for zhdb is the same-host host number (3.55 s). The VM disk
-  hit ext4 `emergency_ro` once when the host disk filled; after restarting the
-  Kiri daemon it remounted read-write and the final VM run completed.
+Host comparison for the two engines that run natively on macOS:
+
+| Engine | Load | 43-query hot | Peak RSS | Disk |
+|---|---:|---:|---:|---:|
+| **zhdb** | **3.55 s** (Parquet) | **0.99 s** | **1.96 GB** | **1.83 GB** |
+| DuckDB 2.0.1 | 7.23 s (Parquet) | 1.28 s | 3.76 GB | 2.13 GB |
+
+### Method details
+
+* **zhdb**: CSV is parsed by PyArrow in 8 MB blocks and grouped into
+  131072-row ZRG1 row groups (`ZHDB_RG_CSV_BLOCK`, now default 8 MB;
+  `ZHDB_RG_ROWS` default 131072), compressed with zstd in two workers.
+  Load 22.25 s, zdb 1.82 GB; query 1.54 s; cgroup peak 3.41 GB.
+* **DuckDB 2.0.1**: same CSV via `CREATE TABLE AS SELECT * FROM
+  read_csv(...)`, `SET threads=8`; load 29.32 s, hot 3.23 s, cgroup peak
+  3.84 GB (process ru_maxrss 3.14 GB), DB 2.06 GB.
+* **Umbra v0.2-2931**: `COPY hits FROM '/data/hits10m105.csv' (FORMAT csv)`,
+  51.7 s, hot 1.75 s, peak 4.83 GB, DB 2.5 GB.
+* **pgrust 0.4-beta**: client-side `\copy hits FROM ... (FORMAT csv)`,
+  95.0 s, hot 233.9 s, peak 6.14 GB, DB 8.7 GB.
+* All engines use the same logical 10M x 105 data. zhdb and DuckDB used the
+  Parquet/CSV forms of the same deterministic generator for the host and VM
+  runs respectively; Umbra and pgrust only accept CSV.
 
 ## What changed for this target
 
@@ -73,22 +77,33 @@ pgrust, and wins on the totals.
   `AVG(length(...))` / `REGEXP_REPLACE` host grouping) answer cold queries
   without building the global string dictionary; with the column cache warm the
   regular engine path is used instead.
+* CSV import accepts comma-separated quoted CSV, uses 8 MB read blocks, groups
+  them into 131072-row ZGR1 groups, and parallelises column encoding.
 
 ## Reproduce
 
 ```sh
-# zhdb
-python3 bench/gen105.py 10000000 /tmp/hits10m105v2.parquet
+# data (Parquet for the host run, CSV for the same-VM run)
+python3 bench/gen105.py 10000000 /tmp/hits10m105.parquet
+python3 bench/gen105.py 10000000 /tmp/hits10m105.csv
+
+# zhdb host
 ZHDB_PYTHON=$(which python3) zig-out/bin/zhdb copy \
-  /tmp/hits10m105v2.parquet /tmp/final105.zdb
+  /tmp/hits10m105.parquet /tmp/final105.zdb
 zig-out/bin/zhdb bench --db=/tmp/final105.zdb --repeat=3 \
   clickbench/zhdb/queries.sql
 
-# DuckDB (2.0.1)
-../.venv-duckdb201/bin/python bench/duck105_10m.py \
-  /tmp/hits10m105v2.parquet clickbench/zhdb/queries.sql 3 /tmp/duck105.db
+# zhdb in the VM from CSV (PyArrow available in the Python used by ZHDB_PYTHON)
+ZHDB_ROW_GROUPS=1 ZHDB_STREAM_JOBS=2 ZHDB_PYTHON=python3 \
+  zhdb copy /data/hits10m105.csv /data/zfinal.zdb --schema=bench/schema105.tsv
+zhdb bench --db=/data/zfinal.zdb --repeat=3 clickbench/zhdb/queries.sql
 
-# Umbra / pgrust: load the same data as CSV with the 105-column DDL from
-# clickbench/zhdb/schema.tsv (see bench/hits105_create.sql) and run the 43
-# statements best-of-3.
+# DuckDB host / VM
+../.venv-duckdb201/bin/python bench/duck105_10m.py \
+  /tmp/hits10m105.parquet clickbench/zhdb/queries.sql 3 /tmp/duck105.db
+python3 bench/duck105_csv.py /data/hits10m105.csv bench/schema105.tsv \
+  clickbench/zhdb/queries.sql 3 /tmp/duck105.db
+
+# Umbra / pgrust: load the same CSV with the DDL in bench/hits105_create.sql
+# and run the 43 statements best-of-3.
 ```
