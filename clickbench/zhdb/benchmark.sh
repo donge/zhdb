@@ -1,6 +1,8 @@
 #!/bin/bash
 # ClickBench driver for zhdb (draft; see README.md).
 export BENCH_DOWNLOAD_SCRIPT="download-hits-parquet-single"
+# Official ClickBench caching rule: query result and late-pipeline caches must be disabled.
+export ZHDB_CLICKBENCH_COMPLIANT=1
 # zhdb keeps a durable snapshot and serves PostgreSQL on localhost.
 export BENCH_RESTARTABLE=yes
 export BENCH_DURABLE=yes

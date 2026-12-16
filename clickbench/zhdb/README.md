@@ -42,7 +42,15 @@ workers merge local candidates and fetch only winning rows. Fetching a row
 still decompresses its column frame. Unsupported expressions use the SQL
 engine, which also rechecks filters on projected rows. A shared cache retains decoded
 full-range text columns up to `ZHDB_RG_CACHE_MB` MiB of payload (default
-512, zero disables it). It admits columns that fit and does not evict them.
+1024, zero disables it). It admits columns that fit and does not evict them.
+`COUNT(*)` with a case-sensitive `LIKE` predicate evaluates the pattern on
+each group's local dictionary and counts matching codes without building the
+global dictionary. Grouped queries over one string key (COUNT, MIN, and
+COUNT(DISTINCT), filtered by LIKE or NOT LIKE) aggregate inside each row group
+and merge only per-group results; `AVG(length(col))` reads lengths from the
+local dictionary. When the group key has millions of local dictionary entries
+the scan falls back to the regular decode-and-group path, which is cheaper than
+merging that many keys.
 Partial projections and numeric data are released after the statement.
 Memory use still depends on projected columns, concurrency and dictionary size. Decoded dictionaries use 32-bit
 offsets. ZRG1 serves read-only SELECTs on `hits` and does not support

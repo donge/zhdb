@@ -94,6 +94,13 @@ pub fn main(init: std.process.Init) !void {
             if (guard_thread) |th| th.join();
         }
         if (db_path) |dp| {
+            var has_db = true;
+            if (std.Io.Dir.cwd().openFile(io, dp, .{})) |f0| {
+                f0.close(io);
+            } else |err| {
+                if (err == error.FileNotFound) has_db = false else return err;
+            }
+            if (has_db) {
             const f0 = try std.Io.Dir.cwd().openFile(io, dp, .{});
             const fsize = (try f0.stat(io)).size;
             f0.close(io);
@@ -161,6 +168,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             } else {
                 try loadSnapshot(&engine, io, gpa, dp, null);
+            }
             }
         } else if (load_path) |lp| try loadFile(&engine, io, gpa, lp);
         if (wal_path) |wp| {
@@ -5450,6 +5458,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
         var attempt: usize = 0;
         var qarena = std.heap.ArenaAllocator.init(gpa);
         const qtime = std.c.getenv("ZHDB_QTIME") != null;
+        var fast_printed = false;
         while (attempt < repeat) : (attempt += 1) {
             _ = qarena.reset(.retain_capacity);
             const a = qarena.allocator();
@@ -5459,11 +5468,49 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
             var parser = sql.Parser.init(a, q) catch continue;
             const stmt = parser.parseStatement() catch continue;
             var local: engine_mod.Engine = undefined;
-            defer if (groups != null) local.deinit();
+            var local_ok = false;
+            defer if (local_ok) local.deinit();
             if (groups) |source| {
+                var psource = source;
+                if (stmt == .select) {
+                    if (stmt.select.where) |w| psource = try source.pruneWhere(a, w);
+                }
+                if (try psource.fastCountLike(a, stmt)) |cnt| {
+                    const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
+                    const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
+                    if (ms < best) best = ms;
+                    rows = 1;
+                    if (!fast_printed) {
+                        fast_printed = true;
+                        std.debug.print("   -> {d}\n", .{cnt});
+                    }
+                    continue;
+                }
+                if ((try psource.fastScalarAgg(a, stmt)) orelse (try psource.fastIntHistogram(a, stmt)) orelse (try psource.fastTopStar(a, stmt)) orelse (try psource.fastGroupAgg(a, stmt)) orelse (try psource.fastUrlTop(a, stmt)) orelse (try psource.fastTopStr(a, stmt)) orelse (try psource.fastCompositeAgg(a, stmt)) orelse (try psource.fastHostAgg(a, stmt)) orelse (try psource.fastAvgLen(a, stmt))) |rs| {
+                    const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
+                    const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
+                    if (ms < best) best = ms;
+                    rows = rs.rows.len;
+                    if (rs.rows.len > 0 and !fast_printed) {
+                        fast_printed = true;
+                        const dump_all = std.c.getenv("ZHDB_DUMP_ALL") != null;
+                        const nprint: usize = if (dump_all) rs.rows.len else 1;
+                        for (rs.rows[0..nprint]) |row| {
+                            var line = std.ArrayList(u8).empty;
+                            defer line.deinit(a);
+                            for (row, 0..) |v, ci| {
+                                if (ci > 0) try line.append(a, '\t');
+                                try line.appendSlice(a, try engine_mod.formatValue(a, v));
+                            }
+                            std.debug.print("   -> {s}\n", .{line.items});
+                        }
+                    }
+                    continue;
+                }
                 local = engine_mod.Engine.init(gpa);
                 local.io = io;
-                try source.prepare(&local, a, parser.toks, stmt);
+                local_ok = true;
+                try psource.prepare(&local, a, parser.toks, stmt);
             }
             const active = if (groups != null) &local else engine;
             const res = active.exec(a, stmt) catch |e| {

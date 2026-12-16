@@ -535,13 +535,18 @@ fn dataLen(self: *Table, ci: usize) usize {
 }
 
 pub fn buildIntEncoding(self: *Table, a: std.mem.Allocator, ci: usize) !void {
+    return self.buildIntEncodingForce(a, ci, false);
+}
+
+pub fn buildIntEncodingForce(self: *Table, a: std.mem.Allocator, ci: usize, force: bool) !void {
     const c = self.cols[ci];
     if (c.kind != .int) return;
+    if (self.enc[ci] != null) return;
 if (encSkipped(c.name)) return;
 if (self.dataLen(ci) < self.nrows) return;
 if (ci < self.dict_ndv.len and self.dict_ndv[ci] > 0 and (proj_mode or self.dict_ndv[ci] > @as(u32, @intCast(self.nrows / 4)))) return;
 if (std.c.getenv("ZHDB_NO_INTENC") != null) return; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
-for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) return;
+for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (!force and st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) return;
 } }
 if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)) {
     var uniq = std.AutoHashMap(i64, void).init(self.heap);
@@ -609,12 +614,18 @@ pub fn parallelFor(rows: usize, count: usize, ctx: anytype, comptime run: fn (@T
 }
 
 pub fn buildEncodings(self: *Table, a: std.mem.Allocator) !void {
-    const ICtx = struct { t: *Table, a: std.mem.Allocator };
-    try parColumns(ICtx{ .t = self, .a = a }, struct {
-        fn run(c: ICtx, ci: usize) anyerror!void {
-            try c.t.buildIntEncoding(c.a, ci);
-        }
-    }.run);
+    return self.buildEncodingsOpt(a, true);
+}
+
+pub fn buildEncodingsOpt(self: *Table, a: std.mem.Allocator, int_enc: bool) !void {
+    if (int_enc) {
+        const ICtx = struct { t: *Table, a: std.mem.Allocator };
+        try parColumns(ICtx{ .t = self, .a = a }, struct {
+            fn run(c: ICtx, ci: usize) anyerror!void {
+                try c.t.buildIntEncoding(c.a, ci);
+            }
+        }.run);
+    }
 for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; if (self.enc[ci] != null) continue; const strs0 = self.data[ci].strs; if (strs0.dict_ids.len < self.nrows and strs0.offsets.len < self.nrows + 1) continue; if (strs0.dict_ids.len >= self.nrows and strs0.offsets.len > 1) { const ndv = strs0.offsets.len - 1; const eids = @constCast(strs0.dict_ids[0..self.nrows]); const efirst = try a.alloc(u32, ndv); @memset(efirst, std.math.maxInt(u32)); var ecounts: []u32 = &.{}; if (ndv <= 64 * 1024 * 1024) { ecounts = try a.alloc(u32, ndv); @memset(ecounts, 0); for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); ecounts[u] += 1; } } else { for (eids, 0..) |id, ri| { const u: usize = id; if (efirst[u] == std.math.maxInt(u32)) efirst[u] = @intCast(ri); } } var erank: []u32 = &.{}; var eby: []u32 = &.{}; if (ndv > 1 and ndv <= 100_000) { const eord = try a.alloc(u32, ndv); const erk = try a.alloc(u32, ndv); for (eord, 0..) |*o, i| o.* = @intCast(i); const ECtx = struct { offs: []const u32, bytes: []const u8, fn less(ctx: @This(), x: u32, y: u32) bool { return std.mem.order(u8, ctx.bytes[ctx.offs[x]..ctx.offs[x + 1]], ctx.bytes[ctx.offs[y]..ctx.offs[y + 1]]) == .lt; } }; std.mem.sort(u32, eord, ECtx{ .offs = strs0.offsets, .bytes = strs0.bytes }, ECtx.less); for (eord, 0..) |id, pos| erk[id] = @intCast(pos); erank = erk; eby = eord; } self.enc[ci] = .{ .ids = eids, .first = efirst, .counts = ecounts, .rank = erank, .byrank = eby }; continue; } const strs = self.data[ci].strs; const ids = try a.alloc(u32, self.nrows); var first = std.ArrayList(u32).empty;
 var map = std.StringHashMap(u32).init(self.heap); defer map.deinit(); for (0..self.nrows) |ri| { const gop = try map.getOrPut(strs.at(ri)); if (!gop.found_existing) { gop.value_ptr.* = @intCast(first.items.len);
 try first.append(a, @intCast(ri)); } ids[ri] = @intCast(gop.value_ptr.*); } const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls_s = self.valid.len > ci and self.valid[ci] != null;
@@ -2120,9 +2131,24 @@ fn colIsUnique(t: *Table, ci: usize) bool {
     }
     if (t.uniq_state[ci] != 0) return t.uniq_state[ci] == 1;
     if (t.nrows > 20_000_000) {
+        // Most group-key columns repeat within the first few thousand rows.
+        // Reject those without scanning 100M rows to compute an exact NDV.
+        var sample = std.AutoHashMap(i64, void).init(t.heap);
+        defer sample.deinit();
+        sample.ensureTotalCapacity(65536) catch {};
+        const lim: usize = @min(t.nrows, 65536);
+        var si: usize = 0;
+        while (si < lim) : (si += 1) {
+            const v = t.data[ci].intAt(si);
+            if (sample.contains(v)) {
+                t.uniq_state[ci] = 2;
+                return false;
+            }
+            sample.put(v, {}) catch {};
+        }
         if (t.data[ci].i64Slice()) |arr| {
             var scratch = Scratch{};
-            const d = countDistinctInts(t, t.heap, arr, .{ .n = t.nrows }, &scratch) catch {
+            const d = countDistinctInts(t, t.heap, ci, arr, .{ .n = t.nrows }, &scratch) catch {
                 t.uniq_state[ci] = 2;
                 return false;
             };
@@ -2296,7 +2322,9 @@ fn specIsCount(sp: AggSpec) bool {
 }
 
 fn tryNearUniqueTopK(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) !?QueryResult {
-    if (std.c.getenv("ZHDB_NO_NEAR") != null) return null;
+    // The sharded fastGroupAgg path is faster than scanning for near-unique
+    // keys on 100M rows; keep this rewrite available for explicit testing.
+    if (std.c.getenv("ZHDB_NEAR") == null) return null;
     if (sel.having != null or sel.group_by.len == 0 or sel.group_by.len > 4) return null;
     if (sel.order_by.len != 1 or !sel.order_by[0].desc or sel.limit == null) return null;
     const lim = switch (sel.limit.?.*) {
@@ -2486,6 +2514,9 @@ fn addSpecialRow(t: *Table, sp: anytype, specs: []const AggSpec, ri: u32) !void 
 
 fn uniqueGroupSelect(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select) ?*sql.Select {
     if (std.c.getenv("ZHDB_NO_UNIQUE") != null) return null;
+    // Exact uniqueness is expensive on 100M-row near-unique int columns, and
+    // composite group keys are already handled efficiently by fastGroupAgg.
+    if (sel.group_by.len != 1) return null;
     if (sel.having != null or sel.group_by.len == 0 or sel.order_by.len == 0 or sel.limit == null) return null;
     var found = false;
     for (sel.group_by) |g| {
@@ -3517,16 +3548,54 @@ out[si] = v; reused = true; break; } } } if (reused) continue; var max_abs: u64 
 const a: u64 = @intCast(if (v < 0) -%v else v); if (a > max_abs) max_abs = a; } const limit: u128 = @as(u128, max_abs) * n; if (limit > @as(u128, std.math.maxInt(i64))) continue; const groups = n / 16;
 var total: i64 = 0; if (dvals.i64Slice()) |vals| { if (groups > 0) total = f(@ptrCast(vals.ptr), groups); var j: usize = groups * 16; while (j < n) : (j += 1) total += vals[j]; } else {
 var j: usize = 0; while (j < n) : (j += 1) total += dvals.intAt(j); } out[si] = total; } return out; } fn countDistinctI64(t: *Table, alloc: std.mem.Allocator, col: usize, sel: Sel, s: *Scratch) !i64 {
-if (!t.data[col].isInt()) return 0; if (t.data[col].i64Slice()) |a| return countDistinctInts(t, alloc, a, sel, s); const tmp = try alloc.alloc(i64, t.nrows); defer alloc.free(tmp);
-for (0..t.nrows) |i| tmp[i] = t.data[col].intAt(i); return countDistinctInts(t, alloc, tmp, sel, s); } fn countDistinctDense(alloc: std.mem.Allocator, arr: []const u32, sel: Sel, dcount: usize) !i64 {
+if (!t.data[col].isInt()) return 0; if (t.data[col].i64Slice()) |a| return countDistinctInts(t, alloc, col, a, sel, s); const tmp = try alloc.alloc(i64, t.nrows); defer alloc.free(tmp);
+for (0..t.nrows) |i| tmp[i] = t.data[col].intAt(i); return countDistinctInts(t, alloc, col, tmp, sel, s); } fn countDistinctDense(alloc: std.mem.Allocator, arr: []const u32, sel: Sel, dcount: usize) !i64 {
 const n = sel.len(); if (n == 0 or dcount == 0) return 0; const words = (dcount + 63) / 64; const T = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); const bits = try alloc.alloc(u64, words * T); defer alloc.free(bits);
 @memset(bits, 0); const W = struct { arr: []const u32, sel: Sel, bits: []u64, start: usize, end: usize, fn run(self: *@This()) void { var i = self.start; while (i < self.end) : (i += 1) {
 const id: u64 = self.arr[self.sel.at(i)]; self.bits[@intCast(id >> 6)] |= @as(u64, 1) << @intCast(id & 63); } } }; var workers = try alloc.alloc(W, T); defer alloc.free(workers); var threads: [16]?std.Thread = undefined;
 const chunk = (n + T - 1) / T; for (0..T) |t| { const s0 = t * chunk; const e0 = @min(s0 + chunk, n); workers[t] = .{ .arr = arr, .sel = sel, .bits = bits[t * words .. (t + 1) * words], .start = s0, .end = e0 };
 threads[t] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[t]}) catch null; if (threads[t] == null) W.run(&workers[t]); if (threads[t] == null) workers[t].run(); }
 for (0..T) |t| if (threads[t]) |th| th.join(); var total: i64 = 0; for (0..words) |w| { var acc: u64 = 0; for (0..T) |t| acc |= bits[t * words + w]; total += @popCount(acc); } return total;
-} inline fn fibHash(bits: u6, v: i64) u64 { const h = @as(u64, @bitCast(v)) *% 0x9E3779B97F4A7C15; return h >> @intCast(64 - @as(u32, bits)); } fn countDistinctInts(t: *Table, alloc: std.mem.Allocator, arr: []const i64, sel: Sel, s: *Scratch) !i64 {
-_ = t; const n = sel.len(); if (n == 0) return 0; const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); profReset(); const buckets = try alloc.alloc(usize, T + 1); defer alloc.free(buckets);
+} inline fn fibHash(bits: u6, v: i64) u64 { const h = @as(u64, @bitCast(v)) *% 0x9E3779B97F4A7C15; return h >> @intCast(64 - @as(u32, bits)); } fn countDistinctDenseShift(alloc: std.mem.Allocator, arr: []const i64, sel: Sel, lo: i64, span: usize) !i64 {
+    const words = (span + 63) / 64;
+    const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
+    const bits = try alloc.alloc(u64, words * T);
+    defer alloc.free(bits);
+    @memset(bits, 0);
+    const W = struct {
+        arr: []const i64, sel: Sel, bits: []u64, lo: i64, start: usize, end: usize,
+        fn run(self: *@This()) void {
+            var i = self.start;
+            while (i < self.end) : (i += 1) {
+                const v: u64 = @intCast(self.arr[self.sel.at(i)] - self.lo);
+                self.bits[@intCast(v >> 6)] |= @as(u64, 1) << @intCast(v & 63);
+            }
+        }
+    };
+    var workers = try alloc.alloc(W, T);
+    defer alloc.free(workers);
+    var threads: [16]?std.Thread = undefined;
+    const n = sel.len();
+    const chunk = (n + T - 1) / T;
+    for (0..T) |t| {
+        const s0 = t * chunk;
+        const e0 = @min(s0 + chunk, n);
+        workers[t] = .{ .arr = arr, .sel = sel, .bits = bits[t * words .. (t + 1) * words], .lo = lo, .start = s0, .end = e0 };
+        threads[t] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, W.run, .{&workers[t]}) catch null;
+        if (threads[t] == null) W.run(&workers[t]);
+    }
+    for (0..T) |t| if (threads[t]) |th| th.join();
+    var total: i64 = 0;
+    for (0..words) |w| {
+        var acc: u64 = 0;
+        for (0..T) |t| acc |= bits[t * words + w];
+        total += @popCount(acc);
+    }
+    return total;
+}
+fn countDistinctInts(t: *Table, alloc: std.mem.Allocator, col: usize, arr: []const i64, sel: Sel, s: *Scratch) !i64 {
+const n = sel.len(); if (n == 0) return 0;
+if (col < t.stats.len) { if (t.stats[col]) |st| { if (st.len > 0) { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64); for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (span <= (1 << 26)) return countDistinctDenseShift(alloc, arr, sel, lo, @as(usize, @intCast(span)) + 1); } } } const T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16); profReset(); const buckets = try alloc.alloc(usize, T + 1); defer alloc.free(buckets);
 @memset(buckets, 0); for (0..n) |i| { const b: usize = @intCast(fibHash(3, arr[sel.at(i)]) & (T - 1)); buckets[b + 1] += 1; } for (1..T + 1) |k| buckets[k] += buckets[k - 1]; const part_reuse = s.alloc(i64, n);
 const part = part_reuse orelse try alloc.alloc(i64, n); defer if (part_reuse == null) alloc.free(part); const cur = try alloc.alloc(usize, T); defer alloc.free(cur); @memcpy(cur, buckets[0..T]);
 for (0..n) |i| { const v = arr[sel.at(i)]; const b: usize = @intCast(fibHash(3, v) & (T - 1)); part[cur[b]] = v; cur[b] += 1; } prof("cd:scatter"); const W = struct { vals: []const i64,
@@ -6152,7 +6221,7 @@ const ts = 8; for (0..ts) |ti| { const s0 = ti * chunk; const e0 = @min(s0 + chu
 threads[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, R.run, .{&workers[ti]}) catch null; if (threads[ti] == null) workers[ti].run(); } for (0..ts) |ti| if (threads[ti]) |th| th.join();
 const vals = try alloc.alloc(Value, specs.len); for (specs, 0..) |sp, si| { vals[si] = .{ .int = if (sp.kind == .min) lo[si] else hi[si] }; } return try emitScalar(t, alloc, sel, specs, vals);
 } } if (group_cols.items.len == 0 and specs.len == 1 and specs[0].kind == .count_distinct and specs[0].col >= 0 and selection.len() >= 100_000) { const ci: usize = @intCast(specs[0].col);
-const cnt: ?i64 = switch (t.data[ci]) { .ints => if (t.enc[ci]) |e| try countDistinctDense(alloc, e.ids, selection, e.first.len) else try countDistinctI64(t, alloc, ci, selection, s),
+const cnt: ?i64 = switch (t.data[ci]) { .ints, .ints8, .ints16, .ints32 => if (t.enc[ci]) |e| try countDistinctDense(alloc, e.ids, selection, e.first.len) else try countDistinctI64(t, alloc, ci, selection, s),
 .strs => if (t.enc[ci]) |e| try countDistinctDense(alloc, e.ids, selection, e.first.len) else try countDistinctStr(t, alloc, ci, selection), else => null, }; prof("agg:scalar-distinct");
 if (cnt) |c| { const vals = try alloc.alloc(Value, 1); vals[0] = .{ .int = c }; const r = try emitScalar(t, alloc, sel, specs, vals); prof("agg:emit"); return r; } } if (group_cols.items.len == 0 and selection.len() >= 100_000) {
 var parallel_ok = true; for (specs) |sp| if (sp.kind == .count_distinct) { parallel_ok = false; }; if (parallel_ok) { var pre: ?[]?i64 = null; defer if (pre) |p| alloc.free(p); if (full_scan and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null and !disable_jit) pre = try jitPrecompute(t, alloc, specs);
