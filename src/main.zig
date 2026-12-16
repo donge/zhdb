@@ -94,6 +94,13 @@ pub fn main(init: std.process.Init) !void {
             if (guard_thread) |th| th.join();
         }
         if (db_path) |dp| {
+            var has_db = true;
+            if (std.Io.Dir.cwd().openFile(io, dp, .{})) |f0| {
+                f0.close(io);
+            } else |err| {
+                if (err == error.FileNotFound) has_db = false else return err;
+            }
+            if (has_db) {
             const f0 = try std.Io.Dir.cwd().openFile(io, dp, .{});
             const fsize = (try f0.stat(io)).size;
             f0.close(io);
@@ -161,6 +168,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             } else {
                 try loadSnapshot(&engine, io, gpa, dp, null);
+            }
             }
         } else if (load_path) |lp| try loadFile(&engine, io, gpa, lp);
         if (wal_path) |wp| {

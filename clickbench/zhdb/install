@@ -30,21 +30,19 @@ if [[ ! -x ./zhdb ]]; then
         tar -xJf "$zig_tar" -C "$tool_dir/zig" --strip-components=1
     fi
     rm -rf "$tool_dir/src"
-    if [[ -n "${ZHDB_SOURCE_URL:-}" ]]; then
-        src_tar="$tool_dir/source.tar.gz"
-        curl -fsSL --retry 5 --retry-all-errors -o "$src_tar" "$ZHDB_SOURCE_URL"
-        mkdir -p "$tool_dir/src"
-        tar -xzf "$src_tar" -C "$tool_dir/src" --strip-components=1
-        support_rev="${ZHDB_SUPPORT_REV:-e8a6dfcc9ddfc75668c6b5d623ab46a27d3ef47e}"
-        mkdir -p "$tool_dir/src/deps/zhdb-support"
-        curl -fsSL --retry 5 --retry-all-errors -o "$tool_dir/support.tar.gz" \
-            "https://github.com/donge/zhdb-support/archive/${support_rev}.tar.gz"
-        tar -xzf "$tool_dir/support.tar.gz" -C "$tool_dir/src/deps/zhdb-support" --strip-components=1
-    else
-        git clone --depth 1 --branch "${ZHDB_SOURCE_REF:-main}" \
-            --recurse-submodules --shallow-submodules \
-            https://github.com/donge/zhdb.git "$tool_dir/src"
-    fi
+    src_ref="${ZHDB_SOURCE_REF:-main}"
+    src_url="${ZHDB_SOURCE_URL:-https://github.com/donge/zhdb/archive/refs/heads/${src_ref}.tar.gz}"
+    src_tar="$tool_dir/source.tar.gz"
+    curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o "$src_tar" "$src_url"
+    mkdir -p "$tool_dir/src"
+    tar -xzf "$src_tar" -C "$tool_dir/src" --strip-components=1
+    support_rev="${ZHDB_SUPPORT_REV:-e8a6dfcc9ddfc75668c6b5d623ab46a27d3ef47e}"
+    support_url="${ZHDB_SUPPORT_URL:-https://github.com/donge/zhdb-support/archive/${support_rev}.tar.gz}"
+    support_tar="$tool_dir/support.tar.gz"
+    curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o "$support_tar" "$support_url"
+    rm -rf "$tool_dir/src/deps/zhdb-support"
+    mkdir -p "$tool_dir/src/deps/zhdb-support"
+    tar -xzf "$support_tar" -C "$tool_dir/src/deps/zhdb-support" --strip-components=1
     (
         cd "$tool_dir/src"
         ZIG_GLOBAL_CACHE_DIR="$tool_dir/zig-global" \
