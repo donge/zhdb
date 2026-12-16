@@ -107,7 +107,24 @@ def load(src, dst, schema):
         columns, batches = reader.schema, reader
     else:
         reader = pq.ParquetFile(src, pre_buffer=False)
-        columns, batches = reader.schema_arrow, reader.iter_batches(batch_size=int(os.environ.get("ZHDB_RG_ROWS", "131072")))
+        columns = reader.schema_arrow
+        event_date_idx = None
+        fields = list(columns)
+        for i, field in enumerate(columns):
+            if field.name.lower() == "eventdate" and pa.types.is_integer(field.type):
+                fields[i] = pa.field(field.name, pa.string(), nullable=field.nullable, metadata=field.metadata)
+                event_date_idx = i
+        if event_date_idx is not None:
+            columns = pa.schema(fields, metadata=columns.metadata)
+            raw_batches = reader.iter_batches(batch_size=int(os.environ.get("ZHDB_RG_ROWS", "131072")))
+            def make_batches():
+                for batch in raw_batches:
+                    cols = list(batch.columns)
+                    cols[event_date_idx] = cols[event_date_idx].cast(pa.int32()).cast(pa.date32()).cast(pa.string())
+                    yield pa.RecordBatch.from_arrays(cols, schema=columns)
+            batches = make_batches()
+        else:
+            batches = reader.iter_batches(batch_size=int(os.environ.get("ZHDB_RG_ROWS", "131072")))
     if not 0 < len(columns) <= 4096 or len(set(n.lower() for n in columns.names)) != len(columns):
         raise ValueError("invalid columns")
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst) or ".", delete=False) as f:

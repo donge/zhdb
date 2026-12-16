@@ -8,8 +8,8 @@ if [[ "$(id -u)" != "0" ]]; then SUDO="sudo"; fi
 
 if ! command -v psql >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
     $SUDO apt-get update
-    $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        postgresql-client curl xz-utils build-essential libicu-dev libzstd-dev python3-venv
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        postgresql-client curl xz-utils git build-essential libicu-dev libzstd-dev python3-venv
 fi
 
 if [[ ! -x ./zhdb ]]; then
@@ -29,12 +29,22 @@ if [[ ! -x ./zhdb ]]; then
         mkdir -p "$tool_dir/zig"
         tar -xJf "$zig_tar" -C "$tool_dir/zig" --strip-components=1
     fi
-    src_url="${ZHDB_SOURCE_URL:-https://github.com/donge/zhdb/archive/refs/heads/main.tar.gz}"
-    src_tar="$tool_dir/source.tar.gz"
-    curl -fsSL --retry 5 --retry-all-errors -o "$src_tar" "$src_url"
     rm -rf "$tool_dir/src"
-    mkdir -p "$tool_dir/src"
-    tar -xzf "$src_tar" -C "$tool_dir/src" --strip-components=1
+    if [[ -n "${ZHDB_SOURCE_URL:-}" ]]; then
+        src_tar="$tool_dir/source.tar.gz"
+        curl -fsSL --retry 5 --retry-all-errors -o "$src_tar" "$ZHDB_SOURCE_URL"
+        mkdir -p "$tool_dir/src"
+        tar -xzf "$src_tar" -C "$tool_dir/src" --strip-components=1
+        support_rev="${ZHDB_SUPPORT_REV:-e8a6dfcc9ddfc75668c6b5d623ab46a27d3ef47e}"
+        mkdir -p "$tool_dir/src/deps/zhdb-support"
+        curl -fsSL --retry 5 --retry-all-errors -o "$tool_dir/support.tar.gz" \
+            "https://github.com/donge/zhdb-support/archive/${support_rev}.tar.gz"
+        tar -xzf "$tool_dir/support.tar.gz" -C "$tool_dir/src/deps/zhdb-support" --strip-components=1
+    else
+        git clone --depth 1 --branch "${ZHDB_SOURCE_REF:-main}" \
+            --recurse-submodules --shallow-submodules \
+            https://github.com/donge/zhdb.git "$tool_dir/src"
+    fi
     (
         cd "$tool_dir/src"
         ZIG_GLOBAL_CACHE_DIR="$tool_dir/zig-global" \
