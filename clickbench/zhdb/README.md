@@ -33,9 +33,14 @@ It replaces the destination only after flushing the new snapshot.
 
 `serve` and `bench` map the snapshot and index its block locations. A SELECT
 decodes referenced columns into a statement-local table. Simple integer
-comparisons can skip groups. Limited star queries with a single non-null
-integer sort key and optional simple LIKE can probe each group for the top
-candidates before fetching full rows. A shared cache retains decoded
+comparisons can skip groups. For simple scans, workers evaluate integer equality
+and literal substring LIKE predicates on row groups in parallel. They check
+each local dictionary entry once and filter row IDs before materializing
+projected columns. Exact COUNT(*) filters combine local counts. For
+SELECT * with a limit up to 1024 and a single non-null integer order key,
+workers merge local candidates and fetch only winning rows. Fetching a row
+still decompresses its column frame. Unsupported expressions use the SQL
+engine, which also rechecks filters on projected rows. A shared cache retains decoded
 full-range text columns up to `ZHDB_RG_CACHE_MB` MiB of payload (default
 512, zero disables it). It admits columns that fit and does not evict them.
 Partial projections and numeric data are released after the statement.

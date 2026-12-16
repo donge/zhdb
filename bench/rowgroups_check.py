@@ -37,6 +37,18 @@ SELECT count(*) FROM hits WHERE id > 200000;
     assert run('bench', '--db=db', 'q') == [
         '131075\t181074\t131074\t65537.5', '131073\t\\N',
         '131074\tend\t50000\t0.5', '0']
+    Path('q').write_text("""
+SELECT count(*) FROM hits WHERE label LIKE '%end%';
+SELECT count(*) FROM hits WHERE cost = 1 AND label LIKE '%end%';
+SELECT count(*) FROM hits WHERE label LIKE '%missing%';
+SELECT * FROM hits WHERE label LIKE '%x%' ORDER BY id DESC LIMIT 2;
+SELECT * FROM hits ORDER BY id DESC LIMIT 4;
+SELECT * FROM hits LIMIT 1;
+""")
+    assert run('bench', '--db=db', 'q') == [
+        '2', '1', '0', '131071\tx\t1\t0.5', '131070\tx\t1\t0.5',
+        '131074\tend\t50000\t0.5', '131073\t\\N\t1\t0.5',
+        '131072\tend\t1\t0.5', '131071\tx\t1\t0.5', '0\tx\t1\t0.5']
     # Damage the first column of group 1. Projection and group pruning
     # should still work, while reading that block must fail.
     data = bytearray(Path('db').read_bytes())
@@ -47,6 +59,10 @@ SELECT count(*) FROM hits WHERE id > 200000;
     Path('bad').write_bytes(data)
     Path('q').write_text('SELECT count(*) FROM hits; SELECT sum(cost) FROM hits; SELECT id FROM hits WHERE id = 131074;')
     assert run('bench', '--db=bad', 'q') == ['131075', '181074', '131074']
+    # No matching rows in the damaged group. Neither the order key nor the
+    # result projection should touch the damaged ID page.
+    Path('q').write_text("SELECT * FROM hits WHERE label LIKE '%end%' ORDER BY id LIMIT 1;")
+    assert run('bench', '--db=bad', 'q') == ['131072\tend\t1\t0.5']
     Path('q').write_text('SELECT sum(id) FROM hits;')
     run('bench', '--db=bad', 'q', fail=True)
     # Derived dictionary IDs are not row numbers. The second host first

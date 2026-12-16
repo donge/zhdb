@@ -568,19 +568,24 @@ fn parColumns(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void
 }
 
 pub fn parallelScan(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {
+    return parallelFor(ctx.t.nrows, ctx.t.cols.len, ctx, run);
+}
+
+pub fn parallelFor(rows: usize, count: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {
     const CtxT = @TypeOf(ctx);
     // Thread spawn only pays off on bulk loads; keep small tables sequential.
-    if (ctx.t.nrows < 200_000 or ctx.t.cols.len < 2) {
-        for (0..ctx.t.cols.len) |ci| try run(ctx, ci);
+    if (rows < 200_000 or count < 2) {
+        for (0..count) |ci| try run(ctx, ci);
         return;
     }
-    const T = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16, ctx.t.cols.len);
+    const T = @min(@max(std.Thread.getCpuCount() catch 4, 1), 16, count);
     const S = struct {
         ctx: CtxT,
+        count: usize,
         next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         err: std.atomic.Value(u16) = .init(0),
         fn work(s: *@This()) void {
-            const n = s.ctx.t.cols.len;
+            const n = s.count;
             while (true) {
                 const ci = s.next.fetchAdd(1, .monotonic);
                 if (ci >= n) return;
@@ -592,7 +597,7 @@ pub fn parallelScan(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerro
             }
         }
     };
-    var st = S{ .ctx = ctx };
+    var st = S{ .ctx = ctx, .count = count };
     var ths: [16]?std.Thread = undefined;
     for (0..T) |i| {
         ths[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, S.work, .{&st}) catch null;
