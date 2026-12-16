@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
     const zstd_lib = b.option([]const u8, "zstd-lib", "path to libzstd for cross builds") orelse "";
     const icu_include = b.option([]const u8, "icu-include", "path to ICU headers for cross builds") orelse "/usr/include";
+    const icu_lib = b.option([]const u8, "icu-lib", "path to libicu for cross builds") orelse "";
 
     const exe = b.addExecutable(.{
         .name = "zhdb",
@@ -16,7 +17,7 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.link_libc = true;
     exe.linker_allow_shlib_undefined = true;
-    linkPlatformLibs(b, exe.root_module, target.result.os.tag, zstd_lib, icu_include);
+    linkPlatformLibs(b, exe.root_module, target.result.os.tag, zstd_lib, icu_include, icu_lib);
     const support = b.dependency("zhdb_support", .{ .target = target, .optimize = optimize });
     exe.root_module.addImport("btree", support.module("btree"));
     exe.root_module.addImport("lz4", support.module("lz4"));
@@ -53,7 +54,7 @@ pub fn build(b: *std.Build) void {
     });
     unit.root_module.link_libc = true;
     unit.linker_allow_shlib_undefined = true;
-    linkPlatformLibs(b, unit.root_module, target.result.os.tag, zstd_lib, icu_include);
+    linkPlatformLibs(b, unit.root_module, target.result.os.tag, zstd_lib, icu_include, icu_lib);
     unit.root_module.addImport("btree", support.module("btree"));
     unit.root_module.addImport("lz4", support.module("lz4"));
     unit.root_module.addImport("regex", support.module("regex"));
@@ -80,7 +81,7 @@ pub fn build(b: *std.Build) void {
 /// iconv lives in glibc on Linux and in libiconv/libicucore on macOS. Linking
 /// them unconditionally breaks Linux builds (and CI), so only request the
 /// platform libraries that actually exist.
-fn linkPlatformLibs(b: *std.Build, mod: *std.Build.Module, os: std.Target.Os.Tag, zstd_lib: []const u8, icu_include: []const u8) void {
+fn linkPlatformLibs(b: *std.Build, mod: *std.Build.Module, os: std.Target.Os.Tag, zstd_lib: []const u8, icu_include: []const u8, icu_lib: []const u8) void {
     if (os == .macos or os == .linux) {
         if (zstd_lib.len > 0) mod.addLibraryPath(.{ .cwd_relative = zstd_lib });
         mod.linkSystemLibrary("zstd", .{});
@@ -91,6 +92,7 @@ fn linkPlatformLibs(b: *std.Build, mod: *std.Build.Module, os: std.Target.Os.Tag
             mod.linkSystemLibrary("icucore", .{});
         },
         .linux => {
+            if (icu_lib.len > 0) mod.addLibraryPath(.{ .cwd_relative = icu_lib });
             mod.linkSystemLibrary("icuuc", .{});
             mod.addCSourceFile(.{
                 .file = b.path("src/icu_shim.c"),

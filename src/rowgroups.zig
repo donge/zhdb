@@ -1917,6 +1917,18 @@ pub const Source = struct {
             selrows: std.ArrayList(u32) = .empty,
             keybuf: std.ArrayList(u8) = .empty,
             ibuf: std.ArrayList(u8) = .empty,
+            local_arena: std.heap.ArenaAllocator,
+            local_map: std.StringHashMap(u64),
+            fn addShard(sh: *Shard, key: []const u8, cnt: u64) !void {
+                while (sh.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+                defer sh.lock.store(false, .release);
+                const salloc = sh.arena.allocator();
+                const gop = try sh.map.getOrPut(key);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try salloc.dupe(u8, key);
+                    gop.value_ptr.* = cnt;
+                } else gop.value_ptr.* += cnt;
+            }
             fn run(w: *@This()) void {
                 defer {
                     for (&w.sbufs) |*b| b.deinit(pa);
@@ -1925,12 +1937,24 @@ pub const Source = struct {
                     w.selrows.deinit(pa);
                     w.keybuf.deinit(pa);
                     w.ibuf.deinit(pa);
+                    w.local_map.deinit();
+                    w.local_arena.deinit();
                 }
                 while (true) {
                     const gi = w.next.fetchAdd(1, .monotonic);
                     if (gi >= w.s.groups.len) break;
                     w.one(w.s.groups[gi]) catch |e| {
                         w.err.store(@intFromError(e), .release);
+                        return;
+                    };
+                }
+                var it = w.local_map.iterator();
+                while (it.next()) |e| {
+                    const key = e.key_ptr.*;
+                    const h = std.hash.Wyhash.hash(0, key);
+                    const sh = &w.shards[(@as(usize, @truncate(h)) ^ @as(usize, @truncate(h >> 32))) & (NSH - 1)];
+                    addShard(sh, key, e.value_ptr.*) catch |e2| {
+                        w.err.store(@intFromError(e2), .release);
                         return;
                     };
                 }
@@ -2031,16 +2055,11 @@ pub const Source = struct {
                     try w.keybuf.appendSlice(pa, tmp[0..4]);
                     try w.keybuf.appendSlice(pa, dst);
 
-                    const h = std.hash.Wyhash.hash(0, w.keybuf.items);
-                    const sh = &w.shards[(@as(usize, @truncate(h)) ^ @as(usize, @truncate(h >> 32))) & (NSH - 1)];
-                    while (sh.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
-                    defer sh.lock.store(false, .release);
-                    const salloc = sh.arena.allocator();
-                    const gop = try sh.map.getOrPut(w.keybuf.items);
-                    if (!gop.found_existing) {
-                        gop.key_ptr.* = try salloc.dupe(u8, w.keybuf.items);
-                        gop.value_ptr.* = 1;
-                    } else gop.value_ptr.* += 1;
+                    const lgop = try w.local_map.getOrPut(w.keybuf.items);
+                    if (!lgop.found_existing) {
+                        lgop.key_ptr.* = try w.local_arena.allocator().dupe(u8, w.keybuf.items);
+                        lgop.value_ptr.* = 1;
+                    } else lgop.value_ptr.* += 1;
                 }
             }
         };
@@ -2052,7 +2071,8 @@ pub const Source = struct {
         defer pa.free(workers);
         var ths: [16]?std.Thread = undefined;
         for (0..nt) |ti| {
-            workers[ti] = .{ .s = s, .spec = spec, .shards = shards, .next = &next, .err = &err, .sbufs = @splat(.empty) };
+            workers[ti] = .{ .s = s, .spec = spec, .shards = shards, .next = &next, .err = &err, .sbufs = @splat(.empty), .local_arena = std.heap.ArenaAllocator.init(pa), .local_map = undefined };
+            workers[ti].local_map = std.StringHashMap(u64).init(workers[ti].local_arena.allocator());
             ths[ti] = if (nt > 1) std.Thread.spawn(.{ .stack_size = 1 << 20 }, Worker.run, .{&workers[ti]}) catch null else null;
         }
         if (nt == 1) workers[0].run();
@@ -2198,10 +2218,22 @@ pub const Source = struct {
                 try w.counts.resize(pa, v.n);
                 @memset(w.counts.items, 0);
                 if (v.mask == null) {
-                    for (0..g.rows) |row| {
-                        const code = v.code(row);
-                        if (code >= v.n) return error.BadSnapshot;
-                        w.counts.items[code] += 1;
+                    switch (v.width) {
+                        1 => for (v.codes[0..g.rows]) |code| {
+                            if (code >= v.n) return error.BadSnapshot;
+                            w.counts.items[code] += 1;
+                        },
+                        2 => for (0..g.rows) |row| {
+                            const code: usize = std.mem.readInt(u16, v.codes[row * 2 ..][0..2], .little);
+                            if (code >= v.n) return error.BadSnapshot;
+                            w.counts.items[code] += 1;
+                        },
+                        4 => for (0..g.rows) |row| {
+                            const code: usize = std.mem.readInt(u32, v.codes[row * 4 ..][0..4], .little);
+                            if (code >= v.n) return error.BadSnapshot;
+                            w.counts.items[code] += 1;
+                        },
+                        else => return error.BadSnapshot,
                     }
                 } else {
                     for (0..g.rows) |row| {
@@ -2337,8 +2369,11 @@ pub const Source = struct {
             .count_star => {},
         };
         if (all_cached) return null;
-        var only_group_filter = spec.cmp_preds.len == 0 and spec.int_preds.len == 0;
+        var only_group_filter = spec.int_preds.len == 0;
         for (spec.preds) |pr| {
+            if (!std.ascii.eqlIgnoreCase(pr.col, spec.group)) only_group_filter = false;
+        }
+        for (spec.cmp_preds) |pr| {
             if (!std.ascii.eqlIgnoreCase(pr.col, spec.group)) only_group_filter = false;
         }
         // Merging a group key costs a global hash insert. Bail out when the
@@ -2950,31 +2985,51 @@ pub const Source = struct {
                 var buf: std.ArrayList(u8) = .empty;
                 defer buf.deinit(pa);
                 const v = try readStrView(g, self.ci, &buf, pa);
-                // Every occurrence of a dictionary ID has the same text.
-                // Decode the host and compare the minimum just once per key.
-                const counts = try pa.alloc(u32, v.n);
+                const lens = try pa.alloc(u32, v.n);
+                defer pa.free(lens);
+                for (0..v.n) |i| lens[i] = @intCast(v.str(i).len);
+                const counts = try pa.alloc(u64, v.n);
                 defer pa.free(counts);
                 @memset(counts, 0);
-                for (0..g.rows) |row| {
-                    if (!v.valid(row)) continue;
-                    const code = v.code(row);
-                    if (code >= v.n) return error.BadSnapshot;
-                    counts[code] += 1;
+                if (v.mask == null) {
+                    switch (v.width) {
+                        1 => for (v.codes[0..g.rows]) |code| {
+                            if (code >= v.n) return error.BadSnapshot;
+                            if (lens[code] != 0) counts[code] += 1;
+                        },
+                        2 => for (0..g.rows) |row| {
+                            const code: usize = std.mem.readInt(u16, v.codes[row * 2 ..][0..2], .little);
+                            if (code >= v.n) return error.BadSnapshot;
+                            if (lens[code] != 0) counts[code] += 1;
+                        },
+                        4 => for (0..g.rows) |row| {
+                            const code: usize = std.mem.readInt(u32, v.codes[row * 4 ..][0..4], .little);
+                            if (code >= v.n) return error.BadSnapshot;
+                            if (lens[code] != 0) counts[code] += 1;
+                        },
+                        else => return error.BadSnapshot,
+                    }
+                } else {
+                    for (0..g.rows) |row| {
+                        if (!v.valid(row)) continue;
+                        const code = v.code(row);
+                        if (code >= v.n) return error.BadSnapshot;
+                        if (lens[code] != 0) counts[code] += 1;
+                    }
                 }
                 var local = std.StringHashMap(HostAcc).init(pa);
                 defer local.deinit();
                 for (0..v.n) |code| {
                     if (counts[code] == 0) continue;
-                    const m = v.str(code);
-                    if (m.len == 0) continue;
-                    const h = hostOf(m) orelse m;
+                    const text = v.str(code);
+                    const h = hostOf(text) orelse text;
                     const gop = try local.getOrPut(h);
                     if (!gop.found_existing) gop.value_ptr.* = .{};
                     gop.value_ptr.count += counts[code];
-                    gop.value_ptr.sum += @as(u64, counts[code]) * m.len;
+                    gop.value_ptr.sum += counts[code] * lens[code];
                     if (gop.value_ptr.min) |oldm| {
-                        if (std.mem.order(u8, m, oldm) == .lt) gop.value_ptr.min = m;
-                    } else gop.value_ptr.min = m;
+                        if (std.mem.order(u8, text, oldm) == .lt) gop.value_ptr.min = text;
+                    } else gop.value_ptr.min = text;
                 }
                 var lit = local.iterator();
                 while (lit.next()) |e| try self.merge.add(e.key_ptr.*, e.value_ptr.*);
@@ -3090,14 +3145,14 @@ pub const Source = struct {
                 hits: *std.ArrayList(TopRow),
                 a: Alloc,
                 failed: *std.atomic.Value(bool),
-                fn push(self: *@This(), cand: TopRow) !void {
-                    const h = self.hits;
-                    while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
-                    defer self.lock.store(false, .release);
+                local: std.ArrayList(TopRow) = .empty,
+                fn insertLocal(self: *@This(), cand: TopRow) !void {
+                    const lan = std.heap.c_allocator;
+                    const h = &self.local;
                     if (h.items.len < self.k) {
                         var pos = h.items.len;
                         while (pos > 0 and topRowLess(self.desc, cand, h.items[pos - 1])) : (pos -= 1) {}
-                        try h.append(self.a, cand);
+                        try h.append(lan, cand);
                         var j = h.items.len - 1;
                         while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
                         h.items[pos] = cand;
@@ -3107,6 +3162,28 @@ pub const Source = struct {
                         var j = self.k - 1;
                         while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
                         h.items[pos] = cand;
+                    }
+                }
+                fn mergeLocal(self: *@This()) !void {
+                    if (self.local.items.len == 0) return;
+                    while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+                    defer self.lock.store(false, .release);
+                    const h = self.hits;
+                    for (self.local.items) |cand| {
+                        if (h.items.len < self.k) {
+                            var pos = h.items.len;
+                            while (pos > 0 and topRowLess(self.desc, cand, h.items[pos - 1])) : (pos -= 1) {}
+                            try h.append(self.a, cand);
+                            var j = h.items.len - 1;
+                            while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
+                            h.items[pos] = cand;
+                        } else if (topRowLess(self.desc, cand, h.items[self.k - 1])) {
+                            var pos = self.k - 1;
+                            while (pos > 0 and topRowLess(self.desc, cand, h.items[pos - 1])) : (pos -= 1) {}
+                            var j = self.k - 1;
+                            while (j > pos) : (j -= 1) h.items[j] = h.items[j - 1];
+                            h.items[pos] = cand;
+                        }
                     }
                 }
                 fn one(self: *@This(), gi: usize, ibuf: *std.ArrayList(u8), sbuf: *std.ArrayList(u8)) !void {
@@ -3130,7 +3207,7 @@ pub const Source = struct {
                             const code = f.code(row);
                             if (code >= f.n or !fm[code]) continue;
                         }
-                        try self.push(.{ .group = gi, .row = row, .value = gv.vals[row] });
+                        try self.insertLocal(.{ .group = gi, .row = row, .value = gv.vals[row] });
                     }
                 }
                 fn run(self: *@This()) void {
@@ -3147,6 +3224,10 @@ pub const Source = struct {
                             return;
                         };
                     }
+                    self.mergeLocal() catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
                 }
             };
             const pat = if (sel.where) |w| w.like.pattern.string else "";
@@ -3159,19 +3240,24 @@ pub const Source = struct {
             var next = std.atomic.Value(usize).init(0);
             var lock = std.atomic.Value(bool).init(false);
             var failed = std.atomic.Value(bool).init(false);
-            var ctx = Ctx{ .s = s, .oci = oci, .fci = fci, .pat = pat, .desc = order.desc, .k = k, .next = &next, .lock = &lock, .hits = &hits, .a = a, .failed = &failed };
             const nt = @min(@max(std.Thread.getCpuCount() catch 4, 1), @min(s.groups.len, 16));
+            const ctxs = try std.heap.c_allocator.alloc(Ctx, nt);
+            defer std.heap.c_allocator.free(ctxs);
             if (nt <= 1) {
-                ctx.run();
+                ctxs[0] = .{ .s = s, .oci = oci, .fci = fci, .pat = pat, .desc = order.desc, .k = k, .next = &next, .lock = &lock, .hits = &hits, .a = a, .failed = &failed };
+                ctxs[0].run();
+                ctxs[0].local.deinit(std.heap.c_allocator);
             } else {
                 const ths = try a.alloc(?std.Thread, nt);
-                var spawned: usize = 0;
-                for (ths) |*th| {
-                    th.* = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Ctx.run, .{&ctx}) catch null;
-                    if (th.* != null) spawned += 1;
+                for (0..nt) |ti| {
+                    ctxs[ti] = .{ .s = s, .oci = oci, .fci = fci, .pat = pat, .desc = order.desc, .k = k, .next = &next, .lock = &lock, .hits = &hits, .a = a, .failed = &failed };
+                    ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, Ctx.run, .{&ctxs[ti]}) catch null;
                 }
-                for (ths) |th| if (th) |t| t.join();
-                if (spawned == 0) ctx.run();
+                for (0..nt) |ti| if (ths[ti]) |th| th.join() else {
+                    ctxs[ti].run();
+                };
+                // ensure all local lists released
+                for (0..nt) |ti| ctxs[ti].local.deinit(std.heap.c_allocator);
             }
             if (failed.load(.acquire)) return null;
             if (s.top_cache) |tc| tc.put(tkey, hits.items);
