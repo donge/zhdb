@@ -138,3 +138,43 @@ next performance work should target the compliant path (notably Q13 on a
 fresh server, which currently scans/groups SearchPhrase without the cross-query
 column cache, plus the remaining row-group fast paths) before submitting an
 official performance result.
+
+## Latest-main compliant optimization validation (2026-12-16)
+
+Pulled `origin/main` (`26f445c`, `eecd522`, `610dc91`: parallel row-group
+filtering/selection and shard top-K reduction), rebased the compliant
+optimization commit (`5f616bb`: Q13 high-cardinality fallback, thread-local
+top-K, host/composite/URL fast-path reductions), then validated on a fresh
+**Ubuntu 24.04.4 LTS arm64 / c8g.4xlarge / 500 GB gp2** instance with the
+official ClickBench driver (`BENCH_CONCURRENT_DURATION=60` for this
+comparison run):
+
+| Metric | P0 compliant baseline | Latest compliant | Change |
+|---|---:|---:|---:|
+| Load (Athena Parquet) | 57.156 s | **55.705 s** | -2.5% |
+| Data size | 8,836,936,011 B | 8,836,936,011 B | equal |
+| Startup | 0.567 s | 0.573 s | ~equal |
+| Cold 43-query total | 105.525 s | **96.885 s** | **-8.2%** |
+| Hot 43-query total | 25.363 s | **15.096 s** | **-40.5% (1.68x)** |
+| 10-connection QPS (60 s) | 1.583 (0 err) | 1.483 (0 err) | run variance |
+
+Biggest hot-query gains:
+
+- Q13 `SearchPhrase` group/count: **10.041 s -> 0.092 s** (cold 9.85 -> 1.08 s)
+- Q34 `URL` group/count: 1.256 s -> 1.124 s
+- Q35 `1, URL` group/count: 1.203 s -> 1.075 s
+- Q29 host aggregation: 1.177 s -> 1.144 s
+- Q20 `UserID = ...`: 0.364 s -> 0.319 s
+
+Correctness: `bench/rowgroups_check.py` passes in both normal and compliant
+mode; on official Parquet all 43 query outputs (row counts and first-row
+values) match the P0 reference exactly; generated result JSON passes
+`validate-results.py --base`. Logs are in
+`bench/results/c8g100m/clickbench_latest/`.
+
+Context: this 15.096 s compliant official-harness result is slower than the
+earlier 8.06 s internal `zhdb bench` number because result/stat caches are
+disabled and the official driver restarts the server plus drops OS caches for
+each cold query. It remains slower than DuckDB (11.92 s) and pgrust (9.94 s)
+on hot queries, but is faster than Umbra (24.56 s) and substantially ahead of
+the previous compliant run.
