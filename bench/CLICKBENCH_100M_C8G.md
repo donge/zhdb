@@ -95,3 +95,46 @@ cancelled. The on-demand optimization instances `i-0a61f2a48c0627242` and
 `i-0ea402a56d82c43af` were terminated after extracting the final logs, and
 their gp3 volumes (`vol-086ef1d3261f2f598`, `vol-067f9419d18c2e570`) were
 deleted with the instances.
+
+## ClickBench-compliant P0 validation (2026-12-16)
+
+**Important:** the 8.06 s number above was measured with the internal
+`zhdb bench --repeat=3` driver and includes result/late-pipeline caches. The
+official ClickBench rules require query result caches to be disabled, so
+**8.06 s is not a compliant submission number**. A compliant mode was added
+(`ZHDB_CLICKBENCH_COMPLIANT=1`, set by `clickbench/zhdb/benchmark.sh`) which
+disables `TopCache` result caches and the `StatCache` aggregate cache while
+keeping source-data column caching, zone-map pruning, and row-group local
+dictionary fast paths.
+
+The compliant run was performed on a fresh **Ubuntu 24.04.4 LTS arm64**
+`c8g.4xlarge` with the official **500 GB gp2** root volume (no manual volume
+tuning), using the official ClickBench `lib/benchmark-common.sh` and
+`lib/download-hits-parquet-single` (official Athena `hits.parquet`):
+
+- Load: **57.156 s** for 99,997,497 rows / 105 columns
+- Data size: **8,836,936,011 B**
+- Startup: **0.567 s**
+- Cold query total (43 queries, first try): **105.525 s**
+- Hot query total (43 queries, best of tries 2/3): **25.363 s**
+- 43/43 queries executed successfully
+- 10-connection concurrent-QPS test: **1.583 QPS**, error ratio **0.0**
+  in the 60 s validation run, and **1.432 QPS**, error ratio **0.0** in a
+  separate full **600 s** run (server RSS peak sampled ~23.3 GiB, no OOM)
+  (`concurrent600.log`, `concurrent600_rss.log`)
+- `validate-results.py --base ...` passed for the generated
+  `results/20261216/c8g.4xlarge.json`
+- Archived run artifacts: `bench/results/c8g100m/clickbench_p0/`
+
+`install` was also made self-contained for a fresh Ubuntu 24.04 VM: it
+downloads Zig 0.17.0 and the zhdb source/support archives, builds the binary,
+creates a Python venv with PyArrow 21.0.0, and verifies the importer. The
+parquet importer now normalizes the official Athena parquet dirty-schema
+`EventDate` integer days since epoch into ISO date text, matching the
+canonical ClickBench schema and fixing queries Q37-Q43 on official Parquet.
+
+The compliant run is still slower than the cache-assisted internal number;
+next performance work should target the compliant path (notably Q13 on a
+fresh server, which currently scans/groups SearchPhrase without the cross-query
+column cache, plus the remaining row-group fast paths) before submitting an
+official performance result.
