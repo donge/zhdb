@@ -2102,6 +2102,8 @@ pub const Source = struct {
     pub fn fastUrlTop(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
         if (stmt != .select) return null;
         const spec = parseUrlTop(s, stmt.select, a) orelse return null;
+        // Null is a separate SQL group, not an empty string dictionary key.
+        for (s.groups) |g| if (g.blocks[spec.url_ci].mask) return null;
         const ukey = mixKey(mixKey(mixKey(0x55524c54, @intCast(spec.url_ci)), spec.limit), @intFromBool(spec.prefix_const));
         if (!s.subset_mode) if (s.top_cache) |tc| {
             if (try tc.getRows(ukey, a)) |rs| return rs;
@@ -2109,7 +2111,7 @@ pub const Source = struct {
         const pa = std.heap.page_allocator;
         const NSH: usize = 64;
         const Pair = struct { text: []const u8, count: u32, hash: u32 };
-        const UrlEntry = struct { off: u32, len: u32, hash: u32, count: u64 };
+        const UrlEntry = struct { off: u32, len: u32, hash: u32, count: u32 };
         const Shard = struct {
             lock: std.atomic.Value(bool) = .init(false),
             tab: []u32 = &.{},
@@ -2163,6 +2165,7 @@ pub const Source = struct {
             }
         };
         const shards = try pa.alloc(Shard, NSH);
+        defer pa.free(shards);
         for (shards) |*sh| sh.* = .{};
         defer for (shards) |*sh| sh.deinit();
 
@@ -2217,7 +2220,8 @@ pub const Source = struct {
                     const sh = (@as(usize, h) ^ (@as(usize, h) >> 16)) & (NSH - 1);
                     try w.lists[sh].append(pa, .{ .text = text, .count = cnt, .hash = h });
                 }
-                for (0..NSH) |si| {
+                for (0..NSH) |step| {
+                    const si = (step + g.id) % NSH;
                     const list = w.lists[si].items;
                     if (list.len == 0) continue;
                     try w.shards[si].addBatch(list);
@@ -2235,44 +2239,53 @@ pub const Source = struct {
             workers[ti] = .{ .s = s, .spec = spec, .shards = shards, .next = &next, .err = &err };
             ths[ti] = if (nt > 1) std.Thread.spawn(.{ .stack_size = 1 << 20 }, Worker.run, .{&workers[ti]}) catch null else null;
         }
-        if (nt == 1) workers[0].run();
+        for (ths[0..nt]) |th| {
+            if (th != null) break;
+        } else if (nt != 0) workers[0].run();
         for (ths[0..nt]) |th| if (th) |t| t.join();
         const ec = err.load(.acquire);
         if (ec != 0) return @errorFromInt(ec);
 
         const Out = struct { key: []const u8, count: u64 };
-        const TopCmp = struct {
+        // Keys have already been merged into disjoint shards. Each shard
+        // can discard all but its own K winners before the final reduction.
+        const Reduce = struct {
+            shards: []Shard,
+            winners: []Out,
+            k: usize,
+
             fn before(x: Out, y: Out) bool {
                 if (x.count != y.count) return x.count > y.count;
                 return std.mem.order(u8, x.key, y.key) == .lt;
             }
-        };
-        var top_list: std.ArrayList(Out) = .empty;
-        defer top_list.deinit(pa);
-        const kk = spec.limit;
-        try top_list.ensureTotalCapacity(pa, kk);
-        var total_entries: usize = 0;
-        for (shards) |*sh| {
-            for (sh.entries.items) |e| {
-                total_entries += 1;
-                const cand = Out{ .key = sh.bytes.items[e.off..][0..e.len], .count = e.count };
-                if (top_list.items.len < kk) {
-                    var pos = top_list.items.len;
-                    while (pos > 0 and TopCmp.before(cand, top_list.items[pos - 1])) : (pos -= 1) {}
-                    try top_list.append(pa, cand);
-                    var j = top_list.items.len - 1;
-                    while (j > pos) : (j -= 1) top_list.items[j] = top_list.items[j - 1];
-                    top_list.items[pos] = cand;
-                } else if (TopCmp.before(cand, top_list.items[kk - 1])) {
-                    var pos = kk - 1;
-                    while (pos > 0 and TopCmp.before(cand, top_list.items[pos - 1])) : (pos -= 1) {}
-                    var j = kk - 1;
-                    while (j > pos) : (j -= 1) top_list.items[j] = top_list.items[j - 1];
-                    top_list.items[pos] = cand;
+            fn insert(top: *std.ArrayList(Out), cand: Out) void {
+                if (top.items.len == top.capacity) {
+                    if (!before(cand, top.items[top.items.len - 1])) return;
+                    top.items.len -= 1;
+                }
+                var pos = top.items.len;
+                top.appendAssumeCapacity(cand);
+                while (pos > 0 and before(cand, top.items[pos - 1])) : (pos -= 1)
+                    top.items[pos] = top.items[pos - 1];
+                top.items[pos] = cand;
+            }
+            fn run(ctx: @This(), si: usize) anyerror!void {
+                const sh = ctx.shards[si];
+                var top = std.ArrayList(Out).initBuffer(ctx.winners[si * ctx.k ..][0..ctx.k]);
+                for (sh.entries.items) |e| {
+                    if (top.items.len == ctx.k and e.count < top.items[ctx.k-1].count) continue;
+                    insert(&top, .{ .key = sh.bytes.items[e.off..][0..e.len], .count = e.count });
                 }
             }
+        };
+        const k = spec.limit;
+        const winners = try pa.alloc(Out, NSH * k);
+        defer pa.free(winners);
+        try c.Table.parallelFor(s.rows, NSH, Reduce{ .shards = shards, .winners = winners, .k = k }, Reduce.run);
+        var top_list = std.ArrayList(Out).initBuffer(try a.alloc(Out, k));
+        for (shards, 0..) |sh, si| {
+            for (winners[si * k ..][0..@min(k, sh.entries.items.len)]) |cand| Reduce.insert(&top_list, cand);
         }
-        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[urltop] entries={d}\n", .{total_entries});
         const n = @min(spec.limit, top_list.items.len);
         const rows = try a.alloc([]db.Value, n);
         for (top_list.items[0..n], 0..) |o, idx| {
@@ -2745,20 +2758,33 @@ pub const Source = struct {
                 const gv = try readIntView(g, self.gci, &ibuf, pa);
                 defer pa.free(gv.vals);
                 const vv = try readStrView(g, self.vci, &sbuf, pa);
-                const lens = try pa.alloc(u32, vv.n);
-                defer pa.free(lens);
-                for (0..vv.n) |i| lens[i] = @intCast(vv.str(i).len);
+                const bounds = g.blocks[self.gci];
+                const span = @as(i128, bounds.hi) - bounds.lo;
+                const dense: []Acc = if (span >= 0 and span < 4096) try pa.alloc(Acc, @intCast(span + 1)) else &.{};
+                defer pa.free(dense);
+                @memset(dense, .{});
                 var local = std.AutoHashMap(i64, Acc).init(pa);
                 defer local.deinit();
                 for (0..g.rows) |row| {
                     if (!gv.valid(row) or !vv.valid(row)) continue;
                     const code = vv.code(row);
                     if (code >= vv.n) return error.BadSnapshot;
-                    if (lens[code] == 0) continue;
-                    const gop = try local.getOrPut(gv.vals[row]);
-                    if (!gop.found_existing) gop.value_ptr.* = .{};
-                    gop.value_ptr.count += 1;
-                    gop.value_ptr.sum += lens[code];
+                    const len = vv.str(code).len;
+                    if (len == 0) continue;
+                    const key = gv.vals[row];
+                    const acc = if (dense.len != 0) blk: {
+                        if (key < bounds.lo or key > bounds.hi) return error.BadSnapshot;
+                        break :blk &dense[@intCast(key - bounds.lo)];
+                    } else blk: {
+                        const gop = try local.getOrPut(key);
+                        if (!gop.found_existing) gop.value_ptr.* = .{};
+                        break :blk gop.value_ptr;
+                    };
+                    acc.count += 1;
+                    acc.sum += len;
+                }
+                for (dense, 0..) |acc, idx| {
+                    if (acc.count > 0) try self.merge.add(bounds.lo + @as(i64, @intCast(idx)), acc.count, acc.sum);
                 }
                 var it = local.iterator();
                 while (it.next()) |e| try self.merge.add(e.key_ptr.*, e.value_ptr.count, e.value_ptr.sum);
@@ -2924,39 +2950,28 @@ pub const Source = struct {
                 var buf: std.ArrayList(u8) = .empty;
                 defer buf.deinit(pa);
                 const v = try readStrView(g, self.ci, &buf, pa);
-                const hosts = try pa.alloc(?[]const u8, v.n);
-                defer pa.free(hosts);
-                const lens = try pa.alloc(u32, v.n);
-                defer pa.free(lens);
-                for (0..v.n) |i| {
-                    const t = v.str(i);
-                    lens[i] = @intCast(t.len);
-                    hosts[i] = hostOf(t);
-                }
-                const counts = try pa.alloc(u64, v.n);
+                // Every occurrence of a dictionary ID has the same text.
+                // Decode the host and compare the minimum just once per key.
+                const counts = try pa.alloc(u32, v.n);
                 defer pa.free(counts);
                 @memset(counts, 0);
-                const mins = try pa.alloc(u32, v.n);
-                defer pa.free(mins);
-                @memset(mins, std.math.maxInt(u32));
                 for (0..g.rows) |row| {
                     if (!v.valid(row)) continue;
                     const code = v.code(row);
                     if (code >= v.n) return error.BadSnapshot;
-                    if (lens[code] == 0) continue;
                     counts[code] += 1;
-                    if (mins[code] == std.math.maxInt(u32) or std.mem.order(u8, v.str(code), v.str(mins[code])) == .lt) mins[code] = code;
                 }
                 var local = std.StringHashMap(HostAcc).init(pa);
                 defer local.deinit();
                 for (0..v.n) |code| {
                     if (counts[code] == 0) continue;
-                    const h = hosts[code] orelse v.str(code);
+                    const m = v.str(code);
+                    if (m.len == 0) continue;
+                    const h = hostOf(m) orelse m;
                     const gop = try local.getOrPut(h);
                     if (!gop.found_existing) gop.value_ptr.* = .{};
                     gop.value_ptr.count += counts[code];
-                    gop.value_ptr.sum += counts[code] * lens[code];
-                    const m = v.str(mins[code]);
+                    gop.value_ptr.sum += @as(u64, counts[code]) * m.len;
                     if (gop.value_ptr.min) |oldm| {
                         if (std.mem.order(u8, m, oldm) == .lt) gop.value_ptr.min = m;
                     } else gop.value_ptr.min = m;

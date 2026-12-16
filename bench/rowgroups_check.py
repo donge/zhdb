@@ -101,6 +101,21 @@ SELECT * FROM hits LIMIT 1;
     run('copy', 'avglen.parquet', 'avglen')
     Path('q').write_text("SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 1 ORDER BY l DESC LIMIT 25;")
     assert run('bench', '--db=avglen', 'q') == ['1\t2.5\t2', '2\t2.3333333333333335\t3']
+    # Cross the importer batch boundary. The last batch has sparse keys,
+    # the first has a negative dense range, and the URL winner spans both.
+    pq.write_table(pa.table({
+        'CounterID': pa.array([-2, 0] * 65536 + [-2, 9000, 9000], pa.int32()),
+        'URL': ['aaa', 'b'] * 65536 + ['aaa', 'cc', 'cc'],
+    }), 'groups.parquet')
+    run('copy', 'groups.parquet', 'groups')
+    assert run('bench', '--db=groups', 'q') == [
+        '-2\t3.0\t65537', '9000\t2.0\t2', '0\t1.0\t65536']
+    Path('q').write_text("""
+SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 2;
+SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
+""")
+    assert run('bench', '--db=groups', 'q') == [
+        'aaa\t65537', 'b\t65536', '1\taaa\t65537', '1\tb\t65536']
     Path('schema').write_text('#schema: id:int\tlabel:text\n')
     Path('data.tsv').write_text('7\tgreen\n8\t\\N')
     os.environ['ZHDB_ROW_GROUPS'] = '1'
