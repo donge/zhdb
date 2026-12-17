@@ -178,3 +178,69 @@ disabled and the official driver restarts the server plus drops OS caches for
 each cold query. It remains slower than DuckDB (11.92 s) and pgrust (9.94 s)
 on hot queries, but is faster than Umbra (24.56 s) and substantially ahead of
 the previous compliant run.
+
+## P0 same-instance validation (2026-12-17)
+
+Compared `6c2dacf` and `9290c99` on one Ubuntu 24.04.5 arm64 c8g.4xlarge
+in cn-northwest-1b with a 500 GB gp2 root disk. Both runs used the same
+99,997,497-row, 105-column Athena Parquet file, Zig 0.17.0 ReleaseFast,
+PyArrow 21.0.0 and the official driver from the previous validation.
+The input was already downloaded. Both runs started with the OS page cache
+dropped. The driver restarts the server and drops OS caches for each cold
+query. Hot sums the faster of attempts two and three per query. The
+10-connection probe ran for 60 seconds. These are single runs.
+
+`ZHDB_CLICKBENCH_COMPLIANT=1` disabled result and aggregate-statistic caches.
+Source column and block caches kept their defaults. Profiling and output
+verification ran separately with both source caches disabled. The benchmark
+consists of PostgreSQL client calls. The separate CLI profiles record
+worker intervals and cannot be summed to obtain client wall time.
+
+| Metric | 6c2dacf | 9290c99 | Change |
+|---|---:|---:|---:|
+| Load (s) | 89.356 | 89.562 | +0.23% |
+| Snapshot (bytes) | 8,797,271,749 | 8,847,304,176 | +0.57% |
+| Startup (s) | 0.595 | 0.589 | -1.0% |
+| Cold total (s) | 91.321 | 89.594 | -1.9% |
+| Hot total (s) | 14.057 | 13.045 | -7.2% |
+| Concurrent queries/s | 3.050 | 3.633 | +19.1% |
+| Concurrent error ratio | 0 | 0 | unchanged |
+| Sampled peak combined RSS (GiB) | 20.53 | 20.92 | +0.39 GiB |
+
+RSS samples sum processes named zhdb, python and python3 once per second
+throughout each driver run. This can double count shared pages and miss
+short spikes. The historical 55.705 s load was not reproduced on this VM.
+The same-instance baseline isolates the effect of the code change better.
+
+| Hot query (s) | Base | P0 |
+|---|---:|---:|
+| Q21 | 0.546 | 0.550 |
+| Q22 | 0.770 | 0.781 |
+| Q23 | 0.944 | 0.827 |
+| Q24 | 0.588 | 0.587 |
+| Q28 | 0.112 | 0.112 |
+| Q29 | 1.086 | 0.944 |
+| Q34 | 1.065 | 1.134 |
+| Q35 | 1.023 | 1.092 |
+| Q40 | 1.006 | 0.192 |
+
+The bounded count reduction removed most of Q40's full sort cost. Q34
+and Q35 regressed 6.4% and 6.8%. Their profiles show similar amounts of
+worker time in decompression and shard merging. Indexed text pages increased
+the snapshot by 50,032,427 bytes. The 2.5 QPS goal was exceeded on both
+builds. Load, size, startup, cold and hot times remain above the respective
+55 s, 8 GB, 0.5 s, 75 s and 11.5 s goals.
+
+Both builds returned 381 rows over 43 queries with `ZHDB_DUMP_ALL=1`.
+All row multisets matched. Only Q18 differed in order and has no ORDER BY.
+A separate PyArrow scan checked the returned group values for Q18, Q32
+and Q33 against the source Parquet. The result JSON passed
+`validate-results.py` with the local ClickBench templates as tag baseline.
+This is an internal comparison.
+
+[Raw results](results/c8g100m/p0_20261217/) include per-attempt CSVs,
+driver logs from load onward, RSS samples, the result JSON, validation
+output and the stage profile. [Local M4 runs](results/c8g100m/p0_20261217/m4.csv)
+use the synthetic data and cache settings from [the local protocol](ROWGROUPS_M4.md).
+Across five alternating runs the 1M median changed from 0.303 to 0.298 s
+and the 10M median from 3.231 to 2.929 s.

@@ -1,0 +1,75 @@
+query,operator,groups,wall_us,worker_decode_us,worker_filter_us,worker_hash_us,worker_merge_us,worker_gather_us
+1,fallback planning,763,2,0,0,0,0,0
+1,prepare,763,23,0,0,0,0,0
+2,fallback planning,617,1,0,0,0,0,0
+2,prepare,617,69841,0,0,0,0,69808
+3,fallback planning,763,2,0,0,0,0,0
+3,prepare,763,109044,0,0,0,0,196914
+4,fallback planning,763,2,0,0,0,0,0
+4,prepare,763,121175,0,0,0,0,121136
+5,fallback planning,763,2,0,0,0,0,0
+5,prepare,763,122370,0,0,0,0,122333
+6,fallback planning,763,2,0,0,0,0,0
+6,prepare,763,771382,0,0,0,0,538217
+7,fallback planning,763,2,0,0,0,0,0
+7,prepare,763,233326,0,0,0,0,18555
+8,fallback planning,617,1,0,0,0,0,0
+8,prepare,617,68559,0,0,0,0,68522
+9,fallback planning,763,3,0,0,0,0,0
+9,prepare,763,157522,0,0,0,0,285381
+10,fallback planning,763,2,0,0,0,0,0
+10,prepare,763,233911,0,0,0,0,636890
+11,fallback planning,763,4,0,0,0,0,0
+11,prepare,763,363930,0,0,0,0,194689
+12,fallback planning,763,2,0,0,0,0,0
+12,prepare,763,406346,0,0,0,0,353083
+13,fallback planning,763,18,0,0,0,0,0
+13,prepare,763,769730,0,0,0,0,537281
+14,fallback planning,763,3,0,0,0,0,0
+14,prepare,763,878576,0,0,0,0,808765
+15,fallback planning,763,2,0,0,0,0,0
+15,prepare,763,890320,0,0,0,0,765011
+16,fallback planning,763,3,0,0,0,0,0
+16,prepare,763,123181,0,0,0,0,123142
+17,fallback planning,763,1,0,0,0,0,0
+17,prepare,763,882929,0,0,0,0,811006
+18,fallback planning,763,2,0,0,0,0,0
+18,prepare,763,884910,0,0,0,0,813566
+19,fallback planning,763,2,0,0,0,0,0
+19,prepare,763,1063461,0,0,0,0,1254605
+20,fallback planning,502,2,0,0,0,0,0
+20,prepare,1,68059,519268,95225,0,0,743
+21,fastCountLike,763,527734,3540649,4579340,0,0,0
+22,fastGroupAgg,763,718335,5404205,4896674,132620,52314,0
+23,fastGroupAgg,763,780025,7412295,2954180,369197,85415,0
+24,fallback planning,763,1,0,0,0,0,0
+24,prepare,7,857616,4863621,4689074,0,0,154053
+25,fallback planning,763,1,0,0,0,0,0
+25,prepare,763,892292,0,0,0,0,826766
+26,fastTopStr,763,59009,0,0,0,0,0
+27,fallback planning,763,2,0,0,0,0,0
+27,prepare,763,890724,0,0,0,0,827133
+28,fastAvgLen,763,94066,952634,0,461734,0,0
+29,fastHostAgg,763,953291,3376999,0,2452746,2114550,0
+30,fallback planning,763,1,0,0,0,0,0
+30,prepare,763,95852,0,0,0,0,95776
+31,fallback planning,763,1,0,0,0,0,0
+31,prepare,763,1373379,0,0,0,0,1758724
+32,fallback planning,763,2,0,0,0,0,0
+32,prepare,763,1369677,0,0,0,0,1793116
+33,fallback planning,763,2,0,0,0,0,0
+33,prepare,763,174643,0,0,0,0,568319
+34,fastUrlTop,763,1199636,3539883,0,592907,3912769,0
+35,fastUrlTop,763,1147864,3538904,0,581067,3868509,0
+36,fallback planning,763,1,0,0,0,0,0
+36,prepare,763,107219,0,0,0,0,107177
+37,fastGroupAgg,8,197929,73300,3305,2237,1027218,0
+38,fastGroupAgg,8,26151,12289,2357,1385,135766,0
+39,fastGroupAgg,8,21405,73684,323,1753,36293,0
+40,fastCompositeAgg,8,179550,141994,3482,188647,421324,0
+41,fallback planning,8,1,0,0,0,0,0
+41,prepare,8,16134,8070,3853,0,0,13479
+42,fallback planning,8,1,0,0,0,0,0
+42,prepare,8,14225,7905,5092,0,0,11382
+43,fallback planning,8,1,0,0,0,0,0
+43,prepare,8,10922,2329,3391,0,0,15144

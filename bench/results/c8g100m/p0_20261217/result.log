@@ -1,0 +1,76 @@
+99997497 rows, 105 columns, 8847304176 bytes
+Load time: 89.562
+bench: startup: ready after 0.606 ± 0.014 s (the first successful ./check returned after 0.639 s, ./check takes 0.018 s on a running server)
+bench: startup: ready after 0.566 ± 0.014 s (the first successful ./check returned after 0.599 s, ./check takes 0.018 s on a running server)
+bench: startup: ready after 0.589 ± 0.014 s (the first successful ./check returned after 0.622 s, ./check takes 0.018 s on a running server)
+Startup time: 0.589
+[0.025111,0.018698,0.018514],
+[0.143400,0.118990,0.095460],
+[0.378980,1.620736,0.186561],
+[0.425088,5.007638,0.140912],
+[1.169657,5.056985,0.119415],
+[1.007985,1.074993,0.036690],
+[0.335328,0.377598,0.019258],
+[0.151380,0.120569,0.101516],
+[0.856681,5.530066,0.275059],
+[1.954790,5.931512,0.311625],
+[1.096613,5.432099,0.149598],
+[1.085304,5.681439,0.154220],
+[1.047140,1.155447,0.093063],
+[2.780663,6.131572,0.656944],
+[1.226552,1.998739,0.222864],
+[0.620513,5.218634,0.162202],
+[2.537982,5.908264,0.337117],
+[2.317464,5.652838,0.119934],
+[4.186045,6.418790,0.646853],
+[0.782743,0.243189,0.239861],
+[4.905723,0.554643,0.549658],
+[6.092572,0.783051,0.780890],
+[9.239867,0.827363,0.833788],
+[6.665883,0.587310,0.587301],
+[2.710630,1.386581,0.221212],
+[0.434322,0.078454,0.077764],
+[2.705699,1.392783,0.221465],
+[1.520371,0.115003,0.112044],
+[4.998588,0.946992,0.944107],
+[0.222510,1.336347,0.143445],
+[3.188045,5.271076,0.235185],
+[6.127187,5.437787,0.277101],
+[4.957798,5.442786,0.896181],
+[5.203888,1.139328,1.133665],
+[5.144775,1.094302,1.092437],
+[0.438377,4.031025,0.171899],
+[0.259686,0.251086,0.245162],
+[0.052489,0.044243,0.043537],
+[0.070021,0.041646,0.043499],
+[0.226538,0.192798,0.191604],
+[0.124883,0.064468,0.064180],
+[0.084068,0.047655,0.048911],
+[0.090346,0.052360,0.052328],
+Data size: 8847304176
+Concurrent QPS: 3.633
+Concurrent error ratio: 0.000
+	Command being timed: "./benchmark.sh"
+	User time (seconds): 222.43
+	System time (seconds): 21.30
+	Percent of CPU this job got: 57%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 7:03.15
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 2708640
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 6085
+	Minor (reclaiming a frame) page faults: 5434838
+	Voluntary context switches: 668562
+	Involuntary context switches: 3911
+	Swaps: 0
+	File system inputs: 30201792
+	File system outputs: 17281120
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+BENCH_RC=0
