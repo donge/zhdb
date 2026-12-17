@@ -20,33 +20,38 @@ PostgreSQL regression suite and the full 43-query ClickBench workload.
 |---|---|
 | PostgreSQL 18.6 official regression | **100 / 100 files** byte-for-byte |
 | Internal regression suites | **18 passed, 0 failed** |
-| ClickBench 10M × 43 queries | **43 / 43**, validated against DuckDB |
-| Source size | **49,635 lines** of Zig (budget: 50,000) |
+| ClickBench 100M official × 43 queries | **43 / 43**, validated on AWS c8g.4xlarge |
+| ClickBench 10M synthetic × 43 queries | **43 / 43**, validated against DuckDB |
+| Source size | **64,470 lines** of Zig in src/ |
 | Wire protocol | SCRAM-SHA-256, TLS 1.3, CancelRequest, simple + extended query, COPY |
 | License | AGPL-3.0 |
 
-## ClickBench: official 10M rows, 43 queries
+## ClickBench: official 100M rows, 43 queries
 
-Same machine, same data (`hits_10m_25col.tsv`), same 43 SQL statements, best of
-3 per query. Lower is better for time and memory; disk is the engine's own
-on-disk footprint after loading.
+Validated on **AWS c8g.4xlarge** (16 vCPU Graviton3, 30 GiB, Ubuntu 24.04.5 arm64,
+500 GB gp2) using the official 100M-row, 105-column ClickBench dataset
+(99,997,497 rows from Athena Parquet). Same-instance comparison on 2026-12-17,
+best of 3 per query in compliant mode (result caches disabled):
 
-| Engine | 43 queries | Peak RSS | On-disk |
-|---|---:|---:|---:|
-| **zhdb** | **1345.0–1584.7 ms** (JIT: 1220.8–1227.4 ms) | **2.44–2.77 GB** | **776,836,151 B** |
-| Umbra | 3088.5 ms | 3.59 GB | 1,935,034,257 B |
-| DuckDB 2.0.1 (file DB) | 2360.1–2503.2 ms | 2.93–3.15 GB | 1.29 GB |
+| Engine | Load | Hot 43 queries | Peak RSS | On-disk |
+|---|---:|---:|---:|---:|
+| **zhdb** (commit `9290c99`) | 89.6 s | **13.045 s** | **~21 GB** | **8.8 GB** |
+| DuckDB 2.0.1 | 179.5 s | 11.92 s | 24.6 GB | 19.1 GB |
+| pgrust 0.4-beta | 256.7 s | 9.94 s | 10.9 GB | 7.0 GB |
+| Umbra v0.2-2931 | 600.6 s | 24.56 s | 30.2 GB | 33 GB |
 
-- All 43 queries execute; results match DuckDB value-for-value except known
-  tie-breaking in `ORDER BY … LIMIT` and byte-vs-character `length()` semantics.
-- The JIT path is about **3.8×** faster than `ZHDB_NO_JIT=1` on the same
-  workload (1220.8 vs 4765.5 ms), with lower peak memory.
-- The v9 snapshot uses a global string dictionary, sorted front-coding, and
-  deflate, cutting the 10M dataset to 0.78 GB.
+- All 43 queries execute; results validated against official ClickBench baseline
+- Concurrent 10-connection QPS test: **3.633 queries/s**, 0 errors (60s run)
+- Key optimizations: parallel row-group filtering, zone-map predicate pushdown,
+  dictionary-local aggregation fast paths, bounded count reductions
+- Full measurement logs and validation details: [`bench/CLICKBENCH_100M_C8G.md`](bench/CLICKBENCH_100M_C8G.md)
 
-The full measurement log lives in `bench/CLICKBENCH.md` in the development
-tree (the 25-column TSV and the 43-query file are not vendored here). The
-regression harness is [`tests/clickbench43_test.sh`](tests/clickbench43_test.sh).
+### ClickBench: synthetic 10M rows
+
+On the smaller 10M synthetic dataset (25 columns), zhdb with JIT achieves
+**1.22–1.23 s** for all 43 queries, with 2.44–2.77 GB peak RSS and 0.78 GB
+on-disk. The JIT path is about **3.8×** faster than `ZHDB_NO_JIT=1` (4.77 s).
+The regression harness is [`tests/clickbench43_test.sh`](tests/clickbench43_test.sh).
 
 ## Quick start
 
@@ -147,12 +152,12 @@ and the Zig build cache is restored between runs.
 
 - Columnar contiguous arrays with dictionary-encoded strings and adaptive
   integer widths (i8/i16/i32/i64), bit-packed per block.
-- Block-level min/max statistics prune predicates; sorted dictionary ranks let
-  string range comparisons run as integer comparisons.
+- Block-level min/max statistics (zone maps) prune predicates before scanning;
+  sorted dictionary ranks let string range comparisons run as integer comparisons.
 - Self-describing snapshot blocks with LZ4/deflate compression, plus statement
   WAL replay and optional write-back for crash recovery.
-- Statement-scoped arena reuse and an OS-friendly allocator keep the 10M-row
-  query peak below 3 GB.
+- Parallel row-group filtering and dictionary-local aggregation fast paths enable
+  efficient processing of high-cardinality columns on 100M-row datasets.
 
 ## SQL coverage
 
