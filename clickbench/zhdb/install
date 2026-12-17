@@ -6,7 +6,7 @@ set -euo pipefail
 SUDO=""
 if [[ "$(id -u)" != "0" ]]; then SUDO="sudo"; fi
 
-if ! command -v psql >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+if ! command -v psql >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1 || ! dpkg -s git build-essential libicu-dev libzstd-dev python3-venv >/dev/null 2>&1; then
     $SUDO apt-get update
     $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
         postgresql-client curl xz-utils git build-essential libicu-dev libzstd-dev python3-venv
@@ -31,7 +31,7 @@ if [[ ! -x ./zhdb ]]; then
     fi
     rm -rf "$tool_dir/src"
     src_ref="${ZHDB_SOURCE_REF:-main}"
-    src_url="${ZHDB_SOURCE_URL:-https://github.com/donge/zhdb/archive/refs/heads/${src_ref}.tar.gz}"
+    src_url="${ZHDB_SOURCE_URL:-https://github.com/donge/zhdb/archive/${src_ref}.tar.gz}"
     src_tar="$tool_dir/source.tar.gz"
     curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o "$src_tar" "$src_url"
     mkdir -p "$tool_dir/src"

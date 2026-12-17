@@ -157,6 +157,38 @@ fn strCmp(x: []const u8, op: sql.BinOp, y: []const u8) bool {
     };
 }
 
+// First predicate has implicit row IDs. Skip a whole vector on a miss.
+fn equalRows(rows: []u32, page: Page, value: i64) []u32 {
+    var n: usize = 0;
+    switch (page.width) {
+        inline 1, 2, 4, 8 => |width| {
+            const T = switch (width) { 1 => i8, 2 => i16, 4 => i32, 8 => i64, else => unreachable };
+            const needle = std.math.cast(T, value) orelse return rows[0..0];
+            const lanes = 32 / width;
+            const V = @Vector(lanes, T);
+            var i: usize = 0;
+            while (i + lanes <= rows.len) : (i += lanes) {
+                const values: V = @bitCast(page.values[i * width ..][0..32].*);
+                if (!@reduce(.Or, values == @as(V, @splat(needle)))) continue;
+                for (i..i + lanes) |r| {
+                    if (page.valid(r) and page.integer(r) == value) {
+                        rows[n] = @intCast(r);
+                        n += 1;
+                    }
+                }
+            }
+            for (i..rows.len) |r| {
+                if (page.valid(r) and page.integer(r) == value) {
+                    rows[n] = @intCast(r);
+                    n += 1;
+                }
+            }
+        },
+        else => unreachable,
+    }
+    return rows[0..n];
+}
+
 // Compact a selection in place. Only inspect candidate IDs when an
 // earlier predicate has made the selection sparse.
 fn filterInt(rows: []u32, page: Page, op: sql.BinOp, value: i64) []u32 {
@@ -235,7 +267,7 @@ fn colIndex(cols: []const c.Column, name: []const u8) ?usize {
 
 fn parseAggSpec(sel: *sql.Select, a: Alloc) ?AggSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-        sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+        sel.from == null or sel.from.? != .table or
         sel.group_by.len != 1 or sel.having != null or sel.order_by.len != 1 or !sel.order_by[0].desc or
         sel.limit == null or sel.limit.?.* != .int or sel.items.len < 2) return null;
     const lim = sel.limit.?.int;
@@ -356,7 +388,7 @@ const CompositeSpec = struct {
 
 fn parseCompositeAgg(s: Source, sel: *sql.Select, a: Alloc) ?CompositeSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-        sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+        sel.from == null or sel.from.? != .table or
         sel.having != null or sel.group_by.len != 5 or sel.items.len != 6 or
         sel.order_by.len != 1 or !sel.order_by[0].desc or sel.limit == null or sel.limit.?.* != .int or
         sel.with_ties) return null;
@@ -518,7 +550,7 @@ const UrlTopSpec = struct {
 
 fn parseUrlTop(s: Source, sel: *sql.Select, a: Alloc) ?UrlTopSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-        sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+        sel.from == null or sel.from.? != .table or
         sel.having != null or sel.where != null or sel.offset != null or sel.with_ties or
         sel.order_by.len != 1 or !sel.order_by[0].desc or sel.limit == null or sel.limit.?.* != .int) return null;
     const lim = sel.limit.?.int;
@@ -599,7 +631,7 @@ const TopStrSpec = struct { col: []const u8, alias: []const u8, desc: bool, limi
 
 fn parseTopStr(sel: *sql.Select) ?TopStrSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-        sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+        sel.from == null or sel.from.? != .table or
         sel.group_by.len != 0 or sel.having != null or sel.offset != null or sel.with_ties or
         sel.items.len != 1 or sel.order_by.len != 1 or sel.limit == null or sel.limit.?.* != .int) return null;
     const lim = sel.limit.?.int;
@@ -636,7 +668,7 @@ fn hostOf(s: []const u8) ?[]const u8 {
 
 fn parseHostAgg(sel: *sql.Select, a: Alloc) ?HostSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-        sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+        sel.from == null or sel.from.? != .table or
         sel.group_by.len != 1 or sel.having == null or sel.order_by.len != 1 or !sel.order_by[0].desc or
         sel.limit == null or sel.limit.?.* != .int or sel.offset != null or sel.items.len != 4) return null;
     const lim = sel.limit.?.int;
@@ -1078,7 +1110,7 @@ const ScalarSpec = struct { terms: []ScalarAgg, names: []const []const u8 };
 
 fn parseScalarAgg(s: Source, sel: *sql.Select, a: Alloc) ?ScalarSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-        sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+        sel.from == null or sel.from.? != .table or
         sel.where != null or sel.group_by.len != 0 or sel.having != null or sel.order_by.len != 0 or
         sel.limit != null or sel.offset != null or sel.with_ties or sel.items.len == 0 or sel.items.len > 128) return null;
     var terms: std.ArrayList(ScalarAgg) = .empty;
@@ -1180,6 +1212,7 @@ const CountPair = struct { code: u32, count: u32, hash: u32 };
 const HostPair = struct { key: []const u8, acc: HostAcc };
 
 pub const Source = struct {
+    table: []const u8 = "hits",
     prof: ?*Profile = null,
     bytes: []align(std.heap.page_size_min) u8,
     cols: []c.Column,
@@ -1237,7 +1270,8 @@ pub const Source = struct {
         const bm_mb = if (std.c.getenv("ZHDB_RG_BLOCK_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 1024;
         const bm = try a.create(BlockCache);
         bm.* = .{ .arena = a, .remaining = @as(usize, bm_mb) << 20 };
-        const compliant = std.c.getenv("ZHDB_CLICKBENCH_COMPLIANT") != null;
+        const cache_results = std.c.getenv("ZHDB_CLICKBENCH_COMPLIANT") == null and
+            if (std.c.getenv("ZHDB_RESULT_CACHE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const tc = try a.create(TopCache);
         tc.* = .{ .arena = a };
         const sc = try a.create(StatCache);
@@ -1251,8 +1285,9 @@ pub const Source = struct {
         return .{
             .cache = if (mb == 0) null else cache,
             .block_cache = if (bm_mb == 0) null else bm,
-            .top_cache = if (compliant) null else tc,
-            .stat_cache = if (compliant) null else sc,
+            .table = if (std.c.getenv("ZHDB_TABLE")) |name| std.mem.span(name) else "hits",
+            .top_cache = if (cache_results) tc else null,
+            .stat_cache = if (cache_results) sc else null,
             .bytes = bytes,
             .cols = cols,
             .rows = rows,
@@ -1273,14 +1308,13 @@ pub const Source = struct {
             selects += 1;
         };
         if (selects > 1) all = true;
-        const simple = !all and sel.from != null and std.ascii.eqlIgnoreCase(sel.from.?.table, "hits");
+        const simple = !all and sel.from != null and std.ascii.eqlIgnoreCase(sel.from.?.table, source.table);
         for (stmt.select.items) |item| switch (item.expr.*) {
             .star, .star_table => all = true,
             else => {},
         };
         var s = source;
         if (simple and sel.where != null) s = try source.prune(a, sel.where.?);
-        if (simple and sel.where != null and try s.absentIntEq(sel.where.?)) s = s.subset(&.{});
         var metrics = Profile{};
         if (std.c.getenv("ZHDB_PROF") != null) s.prof = &metrics;
         const start = Profile.start(s.prof);
@@ -1372,8 +1406,8 @@ pub const Source = struct {
                 cc.put(t, i, ci) catch {};
             }
         }
-        try engine.createIfMissing("hits", defs);
-        try engine.adoptColumnar("hits", t);
+        try engine.createIfMissing(source.table, defs);
+        try engine.adoptColumnar(source.table, t);
         if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[ZRG1] {d}/{d} columns, {d} groups\n", .{ n, s.cols.len, s.groups.len });
     }
 
@@ -1597,6 +1631,8 @@ pub const Source = struct {
     }
 
     pub fn execute(source: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
+        if (stmt != .select or stmt.select.from == null or stmt.select.from.? != .table or
+            !std.ascii.eqlIgnoreCase(stmt.select.from.?.table, source.table)) return null;
         var s = source;
         var metrics = Profile{};
         if (std.c.getenv("ZHDB_PROF") != null) s.prof = &metrics;
@@ -1666,7 +1702,7 @@ pub const Source = struct {
         if (stmt != .select) return null;
         const sel = stmt.select;
         if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-            sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+            sel.from == null or sel.from.? != .table or
             sel.having != null or sel.offset != null or sel.with_ties) return null;
         const w = sel.where orelse return null;
         if (w.* != .binary) return null;
@@ -1760,7 +1796,7 @@ pub const Source = struct {
         const sel = stmt.select;
         if (sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or sel.from == null or sel.from.? != .table or
             sel.group_by.len != 0 or sel.order_by.len != 0 or sel.having != null or sel.limit != null or sel.offset != null or
-            sel.distinct or sel.items.len != 1 or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits")) return null;
+            sel.distinct or sel.items.len != 1) return null;
         const e = sel.items[0].expr;
         if (e.* != .call or !std.ascii.eqlIgnoreCase(e.call.name, "count") or !(e.call.star or e.call.args.len == 0) or e.call.distinct) return null;
         const w = sel.where orelse return null;
@@ -2702,7 +2738,7 @@ pub const Source = struct {
 
     fn parseAvgLen(sel: *sql.Select, a: Alloc) ?AvgLenSpec {
         if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-            sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+            sel.from == null or sel.from.? != .table or
             sel.group_by.len != 1 or sel.having == null or sel.order_by.len != 1 or !sel.order_by[0].desc or
             sel.limit == null or sel.limit.?.* != .int or sel.offset != null or sel.items.len != 3) return null;
         const lim = sel.limit.?.int;
@@ -2879,50 +2915,6 @@ pub const Source = struct {
     // check: scan that one block column and skip the whole statement when the
     // value never occurs. Low-range columns are left alone so counter filters
     // do not pay for an extra pass.
-    fn absentIntEq(s: Source, expr: *sql.Expr) !bool {
-        const e = expr;
-        var found: ?usize = null;
-        var value: i64 = 0;
-        const walk = struct {
-            fn run(x: *sql.Expr, s2: Source, ci: *?usize, v: *i64) bool {
-                switch (x.*) {
-                    .binary => |b| {
-                        if (b.op == .and_op) return run(b.lhs, s2, ci, v) and run(b.rhs, s2, ci, v);
-                        if (b.op != .eq or b.lhs.* != .column or b.rhs.* != .int) return true;
-                        const idx = colIndex(s2.cols, b.lhs.column) orelse return true;
-                        if (s2.cols[idx].kind != .int) return true;
-                        var lo: i64 = std.math.maxInt(i64);
-                        var hi: i64 = std.math.minInt(i64);
-                        for (s2.groups) |g| {
-                            lo = @min(lo, g.blocks[idx].lo);
-                            hi = @max(hi, g.blocks[idx].hi);
-                        }
-                        if (hi <= lo or @as(u64, @bitCast(hi -% lo)) < (1 << 20)) return true;
-                        ci.* = idx;
-                        v.* = b.rhs.int;
-                        return false;
-                    },
-                    else => return true,
-                }
-            }
-        }.run;
-        _ = walk(e, s, &found, &value);
-        const ci = found orelse return false;
-        const pa = std.heap.page_allocator;
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(pa);
-        for (s.groups) |g| {
-            const b = g.blocks[ci];
-            if (value < b.lo or value > b.hi) continue;
-            const v = try readIntView(g, ci, &buf, pa);
-            for (0..g.rows) |r| {
-                if (!v.valid(r)) continue;
-                if (v.integer(r) == value) return false;
-            }
-        }
-        return true;
-    }
-
     fn fastHostAgg(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
         if (stmt != .select) return null;
         const spec = parseHostAgg(stmt.select, a) orelse return null;
@@ -2979,7 +2971,7 @@ pub const Source = struct {
             if (stmt != .select) return null;
             const sel = stmt.select;
             if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
-                sel.from == null or sel.from.? != .table or !std.ascii.eqlIgnoreCase(sel.from.?.table, "hits") or
+                sel.from == null or sel.from.? != .table or
                 sel.group_by.len != 0 or sel.having != null or sel.offset != null or sel.with_ties or
                 sel.order_by.len != 1 or sel.items.len != 1 or sel.items[0].expr.* != .star or
                 sel.limit == null or sel.limit.?.* != .int) return null;
@@ -3057,7 +3049,13 @@ pub const Source = struct {
                 fn one(self: *@This(), gi: usize, ibuf: *std.ArrayList(u8), sbuf: *std.ArrayList(u8)) !void {
                     const pa = std.heap.page_allocator;
                     const g = self.s.groups[gi];
-                    if (g.blocks[self.oci].mask) return error.BadSnapshot;
+                    const block = g.blocks[self.oci];
+                    if (block.mask) return error.BadSnapshot;
+                    // A group's best possible row must beat the worker's kth row.
+                    if (self.local.items.len == self.k) {
+                        const best = TopRow{ .group = gi, .row = 0, .value = if (self.desc) block.hi else block.lo };
+                        if (!topRowLess(self.desc, best, self.local.items[self.k - 1])) return;
+                    }
                     const gv = try readIntView(g, self.oci, ibuf, pa);
                     var fv: ?StrView = null;
                     var fm: []bool = &.{};
@@ -3744,10 +3742,15 @@ const Page = struct {
 
 const Predicate = struct {
     ci: usize,
-    predicate: union(enum) { int: i64, contains: []const u8 },
+    predicate: union(enum) { int: i64, contains: []const u8, text: CmpPred },
     fn parse(s: Source, e: *sql.Expr) ?Predicate {
         if (e.* == .binary) {
             const b = e.binary;
+            if ((b.op == .eq or b.op == .neq) and b.lhs.* == .column and b.rhs.* == .string) {
+                const ci = colIndex(s.cols, b.lhs.column) orelse return null;
+                if (s.cols[ci].kind != .str) return null;
+                return .{ .ci = ci, .predicate = .{ .text = .{ .col = b.lhs.column, .op = b.op, .lit = b.rhs.string } } };
+            }
             if (b.op != .eq or b.lhs.* != .column or b.rhs.* != .int) return null;
             for (s.cols, 0..) |col, i| if (col.kind == .int and std.ascii.eqlIgnoreCase(col.name, b.lhs.column))
                 return .{ .ci = i, .predicate = .{ .int = b.rhs.int } };
@@ -3799,7 +3802,10 @@ const Plan = struct {
         if (exact and sel.items.len == 1 and sel.group_by.len == 0 and !sel.grouping_sets and sel.having == null) {
             const item = sel.items[0].expr.*;
             if (item == .call and item.call.star and std.ascii.eqlIgnoreCase(item.call.name, "count") and sel.order_by.len == 0) p.count_only = true;
-            if (item == .star and !sel.distinct and !sel.with_ties and sel.offset == null and sel.limit != null and sel.limit.?.* == .int and sel.limit.?.int > 0 and sel.limit.?.int <= 1024) {
+            const projection = for (sel.items) |field| {
+                if (field.alias != null or (field.expr.* != .column and field.expr.* != .star)) break false;
+            } else true;
+            if (projection and sel.alias_cols.len == 0 and !sel.distinct and !sel.with_ties and sel.offset == null and sel.limit != null and sel.limit.?.* == .int and sel.limit.?.int > 0 and sel.limit.?.int <= 1024) {
                 if (sel.order_by.len == 1 and sel.order_by[0].expr.* == .column) {
                     const o = sel.order_by[0];
                     for (s.cols, 0..) |col, i| if (col.kind == .int and std.ascii.eqlIgnoreCase(col.name, o.expr.column)) {
@@ -3809,9 +3815,12 @@ const Plan = struct {
                         break;
                     };
                 }
-                if (p.order != null or sel.order_by.len == 0) p.k = @intCast(sel.limit.?.int);
+                if (p.order != null or (item == .star and sel.order_by.len == 0)) p.k = @intCast(sel.limit.?.int);
             }
         }
+        // Without bounded gathering, a dense string selection just rebuilds
+        // the same dictionary before the executor evaluates the predicate.
+        if (p.k == 0 and p.filters.items.len == 1 and p.filters.items[0].predicate == .text) return null;
         return if (p.filters.items.len != 0 or p.k > 0) p else null;
     }
 
@@ -3878,19 +3887,22 @@ const Plan = struct {
             defer scratch.deinit(w.gpa);
             const rows = try w.gpa.alloc(u32, g.rows);
             defer w.gpa.free(rows);
-            for (rows, 0..) |*v, i| v.* = @intCast(i);
+            const dense = p.filters.items.len > 0 and p.filters.items[0].predicate == .int;
+            if (!dense) {
+                for (rows, 0..) |*v, i| v.* = @intCast(i);
+            }
             var selected = rows;
-            for (p.filters.items) |pred| {
+            for (p.filters.items, 0..) |pred, index| {
                 const t0 = Profile.start(w.prof);
                 switch (pred.predicate) {
                     .int => |v| {
                         const page = try readIntView(g, pred.ci, &scratch, w.gpa);
                         Profile.end(w.prof, .decode, t0);
                         const t = Profile.start(w.prof);
-                        selected = filterInt(selected, page, .eq, v);
+                        selected = if (dense and index == 0) equalRows(rows, page, v) else filterInt(selected, page, .eq, v);
                         Profile.end(w.prof, .filter, t);
                     },
-                    .contains => |lit| {
+                    inline .contains, .text => |lit| {
                         const view = try readStrView(g, pred.ci, &scratch, w.gpa);
                         Profile.end(w.prof, .decode, t0);
                         const t = Profile.start(w.prof);

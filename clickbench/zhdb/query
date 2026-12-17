@@ -4,6 +4,6 @@
 set -euo pipefail
 q="$(cat)"
 start="$(date +%s.%N)"
-PGPASSWORD= psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "$q" >/dev/null
+PGPASSWORD= psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -X -v ON_ERROR_STOP=1 -tAc "$q"
 end="$(date +%s.%N)"
 awk -v s="$start" -v e="$end" 'BEGIN { printf "%.6f\n", e - s }' >&2

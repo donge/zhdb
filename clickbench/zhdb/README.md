@@ -8,7 +8,7 @@ ClickBench system layout: `benchmark.sh`, `install`, `load`, `start`,
 ## Compressed row groups
 
 The benchmark downloads `hits.parquet`. Run `./install` once or point
-`ZHDB_PYTHON` at a Python environment with PyArrow (tested with 26.0.1).
+`ZHDB_PYTHON` at a Python environment with PyArrow (driver pins 21.0.0, local checks also use 26.0.1).
 The importer is embedded in the binary. Only the import step needs Python.
 
 ```sh
@@ -50,8 +50,10 @@ the final reduction. ZRG1 is read-only and uses 32-bit dictionary offsets.
 
 ### Measuring execution
 
-The official driver sets `ZHDB_CLICKBENCH_COMPLIANT=1`, which disables
-result and aggregate-statistic caches. The source column and block caches
+Row-group result and aggregate-statistic caches are off by default.
+The driver sets `ZHDB_CLICKBENCH_COMPLIANT=1`, overriding even an
+explicit `ZHDB_RESULT_CACHE=1`. Set `ZHDB_TABLE` to change the snapshot's
+SQL table name (default `hits`). The source column and block caches
 default to 4096 and 1024 MiB respectively. To disable both and inspect
 the row-group operators, run
 
@@ -115,3 +117,26 @@ storage, key indexes for `UserID`/`URLHash`/`RefererHash`, and parallel
 scan/aggregation.
 
 See `docs/clickbench-ec2.md` for the measurements and the fix.
+
+### Independent validation
+
+Run from the repository root with DuckDB installed. Keep the original
+Parquet file separately because the driver removes its copy after load.
+
+```sh
+ZHDB_DUMP_ALL=1 zig-out/bin/zhdb bench --db=hits.zdb clickbench/zhdb/queries.sql 2>rows.log
+python3 bench/duck_compare.py hits.parquet rows.log
+```
+
+The checker compares ordered values, with tolerance for float output.
+For supported ties it verifies the sequence of sort keys and checks row
+multiplicities against the unlimited result. It expects the current 43
+queries and tab-separated output with no embedded tabs or line breaks.
+Use `ZHDB_SOURCE_REF` to select a commit available in the upstream repository.
+
+For Athena Parquet, the checker converts epoch days and seconds to dates
+and timestamps. Q28 and Q29 use DuckDB STRLEN for byte lengths as in
+[the DuckDB entry](https://github.com/ClickHouse/ClickBench/blob/main/duckdb/queries.sql).
+The default comparison makes the regex wildcard span newlines to match
+zhdb host extraction. Append `--duckdb-regex` to test DuckDB's default
+newline behavior. This changes Q29 on the full dataset.

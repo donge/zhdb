@@ -22,6 +22,34 @@ def run(*args, fail=False):
 
 with TemporaryDirectory() as tmp:
     os.chdir(tmp)
+    # Exercise all signed widths, validity masks, vector tails and renamed tables.
+    import random
+    rng = random.Random(617)
+    values = [None, 0, -1, 1] + [rng.randrange(-8, 9) for _ in range(103)]
+    columns = {f"v{i}": values + [1 << i] for i in (5, 10, 22, 44)}
+    columns.update(id=range(108), label=[None, "", "abc"] * 36)
+    pq.write_table(pa.table(columns), 'events.parquet', row_group_size=37)
+    run('copy', 'events.parquet', 'events.db')
+    previous = os.environ.get("ZHDB_TABLE")
+    os.environ["ZHDB_TABLE"] = "events"
+    try:
+        checks = []
+        expected = []
+        for i in (5, 10, 22, 44):
+            for v in (0, 1, 7, 9, 1 << i):
+                checks.append(f"SELECT count(*) FROM events WHERE v{i} = {v};")
+                expected.append(str(columns[f"v{i}"].count(v)))
+        checks.append("SELECT id FROM events WHERE label <> '' ORDER BY id DESC LIMIT 3;")
+        expected.extend(["107", "104", "101"])
+        checks.append("SELECT * FROM events ORDER BY id DESC LIMIT 1;")
+        expected.append("\t".join(str(column[-1]) for column in columns.values()))
+        Path("q").write_text("\n".join(checks))
+        assert run("bench", "--db=events.db", "q") == expected
+    finally:
+        if previous is None:
+            del os.environ["ZHDB_TABLE"]
+        else:
+            os.environ["ZHDB_TABLE"] = previous
     n = 131075
     table = pa.table(dict(id=range(n), label=['x'] * (n-3) + ['end', None, 'end'],
                           cost=pa.array([1] * (n-1) + [50000], pa.int32()),
