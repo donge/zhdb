@@ -124,19 +124,21 @@ def load(src, dst, schema):
     else:
         reader = pq.ParquetFile(src, pre_buffer=False)
         columns = reader.schema_arrow
-        event_date_idx = None
+        date_columns = {name.strip().lower() for name in os.getenv("ZHDB_PARQUET_DATE_COLUMNS", "").split(",") if name.strip()}
+        date_indices = []
         fields = list(columns)
         for i, field in enumerate(columns):
-            if field.name.lower() == "eventdate" and pa.types.is_integer(field.type):
+            if field.name.lower() in date_columns and pa.types.is_integer(field.type):
                 fields[i] = pa.field(field.name, pa.string(), nullable=field.nullable, metadata=field.metadata)
-                event_date_idx = i
-        if event_date_idx is not None:
+                date_indices.append(i)
+        if date_indices:
             columns = pa.schema(fields, metadata=columns.metadata)
             raw_batches = reader.iter_batches(batch_size=int(os.environ.get("ZHDB_RG_ROWS", "131072")))
             def make_batches():
                 for batch in raw_batches:
                     cols = list(batch.columns)
-                    cols[event_date_idx] = cols[event_date_idx].cast(pa.int32()).cast(pa.date32()).cast(pa.string())
+                    for idx in date_indices:
+                        cols[idx] = cols[idx].cast(pa.int32()).cast(pa.date32()).cast(pa.string())
                     yield pa.RecordBatch.from_arrays(cols, schema=columns)
             batches = make_batches()
         else:

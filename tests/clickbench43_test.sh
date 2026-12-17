@@ -24,7 +24,7 @@ GOLDEN="$SCRIPT_DIR/clickbench43.golden"
 
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
-ZHDB_DUMP_ALL=1 ZHDB_COL_LOAD=1 "$BIN" bench --load="$DATA" --repeat=1 "$QUERIES" 2>"$tmp" >/dev/null
+ZHDB_DUMP_ALL=1 ZHDB_COL_LOAD=1 ZHDB_TABLE=hits "$BIN" bench --load="$DATA" --repeat=1 "$QUERIES" 2>"$tmp" >/dev/null
 
 # Build one line per query: qN<TAB>rows<TAB>sha256(sorted result rows).
 python3 - "$tmp" > "$tmp.summary" <<'PY'

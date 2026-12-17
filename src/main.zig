@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) !void {
                 };
                 try loadSnapshot(&engine, io, serve_mm.?.allocator(), dp, if (serve_drop) serve_mm else null);
                 if (std.c.getenv("ZHDB_PROF") != null) {
-                    if (engine.columnarTable("hits")) |t| {
+                    if (engine.columnarTable(tableNameForPath(dp))) |t| {
                         var data_b: usize = 0;
                         var enc_b: usize = 0;
                         var dict_b: usize = 0;
@@ -170,7 +170,7 @@ pub fn main(init: std.process.Init) !void {
                 try loadSnapshot(&engine, io, gpa, dp, null);
             }
             }
-        } else if (load_path) |lp| try loadFile(&engine, io, gpa, lp);
+        } else if (load_path) |lp| try loadFile(&engine, io, gpa, lp, tableNameForPath(lp));
         if (wal_path) |wp| {
             engine.openWal(wp);
             const n = try engine.replayWal(io, gpa);
@@ -246,7 +246,7 @@ pub fn main(init: std.process.Init) !void {
             try stdout.writeStreamingAll(io, usage);
             return;
         };
-        try loadFile(&engine, io, gpa, path);
+        try loadFile(&engine, io, gpa, path, tableNameForPath(path));
     } else if (std.mem.eql(u8, cmd, "resave")) {
         const src = args.next() orelse {
             try stdout.writeStreamingAll(io, usage);
@@ -257,7 +257,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         };
         try loadSnapshot(&engine, io, gpa, src, null);
-        const rt = engine.columnarTable("hits") orelse return error.TableNotFound;
+        const rt = engine.columnarTable(tableNameForPath(src)) orelse return error.TableNotFound;
         var rbuf = std.ArrayList(u8).empty;
         defer rbuf.deinit(gpa);
         const rt0 = std.Io.Clock.now(.awake, io).nanoseconds;
@@ -296,12 +296,13 @@ pub fn main(init: std.process.Init) !void {
             load_mm = try mmap_alloc.MmapAlloc.init(io, tmp_path, mmap_size);
             load_gpa = load_mm.?.allocator();
         }
+        const copy_table = tableNameForPath(dst);
         if (std.c.getenv("ZHDB_COL_LOAD") != null) {
-            try loadFileColumnar(&engine, io, load_gpa, src);
+            try loadFileColumnar(&engine, io, load_gpa, src, copy_table);
         } else {
-            try loadFile(&engine, io, gpa, src);
+            try loadFile(&engine, io, gpa, src, copy_table);
         }
-        if (std.c.getenv("ZHDB_SKIP_SAVE") == null) try saveSnapshot(&engine, io, gpa, "hits", dst);
+        if (std.c.getenv("ZHDB_SKIP_SAVE") == null) try saveSnapshot(&engine, io, gpa, copy_table, dst);
     } else if (std.mem.eql(u8, cmd, "bench")) {
         var repeat: usize = 1;
         var load_path: ?[]const u8 = null;
@@ -340,18 +341,15 @@ pub fn main(init: std.process.Init) !void {
                 try benchFileLazy(&db, io, gpa, path.?, repeat);
                 return;
             }
-            if (std.c.getenv("ZHDB_PROJ") != null) {
-                try benchProjected(&engine, io, gpa, dp, path.?, repeat);
-                return;
-            }
             try loadSnapshot(&engine, io, gpa, dp, null);
         } else if (load_path) |lp| {
+            const load_table = tableNameForPath(lp);
             if (std.c.getenv("ZHDB_COL_LOAD") != null) {
-                try loadFileColumnar(&engine, io, gpa, lp);
+                try loadFileColumnar(&engine, io, gpa, lp, load_table);
             } else {
-                try loadFile(&engine, io, gpa, lp);
+                try loadFile(&engine, io, gpa, lp, load_table);
             }
-            if (std.c.getenv("ZHDB_BENCH_DROP_ROWS") != null) engine.dropRowsForBench("hits");
+            if (std.c.getenv("ZHDB_BENCH_DROP_ROWS") != null) engine.dropRowsForBench(load_table);
         }
         ltrace(io, "bench-start");
         try benchFile(&engine, io, gpa, path.?, repeat, null);
@@ -918,7 +916,10 @@ pub fn main(init: std.process.Init) !void {
             try stdout.writeStreamingAll(io, usage);
             return;
         };
-        const col = column orelse "UserID";
+        const col = column orelse {
+            try stdout.writeStreamingAll(io, "missing --column\n");
+            return;
+        };
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
         const size = (try file.stat(io)).size;
@@ -974,31 +975,39 @@ pub fn main(init: std.process.Init) !void {
         try stdout.writeStreamingAll(io, out.items);
     } else if (std.mem.eql(u8, cmd, "jitbench")) {
         var load_path: ?[]const u8 = null;
+        var value_col: ?[]const u8 = null;
+        var filter_col: ?[]const u8 = null;
         while (args.next()) |a| {
             if (std.mem.startsWith(u8, a, "--load=")) load_path = a["--load=".len..];
+            if (std.mem.startsWith(u8, a, "--column=")) value_col = a["--column=".len..];
+            if (std.mem.startsWith(u8, a, "--filter-column=")) filter_col = a["--filter-column=".len..];
         }
-        if (load_path) |lp| try loadFileColumnar(&engine, io, gpa, lp);
-        try jitBench(&engine, io, gpa);
+        if (load_path) |lp| try loadFileColumnar(&engine, io, gpa, lp, tableNameForPath(lp));
+        try jitBench(&engine, io, gpa, value_col, filter_col, if (load_path) |lp| tableNameForPath(lp) else "data");
     } else if (std.mem.eql(u8, cmd, "jitloop")) {
         var load_path: ?[]const u8 = null;
         var kernel: []const u8 = "neon16";
         var iters: usize = 100;
+        var value_col: ?[]const u8 = null;
         while (args.next()) |a| {
             if (std.mem.startsWith(u8, a, "--load=")) load_path = a["--load=".len..];
             if (std.mem.startsWith(u8, a, "--kernel=")) kernel = a["--kernel=".len..];
             if (std.mem.startsWith(u8, a, "--iters=")) iters = std.fmt.parseInt(usize, a["--iters=".len..], 10) catch 100;
+            if (std.mem.startsWith(u8, a, "--column=")) value_col = a["--column=".len..];
         }
-        if (load_path) |lp| try loadFileColumnar(&engine, io, gpa, lp);
-        try jitLoop(&engine, gpa, kernel, iters);
+        if (load_path) |lp| try loadFileColumnar(&engine, io, gpa, lp, tableNameForPath(lp));
+        try jitLoop(&engine, gpa, kernel, iters, value_col, if (load_path) |lp| tableNameForPath(lp) else "data");
     } else if (std.mem.eql(u8, cmd, "jitgroup")) {
         var load_path: ?[]const u8 = null;
         var iters: usize = 20;
+        var key_col: ?[]const u8 = null;
         while (args.next()) |a| {
             if (std.mem.startsWith(u8, a, "--load=")) load_path = a["--load=".len..];
             if (std.mem.startsWith(u8, a, "--iters=")) iters = std.fmt.parseInt(usize, a["--iters=".len..], 10) catch 20;
+            if (std.mem.startsWith(u8, a, "--column=")) key_col = a["--column=".len..];
         }
-        if (load_path) |lp| try loadFileColumnar(&engine, io, gpa, lp);
-        try jitGroup(&engine, gpa, iters);
+        if (load_path) |lp| try loadFileColumnar(&engine, io, gpa, lp, tableNameForPath(lp));
+        try jitGroup(&engine, gpa, iters, key_col, if (load_path) |lp| tableNameForPath(lp) else "data");
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
         try stdout.writeStreamingAll(io, "zhdb 0.1.0 (Zig 0.17, PostgreSQL 18.1 wire compatible)\n");
     } else {
@@ -1255,6 +1264,17 @@ const PageGuard = struct {
     }
 };
 
+fn tableNameForPath(path: []const u8) []const u8 {
+    if (std.c.getenv("ZHDB_TABLE")) |v| {
+        const name = std.mem.span(v);
+        if (name.len != 0) return name;
+    }
+    const base = std.fs.path.basename(path);
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse base.len;
+    const stem = base[0..dot];
+    return if (stem.len != 0) stem else "data";
+}
+
 fn saveSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, table: []const u8, path: []const u8) !void {
     const t = engine.columnarTable(table) orelse return error.TableNotFound;
     if (std.c.getenv("ZHDB_STREAM_SAVE") != null) {
@@ -1294,6 +1314,7 @@ fn dropMmapPages(ctx: ?*anyopaque) void {
 }
 
 fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, page_ctx: ?*anyopaque) !void {
+    const table_name = tableNameForPath(path);
     const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     const fsize: usize = @intCast((try file.stat(io)).size);
@@ -1324,7 +1345,7 @@ fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
             if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[writeback] replayed {d} delta rows from {s}\n", .{ applied, dpath });
         } else |_| {}
     }
-    try engine.adoptColumnar("hits", t);
+    try engine.adoptColumnar(table_name, t);
     engine.wb_full = false;
     if (engine.snapshot_path == null) engine.snapshot_path = try gpa.dupe(u8, path);
     if (t.wb_costs) |c| engine.restoreWbCosts(c) else engine.loadWbCosts(io, gpa, path);
@@ -1341,7 +1362,7 @@ fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
             },
         };
     }
-    try engine.createIfMissing("hits", defs);
+    try engine.createIfMissing(table_name, defs);
     const dt = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t0)) / 1e9;
     std.debug.print("snapshot loaded: {s} ({d} rows) in {d:.3} s\n", .{ path, t.nrows, dt });
 }
@@ -2499,7 +2520,7 @@ fn loadFileFusedToSnapshot(io: std.Io, gpa: std.mem.Allocator, src: []const u8, 
     logRss(io, "fused-done");
 }
 
-fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, defs: anytype) !void {
+fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, defs: anytype, table_name: []const u8) !void {
     const ncols = defs.len;
     const cols = try gpa.alloc(engine_mod.columnar.Column, ncols);
     defer gpa.free(cols);
@@ -2565,8 +2586,8 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         if (rows == 0) return error.BadHeader;
         avg_row = @max((pos - hdr_end) / rows, 32);
     }
-    // The head of the file is not representative (SearchPhrase density
-    // changes), so estimate the global row length from 32 spread windows.
+    // The head of the file may not be representative of the global row
+    // length, so estimate it from 32 spread windows.
     {
         const total = size - hdr_end;
         const win: usize = 4 << 20;
@@ -2622,10 +2643,10 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
             wmin[ci] = std.math.minInt(i64);
             wmax[ci] = std.math.maxInt(i64);
         }
-        // The 64 MB head sample can miss rare wide values (100M CounterID hits
-        // 245438 outside the sampled window). Floor staging at i32 so the
-        // single pass cannot overflow; exact per-column ranges are applied to
-        // the final table after the parse, so this costs only transient memory.
+        // A fixed-size sample can miss rare wide values. Floor staging at i32
+        // so the single pass cannot overflow; exact per-column ranges are
+        // applied to the final table after the parse, so this costs only
+        // transient memory.
         if (widths[ci] < 3 and std.c.getenv("ZHDB_OP2_NO_I32FLOOR") == null) {
             widths[ci] = 3;
             wmin[ci] = std.math.minInt(i32);
@@ -2853,9 +2874,8 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
     defer gpa.free(ths);
     for (0..T) |i| {
         const shard_bytes = bounds[i + 1] - bounds[i];
-        // Per-shard density: row length varies by region (early ClickBench rows
-        // carry long SearchPhrase values), so a global average mis-sizes shards
-        // and forces a full shard re-read on overflow.
+        // Per-shard density: row length can vary by region, so a global
+        // average can mis-size shards and force a full re-read on overflow.
         const rows_est = shard_bytes / avg_row + 4096;
         const bufs = try gpa.alloc(Buf, ncols);
         for (0..ncols) |ci| {
@@ -3008,12 +3028,12 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
     if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] finalize {d:.2} s\n", .{@as(f64, @floatFromInt(tf1 - tf0)) / 1e9});
     try ct.narrowIntColumns();
     arenaTrace(ct, "post-narrow");
-    try engine.installColumnarForLoad("hits", ct);
+    try engine.installColumnarForLoad(table_name, ct);
     arenaTrace(ct, "post-install");
     if (std.c.getenv("ZHDB_ONEPASS2_PROF") != null) std.debug.print("[op2] install done\n", .{});
 }
 
-fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, table_name: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var rbuf: [1 << 20]u8 = undefined;
@@ -3025,7 +3045,7 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     const header = (rd.takeDelimiterInclusive('\n') catch return error.BadHeader);
     const schema_line = if (std.mem.startsWith(u8, header, "#schema:")) header["#schema:".len..] else return error.BadHeader;
     const defs = try parseSchemaDefs(a, schema_line);
-    try engine.createIfMissing("hits", defs);
+    try engine.createIfMissing(table_name, defs);
     var cols = try a.alloc(engine_mod.columnar.Column, defs.len);
     for (defs, 0..) |d, i| {
         cols[i] = .{ .name = d.name, .kind = switch (engine_mod.mapType(d.type_name)) {
@@ -3042,7 +3062,7 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     logRss(io, "load-start");
     ltrace(io, "load-schema");
     if (std.c.getenv("ZHDB_NO_ONEPASS2") == null) {
-        if (loadFileColumnarOnePass2(engine, io, gpa, path, defs)) |_| {
+        if (loadFileColumnarOnePass2(engine, io, gpa, path, defs, table_name)) |_| {
             ltrace(io, "op2-returned");
             return;
         } else |e| {
@@ -3097,8 +3117,8 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
         }
         try pct.narrowIntColumns();
         if (comptime builtin.os.tag == .macos) _ = malloc_zone_pressure_relief(null, 0);
-        try engine.installColumnarForLoad("hits", pct);
-        if (std.c.getenv("ZHDB_DUMMY_ROWS") != null) engine.fillDummyRowsForBench("hits", tstats.rows);
+        try engine.installColumnarForLoad(table_name, pct);
+        if (std.c.getenv("ZHDB_DUMMY_ROWS") != null) engine.fillDummyRowsForBench(table_name, tstats.rows);
         return;
     }
     const ct = try engine_mod.columnar.Table.buildEmpty(gpa, cols, cap, str_caps, tstats.isint, tstats.imin, tstats.imax);
@@ -3146,7 +3166,7 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     }
     const elapsed_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
     const secs = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
-    std.debug.print("loaded {d} rows into columnar hits in {d:.3} s ({d:.0} rows/s) ct.nrows={d} cap={d}\n", .{ n, secs, if (secs > 0) @as(f64, @floatFromInt(n)) / secs else 0, ct.nrows, cap });
+    std.debug.print("loaded {d} rows into columnar {s} in {d:.3} s ({d:.0} rows/s) ct.nrows={d} cap={d}\n", .{ n, table_name, secs, if (secs > 0) @as(f64, @floatFromInt(n)) / secs else 0, ct.nrows, cap });
     const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
     if (comptime builtin.os.tag == .macos) _ = malloc_zone_pressure_relief(null, 0);
     try ct.finalizeLoad();
@@ -3155,8 +3175,8 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
     if (comptime builtin.os.tag == .macos) _ = malloc_zone_pressure_relief(null, 0);
     const t1 = std.Io.Clock.now(.awake, io).nanoseconds;
     std.debug.print("columnar encodings {d:.3} s\n", .{@as(f64, @floatFromInt(t1 - t0)) / 1e9});
-    try engine.installColumnarForLoad("hits", ct);
-    if (std.c.getenv("ZHDB_DUMMY_ROWS") != null) engine.fillDummyRowsForBench("hits", n);
+    try engine.installColumnarForLoad(table_name, ct);
+    if (std.c.getenv("ZHDB_DUMMY_ROWS") != null) engine.fillDummyRowsForBench(table_name, n);
 }
 const PartCtx = struct {
     io: std.Io,
@@ -3560,11 +3580,12 @@ fn partQueryWorker(ctx: *PartQueryCtx) void {
                 return;
             };
         }
-        ctx.nrows[i] = if (eng.columnarTable("hits")) |t| t.nrows else 0;
+        const part_table = tableNameForPath(ctx.paths[i]);
+        ctx.nrows[i] = if (eng.columnarTable(part_table)) |t| t.nrows else 0;
 
         if (ctx.row_mode) {
             var rsel = stmt.select.*;
-            if (eng.columnarTable("hits")) |ct| {
+            if (eng.columnarTable(part_table)) |ct| {
                 var exp_items = std.ArrayList(sql.SelectItem).empty;
                 for (rsel.items) |it| {
                     switch (it.expr.*) {
@@ -4796,7 +4817,7 @@ fn outputGroups(io: std.Io, gpa: std.mem.Allocator, sel: *const sql.Select, resu
     }
     if (!part_quiet) try std.Io.File.stdout().writeStreamingAll(io, out.items);
 }
-fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, table_name: []const u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var rbuf: [1 << 20]u8 = undefined;
@@ -4813,7 +4834,7 @@ fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path
     for (defs) |*d| {
         if (std.ascii.eqlIgnoreCase(d.type_name, "int") or std.ascii.eqlIgnoreCase(d.type_name, "integer") or std.ascii.eqlIgnoreCase(d.type_name, "int4")) d.type_name = "bigint";
     }
-    try engine.createIfMissing("hits", defs);
+    try engine.createIfMissing(table_name, defs);
     const start = std.Io.Clock.now(.awake, io).nanoseconds;
     var n: usize = 0;
     var vals = std.ArrayList(Value).empty;
@@ -4838,14 +4859,14 @@ fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path
                 try vals.append(gpa, .{ .int = iv });
             }
         }
-        try engine.insertRow("hits", vals.items);
+        try engine.insertRow(table_name, vals.items);
         n += 1;
     }
     const elapsed_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
     const secs = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
-    std.debug.print("loaded {d} rows into hits in {d:.3} s ({d:.0} rows/s)\n", .{ n, secs, @as(f64, @floatFromInt(n)) / secs });
+    std.debug.print("loaded {d} rows into {s} in {d:.3} s ({d:.0} rows/s)\n", .{ n, table_name, secs, @as(f64, @floatFromInt(n)) / secs });
     const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
-    try engine.buildColumnar("hits");
+    try engine.buildColumnar(table_name);
     const t1 = std.Io.Clock.now(.awake, io).nanoseconds;
     std.debug.print("columnar conversion {d:.3} s\n", .{@as(f64, @floatFromInt(t1 - t0)) / 1e9});
 }
@@ -4906,543 +4927,6 @@ fn benchFileLazy(db: *storage.Db, io: std.Io, gpa: std.mem.Allocator, path: []co
         std.debug.print("q{d}\t{d:.3} ms\t1 rows\n", .{ idx, best });
     }
 }
-const ProjCol = struct { name: []const u8, kind: u8 };
-const ProjMeta = struct { nrows: usize, cols: []ProjCol };
-
-fn readSnapMeta(a: std.mem.Allocator, bytes: []const u8) !ProjMeta {
-    if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ZDB1")) return error.BadSnapshot;
-    var pos: usize = 4;
-    _ = std.mem.readInt(u32, bytes[pos..][0..4], .little);
-    pos += 4;
-    const nrows: usize = @intCast(std.mem.readInt(u64, bytes[pos..][0..8], .little));
-    pos += 8;
-    const ncols: usize = @intCast(std.mem.readInt(u32, bytes[pos..][0..4], .little));
-    pos += 4;
-    const cols = try a.alloc(ProjCol, ncols);
-    for (0..ncols) |i| {
-        const nl: usize = @intCast(std.mem.readInt(u16, bytes[pos..][0..2], .little));
-        pos += 2;
-        cols[i] = .{ .name = bytes[pos .. pos + nl], .kind = bytes[pos + nl] };
-        pos += nl + 1;
-        pos += 1; // has_nulls
-    }
-    return .{ .nrows = nrows, .cols = cols };
-}
-
-fn identChar(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
-}
-
-fn scanColRefs(e: *sql.Expr, name: []const u8, safe: *bool, unsafe_ref: *bool) void {
-    switch (e.*) {
-        .column => |n| {
-            if (std.ascii.eqlIgnoreCase(n, name)) unsafe_ref.* = true;
-        },
-        .column_idx, .int, .float, .param, .string, .null_lit, .star, .star_table => {},
-        .binary => |b| {
-            scanColRefs(b.lhs, name, safe, unsafe_ref);
-            scanColRefs(b.rhs, name, safe, unsafe_ref);
-        },
-        .negate => |x| scanColRefs(x, name, safe, unsafe_ref),
-        .bitnot => |x| scanColRefs(x, name, safe, unsafe_ref),
-        .not => |x| scanColRefs(x, name, safe, unsafe_ref),
-        .is_null => |x| scanColRefs(x.operand, name, safe, unsafe_ref),
-        .like => |x| {
-            scanColRefs(x.operand, name, safe, unsafe_ref);
-            scanColRefs(x.pattern, name, safe, unsafe_ref);
-        },
-        .in_list => |x| {
-            scanColRefs(x.operand, name, safe, unsafe_ref);
-            for (x.items) |it| scanColRefs(it, name, safe, unsafe_ref);
-        },
-        .between => |x| {
-            scanColRefs(x.operand, name, safe, unsafe_ref);
-            scanColRefs(x.low, name, safe, unsafe_ref);
-            scanColRefs(x.high, name, safe, unsafe_ref);
-        },
-        .call => |c| {
-            for (c.args) |ag| scanColRefs(ag, name, safe, unsafe_ref);
-        },
-        .cast => |x| scanColRefs(x.operand, name, safe, unsafe_ref),
-        .field => |x| scanColRefs(x.base, name, safe, unsafe_ref),
-        .subscript => |x| {
-            scanColRefs(x.operand, name, safe, unsafe_ref);
-            scanColRefs(x.index, name, safe, unsafe_ref);
-        },
-        .row => |xs| {
-            for (xs) |x| scanColRefs(x, name, safe, unsafe_ref);
-        },
-        .case_expr => |c| {
-            for (c.whens) |w| scanColRefs(w.cond, name, safe, unsafe_ref);
-            const else_empty = if (c.else_expr) |el| (el.* == .string and el.string.len == 0) else false;
-            var then_hits = false;
-            for (c.whens) |w| {
-                if (w.then.* == .column and std.ascii.eqlIgnoreCase(w.then.column, name)) {
-                    then_hits = true;
-                } else {
-                    scanColRefs(w.then, name, safe, unsafe_ref);
-                }
-            }
-            if (then_hits) {
-                if (else_empty and c.whens.len == 1) safe.* = true else unsafe_ref.* = true;
-            }
-        },
-        else => {},
-    }
-}
-
-fn sqlIdsOnlyMask(a: std.mem.Allocator, sel: *sql.Select, meta: ProjMeta) ![]bool {
-    const m = try a.alloc(bool, meta.cols.len);
-    @memset(m, false);
-    for (meta.cols, 0..) |c, ci| {
-        if (c.kind == 0 or c.kind == 1) continue;
-        var safe = false;
-        var unsafe_ref = false;
-        for (sel.items) |it| scanColRefs(it.expr, c.name, &safe, &unsafe_ref);
-        for (sel.group_by) |g| scanColRefs(g, c.name, &safe, &unsafe_ref);
-        if (sel.where) |w| scanColRefs(w, c.name, &safe, &unsafe_ref);
-        if (sel.having) |h| scanColRefs(h, c.name, &safe, &unsafe_ref);
-        for (sel.order_by) |o| scanColRefs(o.expr, c.name, &safe, &unsafe_ref);
-        if (safe and !unsafe_ref) m[ci] = true;
-    }
-    return m;
-}
-
-fn sqlKeepMask(a: std.mem.Allocator, text: []const u8, meta: ProjMeta) ![]bool {
-    const keep = try a.alloc(bool, meta.cols.len);
-    @memset(keep, false);
-    var i: usize = 0;
-    while (i < text.len) {
-        if (!identChar(text[i])) {
-            i += 1;
-            continue;
-        }
-        const st = i;
-        while (i < text.len and identChar(text[i])) i += 1;
-        const w = text[st..i];
-        for (meta.cols, 0..) |c, ci| {
-            if (keep[ci]) continue;
-            if (std.ascii.eqlIgnoreCase(w, c.name)) keep[ci] = true;
-        }
-    }
-    return keep;
-}
-
-fn starSelect(sel: *sql.Select) bool {
-    for (sel.items) |it| {
-        switch (it.expr.*) {
-            .star, .star_table => return true,
-            else => {},
-        }
-    }
-    return false;
-}
-
-const StarHit = struct { v: i64, ri: u32 };
-
-fn likeNeedle(sel: *sql.Select, col_name: *[]const u8, needle: *[]const u8, ci_mode: *bool) bool {
-    const w = sel.where orelse return false;
-    const lk = switch (w.*) {
-        .like => |x| x,
-        else => return false,
-    };
-    if (lk.negated or lk.similar) return false;
-    if (lk.escape != '\\') return false;
-    switch (lk.operand.*) {
-        .column => |n| col_name.* = n,
-        .column_idx => |c| col_name.* = c.name,
-        else => return false,
-    }
-    const pat = switch (lk.pattern.*) {
-        .string => |x| x,
-        else => return false,
-    };
-    ci_mode.* = lk.ci;
-    if (pat.len < 2 or pat[0] != '%' or pat[pat.len - 1] != '%') return false;
-    const mid = pat[1 .. pat.len - 1];
-    if (std.mem.indexOfAny(u8, mid, "%_") != null) return false;
-    needle.* = mid;
-    return true;
-}
-
-fn containsCi(hay: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (hay.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= hay.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(hay[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-fn starLateRun(
-    a: std.mem.Allocator,
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    db_path: []const u8,
-    sel: *sql.Select,
-    out: *std.ArrayList([]Value),
-) !bool {
-    if (sel.limit == null) return false;
-    const lim = switch (sel.limit.?.*) {
-        .int => |v| v,
-        else => return false,
-    };
-    if (lim <= 0 or lim > 1024) return false;
-    var str_name: []const u8 = "";
-    var needle: []const u8 = "";
-    var ci_mode = false;
-    const has_like = likeNeedle(sel, &str_name, &needle, &ci_mode);
-    if (!has_like) {
-        // `SELECT * FROM hits LIMIT n` (no filter, no ORDER BY): read just the
-        // first n rows block-by-block instead of materializing every column.
-        if (sel.order_by.len != 0 or sel.where != null) return false;
-        const f0 = try std.Io.Dir.cwd().openFile(io, db_path, .{});
-        const size0: u64 = (try f0.stat(io)).size;
-        var db0 = try storage.Db.open(gpa, io, f0, size0, 8);
-        defer db0.deinit();
-        defer f0.close(io);
-        const take0 = @min(@as(usize, @intCast(lim)), db0.nrows);
-        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("[star] fast-path rows={d}\n", .{take0});
-        const rows_out = try a.alloc([]Value, take0);
-        for (rows_out) |*rr| rr.* = try a.alloc(Value, db0.cols.len);
-        const ibuf0 = try gpa.alloc(i64, 8192);
-        defer gpa.free(ibuf0);
-        var sbuf0 = try gpa.alloc(u8, 1 << 20);
-        defer gpa.free(sbuf0);
-        var fb0 = try gpa.alloc(u8, 8192 * 8);
-        defer gpa.free(fb0);
-        // Column-major fill: read one column's block, then release its
-        // dictionary before moving on, so the peak is one dictionary, not all.
-        for (db0.cols, 0..) |c, ci2| {
-            switch (c.kind) {
-                .int => {
-                    try db0.readIntBlock(ci2, 0, ibuf0);
-                    for (0..take0) |r| rows_out[r][ci2] = .{ .int = ibuf0[r] };
-                },
-                .float => {
-                    const need = db0.cols[ci2].blocks[0].rows * 8;
-                    if (fb0.len < need) {
-                        gpa.free(fb0);
-                        fb0 = try gpa.alloc(u8, need);
-                    }
-                    const raw = try db0.readBlockBytes(ci2, 0, fb0);
-                    for (0..take0) |r| rows_out[r][ci2] = .{ .float = @bitCast(std.mem.readInt(u64, raw[r * 8 ..][0..8], .little)) };
-                },
-                .str => {
-                    const rows2 = db0.cols[ci2].blocks[0].rows;
-                    var blob: []const u8 = undefined;
-                    while (true) {
-                        blob = db0.readBlockBytes(ci2, 0, sbuf0) catch |e| {
-                            if (e == error.BufferTooSmall and sbuf0.len < (1 << 30)) {
-                                gpa.free(sbuf0);
-                                sbuf0 = try gpa.alloc(u8, sbuf0.len * 2);
-                                continue;
-                            }
-                            return e;
-                        };
-                        break;
-                    }
-                    for (0..take0) |r| {
-                        const o0: usize = std.mem.readInt(u32, blob[r * 4 ..][0..4], .little);
-                        const o1: usize = std.mem.readInt(u32, blob[(r + 1) * 4 ..][0..4], .little);
-                        const txt = blob[(rows2 + 1) * 4 + o0 .. (rows2 + 1) * 4 + o1];
-                        rows_out[r][ci2] = .{ .text = try a.dupe(u8, txt) };
-                    }
-                    db0.releaseDicts();
-                },
-            }
-        }
-        for (rows_out) |rr| try out.append(a, rr);
-        return true;
-    }
-    if (sel.order_by.len != 1) return false;
-    const ord = sel.order_by[0];
-    if (ord.desc) return false;
-    const order_name = switch (ord.expr.*) {
-        .column => |n| n,
-        .column_idx => |c| c.name,
-        else => return false,
-    };
-    const f = try std.Io.Dir.cwd().openFile(io, db_path, .{});
-    const size: u64 = (try f.stat(io)).size;
-    var db = try storage.Db.open(gpa, io, f, size, 8);
-    defer db.deinit();
-    defer f.close(io);
-    const sci = db.findColumn(str_name) orelse return false;
-    const oci = db.findColumn(order_name) orelse return false;
-    if (db.cols[sci].kind != .str or db.cols[oci].kind != .int) return false;
-    const nb = db.blockCount(sci);
-    var text_cap: usize = 1 << 20;
-    var text_buf = try gpa.alloc(u8, text_cap);
-    defer gpa.free(text_buf);
-    const ord_buf = try gpa.alloc(i64, 8192);
-    defer gpa.free(ord_buf);
-    var hits = std.ArrayList(StarHit).empty;
-    defer hits.deinit(gpa);
-    var bi: usize = 0;
-    while (bi < nb) : (bi += 1) {
-        const rows = db.cols[sci].blocks[bi].rows;
-        var blob: []const u8 = undefined;
-        while (true) {
-            blob = db.readBlockBytes(sci, bi, text_buf) catch |e| {
-                if (e == error.BufferTooSmall and text_cap < (1 << 30)) {
-                    gpa.free(text_buf);
-                    text_cap *= 2;
-                    text_buf = try gpa.alloc(u8, text_cap);
-                    continue;
-                }
-                return e;
-            };
-            break;
-        }
-        try db.readIntBlock(oci, bi, ord_buf);
-        var r: usize = 0;
-        while (r < rows) : (r += 1) {
-            const o0: usize = std.mem.readInt(u32, blob[r * 4 ..][0..4], .little);
-            const o1: usize = std.mem.readInt(u32, blob[(r + 1) * 4 ..][0..4], .little);
-            const txt = blob[(rows + 1) * 4 + o0 .. (rows + 1) * 4 + o1];
-            const ok = if (ci_mode) containsCi(txt, needle) else std.mem.indexOf(u8, txt, needle) != null;
-            if (!ok) continue;
-            try hits.append(gpa, .{ .v = ord_buf[r], .ri = @intCast(bi * 8192 + r) });
-        }
-    }
-    const Ctx = struct {
-        fn less(_: void, x: StarHit, y: StarHit) bool {
-            if (x.v != y.v) return x.v < y.v;
-            return x.ri < y.ri;
-        }
-    };
-    std.mem.sort(StarHit, hits.items, {}, Ctx.less);
-    const take = @min(@as(usize, @intCast(lim)), hits.items.len);
-    const rows_out = try a.alloc([]Value, take);
-    for (rows_out) |*rr| rr.* = try a.alloc(Value, db.cols.len);
-    const ibuf = try gpa.alloc(i64, 8192);
-    defer gpa.free(ibuf);
-    var sbuf = try gpa.alloc(u8, 1 << 20);
-    defer gpa.free(sbuf);
-    var fb = try gpa.alloc(u8, 8192 * 8);
-    defer gpa.free(fb);
-    // Column-major: one column's blocks at a time, releasing its dictionary
-    // before the next column, so the peak is one dictionary instead of all.
-    for (db.cols, 0..) |c, ci2| {
-        switch (c.kind) {
-            .int => {
-                var kk: usize = 0;
-                while (kk < take) : (kk += 1) {
-                    const ri2: usize = hits.items[kk].ri;
-                    const qbi = ri2 / 8192;
-                    const idx = ri2 % 8192;
-                    try db.readIntBlock(ci2, qbi, ibuf);
-                    rows_out[kk][ci2] = .{ .int = ibuf[idx] };
-                }
-            },
-            .float => {
-                var kk: usize = 0;
-                while (kk < take) : (kk += 1) {
-                    const ri2: usize = hits.items[kk].ri;
-                    const qbi = ri2 / 8192;
-                    const idx = ri2 % 8192;
-                    const need = db.cols[ci2].blocks[qbi].rows * 8;
-                    if (fb.len < need) {
-                        gpa.free(fb);
-                        fb = try gpa.alloc(u8, need);
-                    }
-                    const raw = try db.readBlockBytes(ci2, qbi, fb);
-                    rows_out[kk][ci2] = .{ .float = @bitCast(std.mem.readInt(u64, raw[idx * 8 ..][0..8], .little)) };
-                }
-            },
-            .str => {
-                var kk: usize = 0;
-                while (kk < take) : (kk += 1) {
-                    const ri2: usize = hits.items[kk].ri;
-                    const qbi = ri2 / 8192;
-                    const idx = ri2 % 8192;
-                    const rows2 = db.cols[ci2].blocks[qbi].rows;
-                    var blob: []const u8 = undefined;
-                    while (true) {
-                        blob = db.readBlockBytes(ci2, qbi, sbuf) catch |e| {
-                            if (e == error.BufferTooSmall and sbuf.len < (1 << 30)) {
-                                gpa.free(sbuf);
-                                sbuf = try gpa.alloc(u8, sbuf.len * 2);
-                                continue;
-                            }
-                            return e;
-                        };
-                        break;
-                    }
-                    const o0: usize = std.mem.readInt(u32, blob[idx * 4 ..][0..4], .little);
-                    const o1: usize = std.mem.readInt(u32, blob[(idx + 1) * 4 ..][0..4], .little);
-                    const txt = blob[(rows2 + 1) * 4 + o0 .. (rows2 + 1) * 4 + o1];
-                    rows_out[kk][ci2] = .{ .text = try a.dupe(u8, txt) };
-                }
-                db.releaseDicts();
-            },
-        }
-    }
-    for (rows_out) |rr| try out.append(a, rr);
-    return true;
-}
-
-fn benchProjected(
-    engine: *engine_mod.Engine,
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    db_path: []const u8,
-    script: []const u8,
-    repeat: usize,
-) !void {
-    const file = try std.Io.Dir.cwd().openFile(io, db_path, .{});
-    const fsize: usize = @intCast((try file.stat(io)).size);
-    const bytes = try std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
-    file.close(io);
-    var meta_arena = std.heap.ArenaAllocator.init(gpa);
-    defer meta_arena.deinit();
-    const meta = try readSnapMeta(meta_arena.allocator(), bytes);
-    columnar_mod.proj_mode = true;
-    const defs = try gpa.alloc(engine_mod.ColumnDef, meta.cols.len);
-    defer gpa.free(defs);
-    for (meta.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = switch (c.kind) { 0 => "int", 1 => "double", else => "text" } };
-    try engine.createIfMissing("hits", defs);
-    const src = try std.Io.Dir.cwd().readFileAlloc(io, script, gpa, .limited(8 * 1024 * 1024));
-    defer gpa.free(src);
-    const stmts = try sql.splitStatements(gpa, src);
-    defer gpa.free(stmts);
-    var idx: usize = 0;
-    for (stmts) |text| {
-        idx += 1;
-        const q = std.mem.trim(u8, text, " \t\r\n");
-        if (q.len == 0) continue;
-        var qarena = std.heap.ArenaAllocator.init(gpa);
-        const a = qarena.allocator();
-        var parser = sql.Parser.init(a, q) catch continue;
-        const stmt = parser.parseStatement() catch continue;
-        if (stmt != .select) {
-            std.debug.print("q{d}\tERROR\tNotSelect\n", .{idx});
-            qarena.deinit();
-            continue;
-        }
-        const sel = stmt.select;
-        if (starSelect(sel)) {
-            const empty0 = try gpa.create(columnar_mod.Table);
-            empty0.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .valid = &.{}, .stats = &.{}, .heap = gpa, .arena = columnar_mod.ChunkArena.init(gpa) };
-            try engine.adoptColumnar("hits", empty0);
-            var out = std.ArrayList([]Value).empty;
-            const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
-            const ok = starLateRun(a, io, gpa, db_path, sel, &out) catch false;
-            const t1 = std.Io.Clock.now(.awake, io).nanoseconds;
-            if (!ok) {
-                std.debug.print("q{d}\tERROR\tStarShapeUnsupported\n", .{idx});
-                qarena.deinit();
-                continue;
-            }
-            for (out.items) |row| {
-                var line = std.ArrayList(u8).empty;
-                defer line.deinit(a);
-                for (row, 0..) |v, ci2| {
-                    if (ci2 > 0) try line.append(a, '\t');
-                    try line.appendSlice(a, try engine_mod.formatValue(a, v));
-                }
-                std.debug.print("   -> {s}\n", .{line.items});
-            }
-            const ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
-            std.debug.print("q{d}\t{d:.3} ms\t{d} rows\n", .{ idx, ms, out.items.len });
-            if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("[mem] q{d} rss={d} hwm={d} MB\n", .{ idx, rssLine(io, "VmRSS:") / 1024, rssLine(io, "VmHWM:") / 1024 });
-            qarena.deinit();
-            continue;
-        }
-        const keep = try sqlKeepMask(a, q, meta);
-        const ids_only = try sqlIdsOnlyMask(a, sel, meta);
-        var any_ids = false;
-        for (ids_only) |b| {
-            if (b) any_ids = true;
-        }
-        if (std.c.getenv("ZHDB_PROF") != null) {
-            std.debug.print("  [proj] q{d} keep:", .{idx});
-            for (meta.cols, 0..) |mc, mi| if (keep[mi]) std.debug.print(" {s}", .{mc.name});
-            std.debug.print(" | spill-dict:", .{});
-            for (meta.cols, 0..) |mc, mi| if (ids_only[mi]) std.debug.print(" {s}", .{mc.name});
-            std.debug.print("\n", .{});
-        }
-        // drop previous table before loading the next one
-        const empty = try gpa.create(columnar_mod.Table);
-        empty.* = .{ .nrows = 0, .cols = &.{}, .data = &.{}, .enc = &.{}, .valid = &.{}, .stats = &.{}, .heap = gpa, .arena = columnar_mod.ChunkArena.init(gpa) };
-        try engine.adoptColumnar("hits", empty);
-        const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
-        const t = blk: {
-            if (any_ids) {
-                break :blk columnar_mod.Table.loadBytesKeepIds(gpa, bytes, keep, ids_only) catch |e| {
-                    std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
-                    qarena.deinit();
-                    continue;
-                };
-            }
-            break :blk columnar_mod.Table.loadBytesKeep(gpa, bytes, keep) catch |e| {
-                std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
-                qarena.deinit();
-                continue;
-            };
-        };
-        t.narrowIntColumns() catch {};
-        const ar = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
-        ar.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        t.cache_alloc = ar.allocator();
-        try engine.adoptColumnar("hits", t);
-        const t1 = std.Io.Clock.now(.awake, io).nanoseconds;
-        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [proj] q{d} load {d:.1} ms\n", .{ idx, @as(f64, @floatFromInt(t1 - t0)) / 1e6 });
-        var best: f64 = std.math.inf(f64);
-        var rows: usize = 0;
-        var attempt: usize = 0;
-        const qtime = std.c.getenv("ZHDB_QTIME") != null;
-        while (attempt < repeat) : (attempt += 1) {
-            _ = qarena.reset(.retain_capacity);
-            const ba = qarena.allocator();
-            const cpu0 = if (qtime) cpuUs() else 0;
-            if (engine.columnarTable("hits")) |ct| ct.releaseSpillMaps();
-            const start = std.Io.Clock.now(.awake, io).nanoseconds;
-            var p2 = sql.Parser.init(ba, q) catch continue;
-            const st2 = p2.parseStatement() catch continue;
-            const res = engine.exec(ba, st2) catch |e| {
-                std.debug.print("q{d}\tERROR\t{s}\n", .{ idx, @errorName(e) });
-                best = -1;
-                break;
-            };
-            const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
-            const ns: i64 = if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @intCast(raw_ns) else 0;
-            const ms = @as(f64, @floatFromInt(ns)) / 1e6;
-            if (qtime) {
-                const dcpu = cpuUs() -| cpu0;
-                std.debug.print("[cpu] q{d} wall={d:.2}ms cpu={d:.0}ms x={d:.2}\n", .{ idx, ms, @as(f64, @floatFromInt(dcpu)) / 1000.0, if (ms > 0) @as(f64, @floatFromInt(dcpu)) / 1000.0 / ms else 0 });
-            }
-            if (qtime) {
-                const dcpu = cpuUs() -| cpu0;
-                std.debug.print("[cpu] q{d} wall={d:.2}ms cpu={d:.0}ms x={d:.2}\n", .{ idx, ms, @as(f64, @floatFromInt(dcpu)) / 1000.0, if (ms > 0) @as(f64, @floatFromInt(dcpu)) / 1000.0 / ms else 0 });
-            }
-            if (ms < best) best = ms;
-            rows = res.rows.len;
-            if (res.rows.len > 0) {
-                const dump_all = std.c.getenv("ZHDB_DUMP_ALL") != null;
-                const nprint: usize = if (dump_all) res.rows.len else 1;
-                for (res.rows[0..nprint]) |row| {
-                    var line = std.ArrayList(u8).empty;
-                    defer line.deinit(ba);
-                    for (row, 0..) |v, ci2| {
-                        if (ci2 > 0) try line.append(ba, '\t');
-                        try line.appendSlice(ba, try engine_mod.formatValue(ba, v));
-                    }
-                    std.debug.print("   -> {s}\n", .{line.items});
-                }
-            }
-        }
-        std.debug.print("q{d}\t{d:.3} ms\t{d} rows\n", .{ idx, best, rows });
-        if (std.c.getenv("ZHDB_MEMLOG") != null) std.debug.print("[mem] q{d} rss={d} hwm={d} MB\n", .{ idx, rssLine(io, "VmRSS:") / 1024, rssLine(io, "VmHWM:") / 1024 });
-        ar.deinit();
-        std.heap.page_allocator.destroy(ar);
-        qarena.deinit();
-        if (comptime builtin.os.tag == .linux) _ = malloc_trim(0);
-    }
-}
-
 fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path: []const u8, repeat: usize, groups: ?rg.Source) !void {
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 * 1024 * 1024));
     defer gpa.free(src);
@@ -5463,7 +4947,6 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
             _ = qarena.reset(.retain_capacity);
             const a = qarena.allocator();
             const cpu0 = if (qtime) cpuUs() else 0;
-            if (engine.columnarTable("hits")) |ct| ct.releaseSpillMaps();
             const start = std.Io.Clock.now(.awake, io).nanoseconds;
             var parser = sql.Parser.init(a, q) catch continue;
             const stmt = parser.parseStatement() catch continue;
@@ -5603,13 +5086,27 @@ fn jitInts(gpa: std.mem.Allocator, ct: *engine_mod.columnar.Table, ci: usize) ![
     }
     return out;
 }
-fn jitBench(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator) !void {
-    const ct = engine.columnarTable("hits") orelse {
+fn pickIntColumn(ct: *const engine_mod.columnar.Table, requested: ?[]const u8, skip: usize) ?usize {
+    if (requested) |name| return ct.find(name);
+    var found: usize = 0;
+    for (ct.data, 0..) |d, i| {
+        if (!d.isInt()) continue;
+        if (found == skip) return i;
+        found += 1;
+    }
+    return null;
+}
+
+fn jitBench(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, value_col: ?[]const u8, filter_col: ?[]const u8, table_name: []const u8) !void {
+    const ct = engine.columnarTable(table_name) orelse {
         std.debug.print("no columnar table\n", .{});
         return;
     };
-    const width_idx = ct.find("ResolutionWidth") orelse return;
-    const adv_idx = ct.find("AdvEngineID") orelse return;
+    const width_idx = pickIntColumn(ct, value_col, 0) orelse {
+        std.debug.print("no integer value column\n", .{});
+        return;
+    };
+    const adv_idx = pickIntColumn(ct, filter_col, 1) orelse width_idx;
     const vals_own = try jitInts(gpa, ct, width_idx);
     defer gpa.free(vals_own);
     const filt_own = try jitInts(gpa, ct, adv_idx);
@@ -5647,9 +5144,9 @@ fn jitBench(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator) !voi
     std.debug.print("sum filtered zig {d:.3} ms  jit {d:.3} ms\n", .{ zf_ms, jf_ms });
     std.debug.print("sink={d} clocks={d}\n", .{ bench_sink, clock_calls });
 }
-fn jitLoop(engine: *engine_mod.Engine, gpa: std.mem.Allocator, kernel: []const u8, iters: usize) !void {
-    const ct = engine.columnarTable("hits") orelse return;
-    const wi = ct.find("ResolutionWidth") orelse return;
+fn jitLoop(engine: *engine_mod.Engine, gpa: std.mem.Allocator, kernel: []const u8, iters: usize, value_col: ?[]const u8, table_name: []const u8) !void {
+    const ct = engine.columnarTable(table_name) orelse return;
+    const wi = pickIntColumn(ct, value_col, 0) orelse return;
     const vals_own = try jitInts(gpa, ct, wi);
     defer gpa.free(vals_own);
     const vals: []const i64 = vals_own;
@@ -5684,9 +5181,9 @@ fn jitLoop(engine: *engine_mod.Engine, gpa: std.mem.Allocator, kernel: []const u
     }
     std.debug.print("kernel={s} iters={d} acc={d}\n", .{ kernel, iters, acc });
 }
-fn jitGroup(engine: *engine_mod.Engine, gpa: std.mem.Allocator, iters: usize) !void {
-    const ct = engine.columnarTable("hits") orelse return;
-    const wi = ct.find("UserID") orelse return;
+fn jitGroup(engine: *engine_mod.Engine, gpa: std.mem.Allocator, iters: usize, key_col: ?[]const u8, table_name: []const u8) !void {
+    const ct = engine.columnarTable(table_name) orelse return;
+    const wi = pickIntColumn(ct, key_col, 0) orelse return;
     const keys_own = try jitInts(gpa, ct, wi);
     defer gpa.free(keys_own);
     const keys: []const i64 = keys_own;
@@ -5999,7 +5496,8 @@ fn loadRawSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocato
             if (cb.len >= nrows * 8) t.data[ci] = .{ .floats = @constCast(@as([]f64, @alignCast(std.mem.bytesAsSlice(f64, cb[0 .. nrows * 8])))) };
         }
     }
-    try engine.adoptColumnar("hits", t);
+    const raw_table = tableNameForPath(dir);
+    try engine.adoptColumnar(raw_table, t);
     const defs = try gpa.alloc(engine_mod.ColumnDef, ncols);
     defer gpa.free(defs);
     for (t.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = switch (c.kind) {
@@ -6007,7 +5505,7 @@ fn loadRawSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocato
         .float => "double",
         .str => "text",
     } };
-    try engine.createIfMissing("hits", defs);
+    try engine.createIfMissing(raw_table, defs);
     std.debug.print("raw snapshot loaded: part {d} ({d} rows)\n", .{ idx, nrows });
 }
 
@@ -6603,7 +6101,8 @@ fn benchGlobal(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, queries_path
     var eng = engine_mod.Engine.init(gpa);
     eng.io = io;
     defer eng.deinit();
-    try eng.adoptColumnar("hits", t);
+    const global_table = tableNameForPath(dir);
+    try eng.adoptColumnar(global_table, t);
     const defs = try gpa.alloc(engine_mod.ColumnDef, nc);
     defer gpa.free(defs);
     for (t.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = switch (c.kind) {
@@ -6611,7 +6110,7 @@ fn benchGlobal(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, queries_path
         .float => "double",
         .str => "text",
     } };
-    try eng.createIfMissing("hits", defs);
+    try eng.createIfMissing(global_table, defs);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

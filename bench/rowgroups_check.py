@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 
 queries = (Path(__file__).resolve().parents[1] / 'clickbench/zhdb/queries.sql').read_text().splitlines()
 bin_path = Path(os.getenv('ZHDB_BIN', 'zig-out/bin/zhdb')).resolve()
-os.environ.update(ZHDB_PYTHON=sys.executable, ZHDB_DUMP_ALL='1')
+os.environ.update(ZHDB_PYTHON=sys.executable, ZHDB_DUMP_ALL='1', ZHDB_TABLE='hits')
 
 
 def run(*args, fail=False):
@@ -254,4 +254,29 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     run('copy', 'data.tsv', 'db', '--schema=schema')
     Path('q').write_text('SELECT sum(id), count(label) FROM hits;')
     assert run('bench', '--db=db', 'q') == ['15\t1']
+    # Generic REGEXP_REPLACE grouping (including a non-matching pattern)
+    Path('q').write_text(r"""SELECT REGEXP_REPLACE(Referer, '^https://([a-z])\.test/.*$', 'host-\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 0 ORDER BY l DESC LIMIT 25;""")
+    rows = run('bench', '--db=hosts', 'q')
+    assert sorted((r.split('\t')[0], r.split('\t')[2]) for r in rows) == [
+        ('host-a', '8192'), ('host-b', '4096')], rows
+    Path('q').write_text(r"""SELECT REGEXP_REPLACE(Referer, '^http://([^/]+)/.*$', 'X\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 0 ORDER BY l DESC LIMIT 25;""")
+    rows = run('bench', '--db=hosts', 'q')
+    assert sorted((r.split('\t')[0], r.split('\t')[2]) for r in rows) == [
+        ('https://a.test/x', '8192'), ('https://b.test/y', '4096')], rows
+    # Integer epoch-day columns are normalized only when listed explicitly.
+    saved_dates = os.environ.get('ZHDB_PARQUET_DATE_COLUMNS')
+    os.environ['ZHDB_PARQUET_DATE_COLUMNS'] = 'EventDate,OtherDate'
+    try:
+        pq.write_table(pa.table({'EventDate': pa.array([19539, 19540], pa.int32()),
+                                 'OtherDate': pa.array([19541, 19542], pa.int32()),
+                                 'v': [1, 2]}), 'dates.parquet')
+        run('copy', 'dates.parquet', 'dates.db')
+    finally:
+        if saved_dates is None:
+            os.environ.pop('ZHDB_PARQUET_DATE_COLUMNS', None)
+        else:
+            os.environ['ZHDB_PARQUET_DATE_COLUMNS'] = saved_dates
+    Path('q').write_text('SELECT EventDate, OtherDate, v FROM hits ORDER BY v;')
+    assert run('bench', '--db=dates.db', 'q') == [
+        '2023-07-01\t2023-07-03\t1', '2023-07-02\t2023-07-04\t2']
 print('row group checks passed')

@@ -138,6 +138,17 @@ const Out = struct {
     }
     const vtable = std.Io.Writer.VTable{ .drain = drain };
 };
+fn saveTableName(path: []const u8) []const u8 {
+    if (std.c.getenv("ZHDB_TABLE")) |v| {
+        const name = std.mem.span(v);
+        if (name.len != 0) return name;
+    }
+    const base = std.fs.path.basename(path);
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse base.len;
+    const stem = base[0..dot];
+    return if (stem.len != 0) stem else "data";
+}
+
 fn gcLoop(server: *Server, io: std.Io) void {
     while (true) {
         const ns: u64 = server.gc_interval_ms * 1_000_000;
@@ -146,7 +157,7 @@ fn gcLoop(server: *Server, io: std.Io) void {
         const n = server.engine.gcTick();
         if (n > 0 and server.writeback) {
             if (server.db_path) |dp| {
-                server.engine.saveSnapshotFile(io, std.heap.page_allocator, "hits", dp) catch {};
+                server.engine.saveSnapshotFile(io, std.heap.page_allocator, saveTableName(dp), dp) catch {};
             }
         }
         server.mutex.unlock(io);
@@ -1507,7 +1518,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
                 switch (stmt) {
                     .insert, .update, .delete, .truncate, .create_index, .vacuum => {
                         server.mutex.lockUncancelable(io);
-                        server.engine.saveSnapshotFile(io, alloc, "hits", dp) catch {};
+                        server.engine.saveSnapshotFile(io, alloc, saveTableName(dp), dp) catch {};
                         server.mutex.unlock(io);
                     },
                     else => {},

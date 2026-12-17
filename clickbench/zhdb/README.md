@@ -21,7 +21,8 @@ export ZHDB_PYTHON="$PWD/.venv/bin/python"
 Parquet defines its own schema. The importer accepts flat integer values
 representable by signed 64-bit integers, booleans, floats, dates, whole-second
 timestamps, strings and binary fields. It stores dates as ISO text and
-timestamps as epoch seconds. Use `ZHDB_ROW_GROUPS=1` with the headerless
+timestamps as epoch seconds. Set `ZHDB_PARQUET_DATE_COLUMNS` to a comma-separated
+list of integer columns to convert as epoch-day dates. Use `ZHDB_ROW_GROUPS=1` with the headerless
 TSV command below for the same storage format.
 
 New snapshots use ZRG2. The reader accepts both ZRG1 and ZRG2.
