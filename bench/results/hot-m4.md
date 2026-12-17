@@ -1,0 +1,26 @@
+# Local hot query comparison
+
+[Per-query medians](hot-m4.csv) compare c5fc087 with this change on Apple M4
+using Zig 0.17.1 ReleaseFast and the same 105-column snapshot per scale.
+Inputs are prefixes of the ClickBench Parquet data. The CLI excludes
+PostgreSQL transport. OS pages and source caches remain enabled. SQL
+result caching is disabled.
+
+Run `python3 bench/hot_compare.py BASE CANDIDATE SNAPSHOT --rounds 3`.
+Each query gets a fresh process per build and round. For each round take
+the faster of executions two and three. Sum the 43 per-query medians.
+The recorded runs used one round followed by a two-round invocation.
+
+| Rows | Base first ms | New first ms | Base hot ms | New hot ms |
+|---|---:|---:|---:|---:|
+| 1M | 545.936 | 478.734 | 354.016 | 273.706 |
+| 10M | 3751.727 | 2931.881 | 1808.519 | 1209.068 |
+
+Q27 trades slower hot execution for lower first execution time at both
+scales. The two-key plan still opens the secondary string page in every
+surviving group. Q35 first execution also increased at 10M.
+
+10M matched DuckDB on 43 queries using bench/duck_compare.py (byte lengths,
+DOTALL). At 100M, 40 outputs matched the previously verified baseline
+exactly. Q18, Q32 and Q33 passed DuckDB membership checks against Parquet,
+with equal rank values for Q32 and Q33. No 100M hot comparison was measured.

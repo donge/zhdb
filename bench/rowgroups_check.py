@@ -226,6 +226,7 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     # and winners that repeat after the first batch of views is released.
     keys = [f'k{i:06d}' for i in range(210000)]
     pq.write_table(pa.table({
+        'rankval': [0] * len(keys) + [1] * 5,
         'URL': keys + [keys[-1], keys[-1], keys[0], keys[0], keys[1]],
         'Referer': ['https://example.org/z'] * len(keys) + ['https://example.org/a'] * 5,
     }), 'partition.parquet')
@@ -242,6 +243,22 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     assert run('bench', '--db=partition', 'q') == [
         'example.org\t21.0\t210005\thttps://example.org/a',
         'k000000\t3', 'k209999\t3', 'k000001\t2']
+    # Reuse only dictionary translations. Vary K and test ties across batches.
+    Path('q').write_text('\n'.join(queries[33].replace('LIMIT 10', f'LIMIT {k}') for k in (3, 2, 3)))
+    winners = ['k000000\t3', 'k209999\t3', 'k000001\t2']
+    assert run('bench', '--db=partition', 'q') == winners + winners[:2] + winners
+    Path('q').write_text(
+        "SELECT rankval, URL FROM hits WHERE URL <> '' ORDER BY rankval, URL DESC LIMIT 2;\n"
+        "SELECT URL FROM hits ORDER BY rankval DESC, URL LIMIT 3;")
+    assert run('bench', '--db=partition', 'q') == [
+        '0\tk209999', '0\tk209998', 'k000000', 'k000000', 'k000001']
+    strings = ['x' * i + 'abc' + 'x' * 20 for i in range(35)] + ['abXc' * 10, None, '']
+    pq.write_table(pa.table({'s': strings, 'n': [None, *range(37)]}), 'vectors.parquet')
+    run('copy', 'vectors.parquet', 'vectors')
+    Path('q').write_text(
+        "SELECT count(*) FROM hits WHERE s LIKE '%abc%';\n"
+        "SELECT sum(n), sum(n+1), min(n), max(n) FROM hits;")
+    assert run('bench', '--db=vectors', 'q') == ['35', '666\t703\t0\t36']
     # The bounded count reduction must preserve offsets after many trims.
     pq.write_table(pa.table({'k': [str(i) for i in range(70) for _ in range(i+1)],
                              'flag': [1] * 2485}), 'offset.parquet')

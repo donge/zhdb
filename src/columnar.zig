@@ -4617,7 +4617,10 @@ const FastAggShard = struct {
         const slots = try w.alloc.alloc(u32, cap);
         defer w.alloc.free(slots);
         @memset(slots, 0);
-        const rh = try w.alloc.alloc(u64, m + 1);
+        // For composite keys the slot carries a fingerprint and a one-based
+        // row index. A fingerprint match still requires full key equality.
+        const rh = try w.alloc.alloc(u64, if (w.pk_mode) m + 1 else 0);
+        const index_mask: u32 = @intCast(cap - 1);
         defer w.alloc.free(rh);
         const xfer = !offBy("ZHDB_NO_XFER", "noxfer");
         const rf = try w.alloc.alloc(u32, m + 1);
@@ -4669,8 +4672,9 @@ const FastAggShard = struct {
             while (true) {
                 const e = slots[slot];
                 if (e == 0) {
-                    slots[slot] = @intCast(ng + 1);
-                    rh[ng] = if (w.pk_mode) kb[u] else h;
+                    const tag = @as(u32, @truncate(h)) & ~index_mask;
+                    slots[slot] = tag | @as(u32, @intCast(ng + 1));
+                    if (w.pk_mode) rh[ng] = kb[u];
                     rf[ng] = ri;
                     rc[ng] = 0;
                     for (0..w.ns) |q| rs[ng * w.ns + q] = 0;
@@ -4692,13 +4696,13 @@ const FastAggShard = struct {
                     ng += 1;
                     break;
                 }
-                const gg = e - 1;
+                const gg = (e & index_mask) - 1;
                 if (w.pk_mode) {
                     if (rh[gg] == kb[u]) {
                         g = gg;
                         break;
                     }
-                } else if (rh[gg] == h) {
+                } else if ((e ^ @as(u32, @truncate(h))) & ~index_mask == 0) {
                     var eq = true;
                     for (0..w.kc) |ki| {
                         if (w.keys[ki].at(rf[gg]) != w.keys[ki].at(ri)) {
@@ -5480,6 +5484,15 @@ fn fastGroupAgg(
     var T: usize = 1;
     while (T * 2 <= T0) T *= 2;
     var SH: usize = T;
+    // Sample across the selection, avoiding a skewed prefix. Cap concurrent
+    // slot storage for high-cardinality keys by processing shards in waves.
+    if (kc >= 2 and n >= 2_000_000) {
+        var seen = std.StaticBitSet(4096).empty;
+        for (0..2048) |i| seen.set(fastKeyHash(group_keys, kc, selection.at(i * n / 2048)) & 4095);
+        if (seen.count() > 1024) {
+            while (SH < 128 and n / SH > 1_500_000) SH *= 2;
+        }
+    }
     if (std.c.getenv("ZHDB_AGG_SHARDS")) |v| {
         const nsh = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (nsh >= T and nsh <= 128 and std.math.isPowerOfTwo(nsh)) SH = nsh;
