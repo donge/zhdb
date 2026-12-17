@@ -68,9 +68,15 @@ def encode(a):
         if len(data) >= 256 * 1024:
             # String blocks have no numeric bounds. Store raw/compressed
             # prefix sizes in lo and compressed code size in hi.
-            frames = [pa.compress(x, codec="zstd") for x in (prefix, data, codes)]
+            # A Zstd skippable frame indexes the independently compressed
+            # text pages. Older readers still see the same uncompressed bytes.
+            page_size = 1024 * 1024
+            pages = [pa.compress(data.slice(i, min(page_size, len(data) - i)), codec="zstd")
+                     for i in range(0, len(data), page_size)]
+            index = struct.pack(f"<II{len(pages)}I", 0x184D2A51, 4 * len(pages), *map(len, pages))
+            frames = [pa.compress(prefix, codec="zstd"), index, *pages, pa.compress(codes, codec="zstd")]
             lo = (len(prefix) << 32) | len(frames[0])
-            hi = len(frames[2])
+            hi = len(frames[-1])
             size = len(prefix) + len(data) + len(codes)
             return struct.pack("<BBIIqq", width, bool(mask), size, sum(map(len, frames)), lo, hi), frames
         raw = b"".join((prefix, data, codes))

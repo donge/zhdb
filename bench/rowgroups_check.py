@@ -112,7 +112,7 @@ SELECT * FROM hits LIMIT 1;
     assert run('bench', '--db=groups', 'q') == [
         '-2\t3.0\t65537', '9000\t2.0\t2', '0\t1.0\t65536']
     # Lengths and codes are readable without decoding the text frame.
-    urls = ['x' * 300000, 'aa', '', None]
+    urls = ['x' * 1200000, 'aa', '', None]
     pq.write_table(pa.table({'CounterID': [7] * 4, 'URL': urls}), 'split.parquet')
     run('copy', 'split.parquet', 'split')
     data = bytearray(Path('split').read_bytes())
@@ -120,11 +120,25 @@ SELECT * FROM hits LIMIT 1;
     first_size = struct.unpack_from('<I', data, pos + 6)[0]
     prefix = struct.unpack_from('<I', data, pos + 26 + 10)[0]
     assert prefix > 0
-    data[pos + 52 + first_size + prefix] ^= 255
+    directory = pos + 52 + first_size + prefix
+    magic, size = struct.unpack_from('<II', data, directory)
+    assert magic == 0x184D2A51 and size == 8
+    data[directory + 8 + size] ^= 255
     Path('damaged').write_bytes(data)
-    assert run('bench', '--db=damaged', 'q') == ['7\t150001.0\t2']
+    assert run('bench', '--db=damaged', 'q') == ['7\t600001.0\t2']
     Path('q').write_text("SELECT COUNT(*) FROM hits WHERE URL LIKE 'a_';")
     assert run('bench', '--db=split', 'q') == ['1']
+    run('bench', '--db=damaged', 'q', fail=True)
+    # A sparse projection reads the code and only the second text page.
+    Path('q').write_text("SELECT URL FROM hits WHERE CounterID = 9;")
+    pq.write_table(pa.table({'CounterID': [7, 9, 7, 7], 'URL': urls}), 'split.parquet')
+    run('copy', 'split.parquet', 'split')
+    data = bytearray(Path('split').read_bytes())
+    first_size = struct.unpack_from('<I', data, pos + 6)[0]
+    data[pos + 52 + first_size + prefix + 8 + size] ^= 255
+    Path('damaged').write_bytes(data)
+    assert run('bench', '--db=damaged', 'q') == ['aa']
+    Path('q').write_text("SELECT URL FROM hits WHERE CounterID = 7 LIMIT 1;")
     run('bench', '--db=damaged', 'q', fail=True)
     pq.write_table(pa.table(dict(k=['a'] * 6, title=['yes', 'yes', 'no', 'yes', 'yes', 'yes'],
                                  url=['ab', 'ax', 'ad', 'ad', 'ac', 'aa'],
@@ -156,6 +170,32 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     Path('q').write_text(queries[22] + '\n' + queries[39].replace(' OFFSET 1000', ''))
     assert run('bench', '--db=hits.db', 'q') == [
         'word\ta\tGoogle a\t4\t3', '3\t0\t0\tr\tb\t2', '3\t1\t0\t\ta\t1']
+    # More than 32 groups, enough unique keys to grow the 64 hash tables,
+    # and winners that repeat after the first batch of views is released.
+    keys = [f'k{i:06d}' for i in range(210000)]
+    pq.write_table(pa.table({
+        'URL': keys + [keys[-1], keys[-1], keys[0], keys[0], keys[1]],
+        'Referer': ['https://example.org/z'] * len(keys) + ['https://example.org/a'] * 5,
+    }), 'partition.parquet')
+    saved_rows = os.environ.get('ZHDB_RG_ROWS')
+    os.environ['ZHDB_RG_ROWS'] = '4096'
+    try:
+        run('copy', 'partition.parquet', 'partition')
+    finally:
+        if saved_rows is None:
+            os.environ.pop('ZHDB_RG_ROWS')
+        else:
+            os.environ['ZHDB_RG_ROWS'] = saved_rows
+    Path('q').write_text(queries[28] + '\n' + queries[33].replace('LIMIT 10', 'LIMIT 3'))
+    assert run('bench', '--db=partition', 'q') == [
+        'example.org\t21.0\t210005\thttps://example.org/a',
+        'k000000\t3', 'k209999\t3', 'k000001\t2']
+    # The bounded count reduction must preserve offsets after many trims.
+    pq.write_table(pa.table({'k': [str(i) for i in range(70) for _ in range(i+1)],
+                             'flag': [1] * 2485}), 'offset.parquet')
+    run('copy', 'offset.parquet', 'offset.db')
+    Path('q').write_text('SELECT k, COUNT(*) AS c FROM hits WHERE flag = 1 GROUP BY k ORDER BY c DESC LIMIT 3 OFFSET 5;')
+    assert run('bench', '--db=offset.db', 'q') == ['64\t65', '63\t64', '62\t63']
     Path('schema').write_text('#schema: id:int\tlabel:text\n')
     Path('data.tsv').write_text('7\tgreen\n8\t\\N')
     os.environ['ZHDB_ROW_GROUPS'] = '1'

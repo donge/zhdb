@@ -24,40 +24,53 @@ timestamps, strings and binary fields. It stores dates as ISO text and
 timestamps as epoch seconds. Use `ZHDB_ROW_GROUPS=1` with the headerless
 TSV command below for the same storage format.
 
-The ZRG1 snapshot starts with a row count and column definitions. Each group
-contains a row count, a directory of block lengths, widths, null flags and
-integer bounds, then one Zstandard frame per column. Text dictionaries are
-local to the block. The importer processes up to 131072 Parquet rows per
-batch, with 8 compression workers by default (`ZHDB_STREAM_JOBS` sets 1–64).
-It replaces the destination only after flushing the new snapshot.
+The ZRG1 directory records column widths, null masks, block lengths and
+integer bounds. Text dictionaries are local to each row group. The importer
+uses 131072 rows per Parquet batch and 8 compression workers by default.
+Set `ZHDB_RG_ROWS` and `ZHDB_STREAM_JOBS` to adjust them. It flushes the new
+snapshot before atomically replacing the destination.
 
-`serve` and `bench` map the snapshot and index its block locations. A SELECT
-decodes referenced columns into a statement-local table. Simple integer
-comparisons can skip groups. For simple scans, workers evaluate integer equality
-and literal substring LIKE predicates on row groups in parallel. They check
-each local dictionary entry once and filter row IDs before materializing
-projected columns. Exact COUNT(*) filters combine local counts. For
-SELECT * with a limit up to 1024 and a single non-null integer order key,
-workers merge local candidates and fetch only winning rows. Fetching a row
-still decompresses its column frame. Unsupported expressions use the SQL
-engine, which also rechecks filters on projected rows. A shared cache retains decoded
-full-range text columns up to `ZHDB_RG_CACHE_MB` MiB of payload (default
-1024, zero disables it). It admits columns that fit and does not evict them.
-`COUNT(*)` with a case-sensitive `LIKE` predicate evaluates the pattern on
-each group's local dictionary and counts matching codes without building the
-global dictionary. Grouped queries over one string key (COUNT, MIN, and
-COUNT(DISTINCT), filtered by LIKE or NOT LIKE) aggregate inside each row group
-and merge only per-group results; `AVG(length(col))` reads lengths from the
-local dictionary. When the group key has millions of local dictionary entries
-the scan falls back to the regular decode-and-group path, which is cheaper than
-merging that many keys.
-Partial projections and numeric data are released after the statement.
-Memory use still depends on projected columns, concurrency and dictionary size. Decoded dictionaries use 32-bit
-offsets. ZRG1 serves read-only SELECTs on `hits` and does not support
-writeback, WAL or the legacy snapshot inspection tools.
+Text dictionaries of at least 256 KiB use separate Zstandard frames for
+offsets, text and row codes. A skippable frame indexes 1 MiB text pages.
+This keeps the original uncompressed layout for full scans. Length-only
+scans skip the text. For sparse selections of up to 4096 rows, workers can
+decode only the text pages covering the requested dictionary IDs. Older
+snapshots without an index still work through the full-block reader.
+
+`serve` and `bench` map the snapshot. Zone maps prune groups before filtering.
+Simple scans compact matching row IDs before projecting columns. Integer
+Top-K scans gather the winning rows after local candidates have been merged.
+The SQL engine handles unsupported expressions and rechecks projected filters.
+
+String counts and host aggregation partition keys across 64 shards.
+Each batch holds one group per worker. Only one worker updates a shard
+during each merge. Keys are compared byte for byte after hash checks.
+Grouped counts retain at most twice `LIMIT + OFFSET` candidates during
+the final reduction. ZRG1 is read-only and uses 32-bit dictionary offsets.
+
+### Measuring execution
+
+The official driver sets `ZHDB_CLICKBENCH_COMPLIANT=1`, which disables
+result and aggregate-statistic caches. The source column and block caches
+default to 4096 and 1024 MiB respectively. To disable both and inspect
+the row-group operators, run
+
+```sh
+ZHDB_CLICKBENCH_COMPLIANT=1 ZHDB_RG_CACHE_MB=0 ZHDB_RG_BLOCK_MB=0 \
+  ZHDB_PROF=1 ./zhdb bench --db=hits.zdb queries.sql
+```
+
+`wall_us` measures elapsed time in the named operator. `worker_us` sums
+elapsed intervals across workers, so it can exceed wall time. The stage
+counters cover instrumented work only. For example, `decode` includes
+decompression, `filter` includes row selection, `hash` includes local
+aggregation and partitioning, `merge` includes shard reduction, and
+`gather` covers projected-column preparation. A zero can mean the path
+has no separate timer for that stage. Use a separate run without
+`ZHDB_PROF` to compare query outputs or measure elapsed time.
 
 Run `"$ZHDB_PYTHON" bench/rowgroups_check.py` from the repository root to
-test both inputs and verify that skipped blocks are never decoded.
+test both inputs, multi-batch aggregation and skipped pages.
 
 ## Loading headerless TSV
 
