@@ -1228,7 +1228,9 @@ pub const Source = struct {
         const f = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer f.close(io);
         var magic: [4]u8 = undefined;
-        if (try f.readPositionalAll(io, &magic, 0) != 4 or !std.mem.eql(u8, &magic, "ZRG1")) return null;
+        if (try f.readPositionalAll(io, &magic, 0) != 4) return null;
+        const indexed = std.mem.eql(u8, &magic, "ZRG2");
+        if (!indexed and !std.mem.eql(u8, &magic, "ZRG1")) return null;
         const bytes = try std.posix.mmap(null, @intCast((try f.stat(io)).size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         errdefer std.posix.munmap(bytes);
         var r = Reader{ .rest = bytes[4..] };
@@ -1242,13 +1244,25 @@ pub const Source = struct {
             if (k > 2 or name.len == 0) return error.BadSnapshot;
             col.* = .{ .name = name, .kind = @fromBackingInt(@intCast(k)) };
         }
+        // ZRG1 interleaves headers and payloads. ZRG2 keeps headers together
+        // so opening a snapshot never faults in pages from every row group.
+        var directory: Reader = undefined;
+        if (indexed) {
+            if (r.rest.len < 8) return error.BadSnapshot;
+            const end = r.rest.len - 8;
+            const size = std.mem.readInt(u64, r.rest[end..][0..8], .little);
+            if (size > end) return error.BadSnapshot;
+            directory = .{ .rest = r.rest[end - size .. end] };
+            r.rest = r.rest[0 .. end - size];
+        }
+        const index = if (indexed) &directory else &r;
         var groups: std.ArrayList(Group) = .empty;
         var left = rows;
         while (left > 0) {
-            const n = try r.read(u32);
+            const n = try index.read(u32);
             if (n == 0 or n > left) return error.BadSnapshot;
             left -= n;
-            var headers = Reader{ .rest = try r.take(@as(usize, count) * 26) };
+            var headers = Reader{ .rest = try index.take(@as(usize, count) * 26) };
             const blocks = try a.alloc(Block, count);
             for (blocks, cols) |*b, col| {
                 const w = try headers.read(u8);
@@ -1260,7 +1274,7 @@ pub const Source = struct {
             }
             try groups.append(a, .{ .id = @intCast(groups.items.len), .rows = n, .blocks = blocks });
         }
-        if (r.rest.len != 0) return error.BadSnapshot;
+        if (r.rest.len != 0 or index.rest.len != 0) return error.BadSnapshot;
         const cache = try a.create(Cache);
         const mb = if (std.c.getenv("ZHDB_RG_CACHE_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 4096;
         cache.* = .{ .slots = try a.alloc(?Cache.Entry, count), .uses = try a.alloc(u32, count), .denied = try a.alloc(bool, count), .io = io, .arena = a, .remaining = @as(usize, mb) << 20 };
@@ -1293,6 +1307,19 @@ pub const Source = struct {
             .rows = rows,
             .groups = groups.items,
         };
+    }
+
+    // A plain scan gains nothing from assigning dictionary IDs on admission.
+    fn needsDictionary(sel: *sql.Select, name: []const u8) bool {
+        for (sel.group_by) |key| {
+            if (colName(key)) |col| if (std.ascii.eqlIgnoreCase(col, name)) return true;
+        }
+        for (sel.items) |item| {
+            const e = item.expr.*;
+            if (e != .call or !e.call.distinct or e.call.args.len != 1) continue;
+            if (colName(e.call.args[0])) |col| if (std.ascii.eqlIgnoreCase(col, name)) return true;
+        }
+        return false;
     }
 
     // Each PG statement gets its own engine so a concurrent projection cannot
@@ -1381,6 +1408,7 @@ pub const Source = struct {
             t: *c.Table,
             columns: []const usize,
             wants: []const bool,
+            sel: *sql.Select,
             hits: []bool,
             workers: usize,
             fn run(ctx: @This(), i: usize) anyerror!void {
@@ -1395,10 +1423,12 @@ pub const Source = struct {
                 defer Profile.end(ctx.source.prof, .gather, t0);
                 try ctx.source.decodeParallel(ctx.t, i, ctx.columns[i], ctx.workers);
                 try ctx.t.computeStats(ctx.t.arena.allocator(), i);
-                if (ctx.wants[i] and ctx.t.cols[i].kind == .int) try ctx.t.buildIntEncodingForce(ctx.t.arena.allocator(), i, true);
+                if (ctx.wants[i] and ctx.t.cols[i].kind == .int and
+                    needsDictionary(ctx.sel, ctx.t.cols[i].name))
+                    try ctx.t.buildIntEncoding(ctx.t.arena.allocator(), i);
             }
         };
-        try c.Table.parallelScan(Scan{ .source = s, .t = t, .columns = selected.items, .wants = wants, .hits = hits, .workers = per_col }, Scan.run);
+        try c.Table.parallelScan(Scan{ .source = s, .t = t, .columns = selected.items, .sel = sel, .wants = wants, .hits = hits, .workers = per_col }, Scan.run);
         try t.buildEncodingsOpt(ar, false);
         if (col_cache) |cc| {
             for (selected.items, 0..) |ci, i| {

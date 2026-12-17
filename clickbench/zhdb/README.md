@@ -24,7 +24,13 @@ timestamps, strings and binary fields. It stores dates as ISO text and
 timestamps as epoch seconds. Use `ZHDB_ROW_GROUPS=1` with the headerless
 TSV command below for the same storage format.
 
-The ZRG1 directory records column widths, null masks, block lengths and
+New snapshots use ZRG2. The reader accepts both ZRG1 and ZRG2.
+Older binaries require ZRG1. Keep the original snapshot for rollback.
+ZRG2 stores the row-group headers together after the payloads, followed
+by their combined size as a little-endian u64. Opening a file reads the
+schema and directory without seeking through each compressed row group.
+
+The directory records column widths, null masks, block lengths and
 integer bounds. Text dictionaries are local to each row group. The importer
 uses 131072 rows per Parquet batch and 8 compression workers by default.
 Set `ZHDB_RG_ROWS` and `ZHDB_STREAM_JOBS` to adjust them. It flushes the new
@@ -46,7 +52,7 @@ String counts and host aggregation partition keys across 64 shards.
 Each batch holds one group per worker. Only one worker updates a shard
 during each merge. Keys are compared byte for byte after hash checks.
 Grouped counts retain at most twice `LIMIT + OFFSET` candidates during
-the final reduction. ZRG1 is read-only and uses 32-bit dictionary offsets.
+the final reduction. Both versions are read-only and use 32-bit dictionary offsets.
 
 ### Measuring execution
 

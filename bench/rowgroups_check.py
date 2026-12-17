@@ -86,7 +86,10 @@ SELECT * FROM hits LIMIT 1;
     pos = 14
     for _ in table.schema:
         pos += 3 + struct.unpack_from('<H', data, pos + 1)[0]
-    data[pos + 4 + len(table.schema) * 26] ^= 255
+    assert data[:4] == b'ZRG2'
+    Path('bad').write_bytes(data[:-8] + b'\xff' * 8)
+    run('bench', '--db=bad', 'q', fail=True)
+    data[pos] ^= 255
     Path('bad').write_bytes(data)
     Path('q').write_text('SELECT count(*) FROM hits; SELECT sum(cost) FROM hits; SELECT id FROM hits WHERE id = 131074;')
     assert run('bench', '--db=bad', 'q') == ['131075', '181074', '131074']
@@ -144,11 +147,17 @@ SELECT * FROM hits LIMIT 1;
     pq.write_table(pa.table({'CounterID': [7] * 4, 'URL': urls}), 'split.parquet')
     run('copy', 'split.parquet', 'split')
     data = bytearray(Path('split').read_bytes())
-    pos = 14 + 3 + len('CounterID') + 3 + len('URL') + 4
+    payload = 14 + 3 + len('CounterID') + 3 + len('URL')
+    # This fixture has one group. Restore its old interleaved layout.
+    assert struct.unpack_from('<Q', data, -8)[0] == 56
+    legacy = b'ZRG1' + data[4:payload] + data[-64:-8] + data[payload:-64]
+    Path('legacy').write_bytes(legacy)
+    assert run('bench', '--db=legacy', 'q') == ['7\t600001.0\t2']
+    pos = -60
     first_size = struct.unpack_from('<I', data, pos + 6)[0]
     prefix = struct.unpack_from('<I', data, pos + 26 + 10)[0]
     assert prefix > 0
-    directory = pos + 52 + first_size + prefix
+    directory = payload + first_size + prefix
     magic, size = struct.unpack_from('<II', data, directory)
     assert magic == 0x184D2A51 and size == 8
     data[directory + 8 + size] ^= 255
@@ -163,7 +172,7 @@ SELECT * FROM hits LIMIT 1;
     run('copy', 'split.parquet', 'split')
     data = bytearray(Path('split').read_bytes())
     first_size = struct.unpack_from('<I', data, pos + 6)[0]
-    data[pos + 52 + first_size + prefix + 8 + size] ^= 255
+    data[payload + first_size + prefix + 8 + size] ^= 255
     Path('damaged').write_bytes(data)
     assert run('bench', '--db=damaged', 'q') == ['aa']
     Path('q').write_text("SELECT URL FROM hits WHERE CounterID = 7 LIMIT 1;")

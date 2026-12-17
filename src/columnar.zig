@@ -535,10 +535,6 @@ fn dataLen(self: *Table, ci: usize) usize {
 }
 
 pub fn buildIntEncoding(self: *Table, a: std.mem.Allocator, ci: usize) !void {
-    return self.buildIntEncodingForce(a, ci, false);
-}
-
-pub fn buildIntEncodingForce(self: *Table, a: std.mem.Allocator, ci: usize, force: bool) !void {
     const c = self.cols[ci];
     if (c.kind != .int) return;
     if (self.enc[ci] != null) return;
@@ -546,7 +542,7 @@ if (encSkipped(c.name)) return;
 if (self.dataLen(ci) < self.nrows) return;
 if (ci < self.dict_ndv.len and self.dict_ndv[ci] > 0 and (proj_mode or self.dict_ndv[ci] > @as(u32, @intCast(self.nrows / 4)))) return;
 if (std.c.getenv("ZHDB_NO_INTENC") != null) return; if (ci < self.stats.len) { if (self.stats[ci]) |st| { var lo: i64 = std.math.maxInt(i64); var hi: i64 = std.math.minInt(i64);
-for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (!force and st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) return;
+for (st) |b| { lo = @min(lo, b.min); hi = @max(hi, b.max); } const span: u64 = @bitCast(hi -% lo); if (st.len > 0 and span <= 16_384 and std.c.getenv("ZHDB_IDS_ALL") == null) return;
 } }
 if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)) {
     var uniq = std.AutoHashMap(i64, void).init(self.heap);
@@ -561,11 +557,26 @@ if (self.nrows > 200_000 and (ci >= self.dict_ndv.len or self.dict_ndv[ci] == 0)
     }
     if (taken > 1000 and uniq.count() * 100 > taken * 98) return;
 }
-const limit: usize = @max(1024, self.nrows / 4); var first = std.ArrayList(u32).empty; var map = std.AutoHashMap(i64, u32).init(self.heap); defer map.deinit();
-var ok = true; for (0..self.nrows) |ri| { const gop = try map.getOrPut(self.data[ci].intAt(ri)); if (!gop.found_existing) { if (first.items.len >= limit) { ok = false; break; } gop.value_ptr.* = @intCast(first.items.len);
-try first.append(a, @intCast(ri)); } } const ids: []u32 = if (ok) try a.alloc(u32, self.nrows) else try a.alloc(u32, 0); if (ok) { for (0..self.nrows) |ri| { ids[ri] = map.get(self.data[ci].intAt(ri)).?; }
-const counts = try a.alloc(u32, first.items.len); @memset(counts, 0); const has_nulls = self.valid.len > ci and self.valid[ci] != null;
-for (ids, 0..) |id, ri| { if (has_nulls and self.isNull(ci, ri)) return; counts[@intCast(id)] += 1; } self.enc[ci] = .{ .ids = ids, .first = first.items, .counts = counts }; }
+    const limit = @max(1024, self.nrows / 4);
+    var first: std.ArrayList(u32) = .empty;
+    var map = std.AutoHashMap(i64, u32).init(self.heap);
+    defer map.deinit();
+    const ids = try a.alloc(u32, self.nrows);
+    const nullable = self.valid.len > ci and self.valid[ci] != null;
+    for (ids, 0..) |*id, ri| {
+        if (nullable and self.isNull(ci, ri)) return;
+        const entry = try map.getOrPut(self.data[ci].intAt(ri));
+        if (!entry.found_existing) {
+            if (first.items.len >= limit) return;
+            entry.value_ptr.* = @intCast(first.items.len);
+            try first.append(a, @intCast(ri));
+        }
+        id.* = entry.value_ptr.*;
+    }
+    const counts = try a.alloc(u32, first.items.len);
+    @memset(counts, 0);
+    for (ids) |id| counts[id] += 1;
+    self.enc[ci] = .{ .ids = ids, .first = first.items, .counts = counts };
 }
 
 fn parColumns(ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {

@@ -145,25 +145,28 @@ def load(src, dst, schema):
         raise ValueError("invalid columns")
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst) or ".", delete=False) as f:
         try:
-            f.write(struct.pack("<4sQH", b"ZRG1", 0, len(columns)))
+            f.write(struct.pack("<4sQH", b"ZRG2", 0, len(columns)))
             for field in columns:
                 name = field.name.encode()
                 if not name or b"\0" in name:
                     raise ValueError("invalid column name")
                 f.write(struct.pack("<BH", kind(field.type), len(name)) + name)
             rows = 0
+            index = bytearray()
             with ThreadPoolExecutor(jobs) as pool:
                 for batch in grouped(batches):
                     if not batch.num_rows:
                         continue
                     chunks = list(pool.map(encode, batch.columns))
-                    f.write(struct.pack("<I", batch.num_rows))
+                    index.extend(struct.pack("<I", batch.num_rows))
                     for header, _ in chunks:
-                        f.write(header)
+                        index.extend(header)
                     for _, frames in chunks:
                         f.writelines(frames)
                     rows += batch.num_rows
                     del chunks
+            f.write(index)
+            f.write(struct.pack("<Q", len(index)))
             f.seek(4)
             f.write(struct.pack("<Q", rows))
             f.flush()
