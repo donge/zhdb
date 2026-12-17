@@ -63,7 +63,17 @@ def encode(a):
         offsets, data = d.dictionary.buffers()[1:]
         width = 1 if len(d.dictionary) <= 256 else 2 if len(d.dictionary) <= 65536 else 4
         ids = d.indices.cast({1: pa.uint8(), 2: pa.uint16(), 4: pa.uint32()}[width])
-        payload = b"".join((struct.pack("<I", len(d.dictionary)), offsets, data, values(ids)))
+        prefix = b"".join((mask, struct.pack("<I", len(d.dictionary)), offsets))
+        codes = values(ids)
+        if len(data) >= 256 * 1024:
+            # String blocks have no numeric bounds. Store raw/compressed
+            # prefix sizes in lo and compressed code size in hi.
+            frames = [pa.compress(x, codec="zstd") for x in (prefix, data, codes)]
+            lo = (len(prefix) << 32) | len(frames[0])
+            hi = len(frames[2])
+            size = len(prefix) + len(data) + len(codes)
+            return struct.pack("<BBIIqq", width, bool(mask), size, sum(map(len, frames)), lo, hi), frames
+        raw = b"".join((prefix, data, codes))
     else:
         if pa.types.is_timestamp(a.type):
             a = a.cast(pa.timestamp("s"))
@@ -80,9 +90,9 @@ def encode(a):
                     break
         width = a.type.byte_width
         payload = values(a)
-    raw = b"".join((mask, payload)) if mask else payload
+        raw = b"".join((mask, payload)) if mask else payload
     compressed = pa.compress(raw, codec="zstd")
-    return struct.pack("<BBIIqq", width, bool(mask), len(raw), len(compressed), lo, hi), compressed
+    return struct.pack("<BBIIqq", width, bool(mask), len(raw), len(compressed), lo, hi), [compressed]
 
 
 def load(src, dst, schema):
@@ -144,8 +154,8 @@ def load(src, dst, schema):
                     f.write(struct.pack("<I", batch.num_rows))
                     for header, _ in chunks:
                         f.write(header)
-                    for _, data in chunks:
-                        f.write(data)
+                    for _, frames in chunks:
+                        f.writelines(frames)
                     rows += batch.num_rows
                     del chunks
             f.seek(4)

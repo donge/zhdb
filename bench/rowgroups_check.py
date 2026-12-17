@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+queries = (Path(__file__).resolve().parents[1] / 'clickbench/zhdb/queries.sql').read_text().splitlines()
 bin_path = Path(os.getenv('ZHDB_BIN', 'zig-out/bin/zhdb')).resolve()
 os.environ.update(ZHDB_PYTHON=sys.executable, ZHDB_DUMP_ALL='1')
 
@@ -110,12 +111,51 @@ SELECT * FROM hits LIMIT 1;
     run('copy', 'groups.parquet', 'groups')
     assert run('bench', '--db=groups', 'q') == [
         '-2\t3.0\t65537', '9000\t2.0\t2', '0\t1.0\t65536']
+    # Lengths and codes are readable without decoding the text frame.
+    urls = ['x' * 300000, 'aa', '', None]
+    pq.write_table(pa.table({'CounterID': [7] * 4, 'URL': urls}), 'split.parquet')
+    run('copy', 'split.parquet', 'split')
+    data = bytearray(Path('split').read_bytes())
+    pos = 14 + 3 + len('CounterID') + 3 + len('URL') + 4
+    first_size = struct.unpack_from('<I', data, pos + 6)[0]
+    prefix = struct.unpack_from('<I', data, pos + 26 + 10)[0]
+    assert prefix > 0
+    data[pos + 52 + first_size + prefix] ^= 255
+    Path('damaged').write_bytes(data)
+    assert run('bench', '--db=damaged', 'q') == ['7\t150001.0\t2']
+    Path('q').write_text("SELECT COUNT(*) FROM hits WHERE URL LIKE 'a_';")
+    assert run('bench', '--db=split', 'q') == ['1']
+    run('bench', '--db=damaged', 'q', fail=True)
+    pq.write_table(pa.table(dict(k=['a'] * 6, title=['yes', 'yes', 'no', 'yes', 'yes', 'yes'],
+                                 url=['ab', 'ax', 'ad', 'ad', 'ac', 'aa'],
+                                 x=[1, 1, 1, None, 1, 1], y=[2, 2, 2, 2, None, 2],
+                                 uid=[8, 7, 6, 5, 4, 8])), 'mixed.parquet')
+    run('copy', 'mixed.parquet', 'mixed')
+    Path('q').write_text("""
+SELECT k, MIN(url), COUNT(*) AS c, COUNT(DISTINCT uid) FROM hits
+WHERE x = 1 AND y = 2 AND title LIKE '%yes%' AND url NOT LIKE '%x%'
+GROUP BY k ORDER BY c DESC LIMIT 10;
+""")
+    assert run('bench', '--db=mixed', 'q') == ['a\taa\t2\t1']
     Path('q').write_text("""
 SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 2;
 SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
 """)
     assert run('bench', '--db=groups', 'q') == [
         'aaa\t65537', 'b\t65536', '1\taaa\t65537', '1\tb\t65536']
+    # Exercise both CASE branches, repeated users, and excluded rows.
+    pq.write_table(pa.table(dict(
+        SearchPhrase=['word'] * 6, Title=['Google b', 'Google a', 'Google c',
+                                        'Google d', 'Other', 'Google x'],
+        URL=['b', 'b', 'a', 'a', 'a', 'x.google.org'], UserID=[1, 1, 2, 3, 4, 5],
+        CounterID=[62, 62, 62, 62, 62, None], IsRefresh=[0, 0, 0, 0, 1, 0],
+        EventDate=['2013-07-01'] * 3 + ['2013-08-01', '2013-07-31', '2013-07-01'],
+        TraficSourceID=[3] * 6, SearchEngineID=[0, 0, 1, 1, 1, 1],
+        AdvEngineID=[0] * 6, Referer=['r'] * 6)), 'hits.parquet')
+    run('copy', 'hits.parquet', 'hits.db')
+    Path('q').write_text(queries[22] + '\n' + queries[39].replace(' OFFSET 1000', ''))
+    assert run('bench', '--db=hits.db', 'q') == [
+        'word\ta\tGoogle a\t4\t3', '3\t0\t0\tr\tb\t2', '3\t1\t0\t\ta\t1']
     Path('schema').write_text('#schema: id:int\tlabel:text\n')
     Path('data.tsv').write_text('7\tgreen\n8\t\\N')
     os.environ['ZHDB_ROW_GROUPS'] = '1'

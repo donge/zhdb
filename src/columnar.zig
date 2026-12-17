@@ -603,12 +603,7 @@ pub fn parallelFor(rows: usize, count: usize, ctx: anytype, comptime run: fn (@T
         }
     };
     var st = S{ .ctx = ctx, .count = count };
-    var ths: [16]?std.Thread = undefined;
-    for (0..T) |i| {
-        ths[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, S.work, .{&st}) catch null;
-        if (ths[i] == null) S.work(&st);
-    }
-    for (0..T) |i| if (ths[i]) |th| th.join();
+    @import("workers.zig").drain(T, &st, S.work);
     const err = st.err.load(.monotonic);
     if (err != 0) return @errorFromInt(err);
 }

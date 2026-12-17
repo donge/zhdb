@@ -1332,15 +1332,7 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             if (stmt == .select) {
                 if (stmt.select.where) |w| psource = source.pruneWhere(a, w) catch source;
             }
-            if (psource.fastCountLike(a, stmt) catch null) |cnt| {
-                var val = [_]Value{.{ .int = @intCast(cnt) }};
-                var row = [_][]Value{val[0..]};
-                const cols = [_][]const u8{"count"};
-                const res = engine_mod.Result{ .columns = &cols, .rows = &row };
-                try sendResult(alloc, writer, res, stmt, t, binary, null);
-                continue;
-            }
-            if ((psource.fastScalarAgg(a, stmt) catch null) orelse (psource.fastIntHistogram(a, stmt) catch null) orelse (psource.fastTopStar(a, stmt) catch null) orelse (psource.fastGroupAgg(a, stmt) catch null) orelse (psource.fastUrlTop(a, stmt) catch null) orelse (psource.fastTopStr(a, stmt) catch null) orelse (psource.fastCompositeAgg(a, stmt) catch null) orelse (psource.fastHostAgg(a, stmt) catch null) orelse (psource.fastAvgLen(a, stmt) catch null)) |rs| {
+            if (psource.execute(a, stmt) catch null) |rs| {
                 const res = engine_mod.Result{ .columns = rs.names, .rows = rs.rows };
                 try sendResult(alloc, writer, res, stmt, t, binary, null);
                 continue;

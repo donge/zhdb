@@ -5475,18 +5475,7 @@ fn benchFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, pat
                 if (stmt == .select) {
                     if (stmt.select.where) |w| psource = try source.pruneWhere(a, w);
                 }
-                if (try psource.fastCountLike(a, stmt)) |cnt| {
-                    const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
-                    const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
-                    if (ms < best) best = ms;
-                    rows = 1;
-                    if (!fast_printed) {
-                        fast_printed = true;
-                        std.debug.print("   -> {d}\n", .{cnt});
-                    }
-                    continue;
-                }
-                if ((try psource.fastScalarAgg(a, stmt)) orelse (try psource.fastIntHistogram(a, stmt)) orelse (try psource.fastTopStar(a, stmt)) orelse (try psource.fastGroupAgg(a, stmt)) orelse (try psource.fastUrlTop(a, stmt)) orelse (try psource.fastTopStr(a, stmt)) orelse (try psource.fastCompositeAgg(a, stmt)) orelse (try psource.fastHostAgg(a, stmt)) orelse (try psource.fastAvgLen(a, stmt))) |rs| {
+                if (try psource.execute(a, stmt)) |rs| {
                     const raw_ns = std.Io.Clock.now(.awake, io).nanoseconds - start;
                     const ms = @as(f64, @floatFromInt(if (raw_ns > 0 and raw_ns < std.math.maxInt(i64)) @as(i64, @intCast(raw_ns)) else 0)) / 1e6;
                     if (ms < best) best = ms;
