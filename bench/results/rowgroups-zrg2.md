@@ -53,3 +53,24 @@ All values are milliseconds. The small sample is noisy, especially Q10.
 Q9 remains slower after admission even with identical input. The new
 cache heuristic trades some repeated-query performance for lower
 admission costs. No cloud ranking was inferred from these measurements.
+
+## Follow-up on grouped COUNT DISTINCT
+
+The grouped-distinct-m4.csv comparison uses 8cb1e06 as the baseline.
+Both binaries read the same ZRG2 snapshots. Each fresh process repeated
+one statement five times. Order alternated over three paired rounds on
+10M and six on 100M. The first three 100M rounds tested Q9 first, the
+last three tested Q10 first. All repeated rows matched the baseline.
+The new binary passed the separate 43-query DuckDB check on 100M
+with the same comparison settings as above.
+
+| 100M metric | Q9 old | Q9 new | Q10 old | Q10 new |
+|---|---:|---:|---:|---:|
+| Median first (ms) | 766 | 556 | 1126 | 983 |
+| Median second (ms) | 3123 | 3023 | 3443 | 3482 |
+| Median of min(second, third) (ms) | 534 | 486 | 773 | 686 |
+| Median process peak RSS (MiB) | 2905 | 2906 | 3069 | 3235 |
+
+This machine has 10 logical CPUs. The previous bit mask used only four
+partitions at this worker count. Results on power-of-two worker counts
+may differ. Q10 still has a high second-run cost and higher median RSS.

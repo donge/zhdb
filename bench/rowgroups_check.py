@@ -50,6 +50,21 @@ with TemporaryDirectory() as tmp:
             del os.environ["ZHDB_TABLE"]
         else:
             os.environ["ZHDB_TABLE"] = previous
+    # The first pass partitions raw integers. Later passes can group by
+    # cached dictionary IDs. Repeated values span workers and both keys.
+    n = 131077
+    pairs = [(i % 7, i % 3, ((i * 37) % 997 - 498) * 2**34) for i in range(n)]
+    pq.write_table(pa.table(dict(zip(('a', 'b', 'v'), zip(*pairs)))),
+                   'distinct.parquet', row_group_size=32768)
+    run('copy', 'distinct.parquet', 'distinct.db')
+    sql = 'SELECT a, b, COUNT(DISTINCT v), COUNT(*) FROM hits GROUP BY a, b ORDER BY a, b;'
+    Path('q').write_text((sql + '\n') * 3)
+    expected = []
+    for a in range(7):
+        for b in range(3):
+            values = [v for x, y, v in pairs if x == a and y == b]
+            expected.append(f'{a}\t{b}\t{len(set(values))}\t{len(values)}')
+    assert run('bench', '--db=distinct.db', 'q') == expected * 3
     n = 131075
     table = pa.table(dict(id=range(n), label=['x'] * (n-3) + ['end', None, 'end'],
                           cost=pa.array([1] * (n-1) + [50000], pa.int32()),

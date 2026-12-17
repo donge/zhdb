@@ -3745,7 +3745,37 @@ fn groupedDistinctFast(
     defer alloc.free(rep);
     @memset(rep, std.math.maxInt(u32));
 
+    const pack_ids: ?[]const u32 = blk: {
+        if (ng > (1 << 25)) break :blk null;
+        if (dcol >= t.enc.len) break :blk null;
+        const e = t.enc[dcol] orelse break :blk null;
+        if (e.first.len == 0 or e.first.len >= (1 << 25)) break :blk null;
+        if (e.ids.len < t.nrows) break :blk null;
+        break :blk e.ids;
+    };
+    // Distinct pass: partition rows by hash(value) so each (group,value) pair is
+    // owned by exactly one worker and needs no cross-worker merge.
+    const buckets = try alloc.alloc(usize, T + 1);
+    defer alloc.free(buckets);
+    @memset(buckets, 0);
+    const lbase = try alloc.alloc(usize, T * T);
+    defer alloc.free(lbase);
+    @memset(lbase, 0);
+    // Scale the high hash bits to any worker count. The local table uses
+    // the low bits, which must remain independent of the partition.
+    const Partition = struct {
+        values: Data,
+        ids: ?[]const u32,
+        workers: usize,
+        inline fn bucket(self: @This(), ri: usize) usize {
+            const v: i64 = if (self.ids) |ids| ids[ri] else self.values.intAt(ri);
+            return @intCast((fibHash(32, v) * self.workers) >> 32);
+        }
+    };
+    const partition = Partition{ .values = t.data[dcol], .ids = pack_ids, .workers = T };
     const A = struct {
+        partition: Partition,
+        histogram: []usize,
         t: *Table,
         src0: GidSrc,
         src1: GidSrc,
@@ -3759,11 +3789,15 @@ fn groupedDistinctFast(
         sums: []i128,
         rep: []u32,
         fn run(a: *@This()) void {
+            var local: [16]usize = @splat(0);
+            defer @memcpy(a.histogram, local[0..a.histogram.len]);
             var i = a.start;
             while (i < a.end) : (i += 1) {
                 const ri = a.sel.at(i);
+                local[a.partition.bucket(ri)] += 1;
                 const gid: usize = if (a.two) @as(usize, a.src0.at(ri)) * a.ng1 + a.src1.at(ri) else a.src0.at(ri);
-                if (a.rep[gid] == std.math.maxInt(u32)) a.rep[gid] = @intCast(ri);
+                if (@atomicLoad(u32, &a.rep[gid], .monotonic) == std.math.maxInt(u32))
+                    @atomicStore(u32, &a.rep[gid], @intCast(ri), .monotonic);
                 const base = gid * a.specs.len;
                 for (a.specs, 0..) |sp, si| {
                     switch (sp.kind) {
@@ -3792,53 +3826,16 @@ fn groupedDistinctFast(
         defer alloc.free(ths);
         const chunk = (n + T - 1) / T;
         for (0..T) |ti| {
-            ws[ti] = .{ .t = t, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = src[1].n, .specs = specs, .sel = selection, .start = ti * chunk, .end = @min((ti + 1) * chunk, n), .cnts = cnts[ti * per .. (ti + 1) * per], .sums = if (sums.len > 0) sums[ti * per .. (ti + 1) * per] else &.{}, .rep = rep };
+            ws[ti] = .{ .t = t, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = if (two) src[1].n else 1, .specs = specs, .sel = selection, .start = ti * chunk, .end = @min((ti + 1) * chunk, n), .cnts = cnts[ti * per .. (ti + 1) * per], .sums = if (sums.len > 0) sums[ti * per .. (ti + 1) * per] else &.{}, .rep = rep, .partition = partition, .histogram = lbase[ti * T ..][0..T] };
             ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, A.run, .{&ws[ti]}) catch null;
             if (ths[ti] == null) ws[ti].run();
         }
         for (ths) |mth| if (mth) |th| th.join();
     }
 
-    // Distinct pass: partition rows by hash(value) so each (group,value) pair is
-    // owned by exactly one worker and needs no cross-worker merge.
-    const buckets = try alloc.alloc(usize, T + 1);
-    defer alloc.free(buckets);
-    @memset(buckets, 0);
-    const lbase = try alloc.alloc(usize, T * T);
-    defer alloc.free(lbase);
-    @memset(lbase, 0);
     const part = try alloc.alloc(u32, n);
     defer alloc.free(part);
     {
-        const HW = struct {
-            t: *Table,
-            dcol: usize,
-            sel: Sel,
-            lb: []usize,
-            sh: usize,
-            start: usize,
-            end: usize,
-            fn run(x: *@This()) void {
-                var local: [16]usize = @splat(0);
-                var i = x.start;
-                while (i < x.end) : (i += 1) {
-                    const v = x.t.data[x.dcol].intAt(x.sel.at(i));
-                    local[@intCast(fibHash(32, v) & (x.sh - 1))] += 1;
-                }
-                for (0..x.sh) |b| x.lb[b] = local[b];
-            }
-        };
-        const chunk = (n + T - 1) / T;
-        var hw: [16]HW = undefined;
-        var ht: [16]?std.Thread = undefined;
-        for (0..T) |ti| {
-            const s0 = ti * chunk;
-            const e0 = @min(s0 + chunk, n);
-            hw[ti] = .{ .t = t, .dcol = dcol, .sel = selection, .lb = lbase[ti * T .. (ti + 1) * T], .sh = T, .start = s0, .end = e0 };
-            ht[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, HW.run, .{&hw[ti]}) catch null;
-            if (ht[ti] == null and s0 < e0) hw[ti].run();
-        }
-        for (0..T) |ti| if (ht[ti]) |th| th.join();
         for (0..T) |b| {
             var c: usize = 0;
             for (0..T) |ti| c += lbase[ti * T + b];
@@ -3857,8 +3854,7 @@ fn groupedDistinctFast(
             }
         }
         const SW = struct {
-            t: *Table,
-            dcol: usize,
+            partition: Partition,
             sel: Sel,
             part: []u32,
             bases: []const usize,
@@ -3872,8 +3868,7 @@ fn groupedDistinctFast(
                 var i = x.start;
                 while (i < x.end) : (i += 1) {
                     const ri = x.sel.at(i);
-                    const v = x.t.data[x.dcol].intAt(ri);
-                    const b: usize = @intCast(fibHash(32, v) & (x.sh - 1));
+                    const b = x.partition.bucket(ri);
                     x.part[cur[b]] = @intCast(ri);
                     cur[b] += 1;
                 }
@@ -3885,7 +3880,7 @@ fn groupedDistinctFast(
         for (0..T) |ti| {
             const s0 = ti * chunk;
             const e0 = @min(s0 + chunk, n);
-            sw[ti] = .{ .t = t, .dcol = dcol, .sel = selection, .part = part, .bases = bases, .sh = T, .start = s0, .end = e0, .ti = ti };
+            sw[ti] = .{ .partition = partition, .sel = selection, .part = part, .bases = bases, .sh = T, .start = s0, .end = e0, .ti = ti };
             st[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, SW.run, .{&sw[ti]}) catch null;
             if (st[ti] == null and s0 < e0) sw[ti].run();
         }
@@ -3905,24 +3900,31 @@ fn groupedDistinctFast(
         out: []u64,
         alloc: std.mem.Allocator,
         ids: ?[]const u32 = null,
+        failed: bool = false,
         const Slot = extern struct {
             key: u64,
             gid1: u32,
             pad: u32,
             const empty: Slot = .{ .key = 0, .gid1 = 0, .pad = 0 };
         };
+        // Size by a bounded share of the worker budget. Repeated keys
+        // often need far fewer slots than the partition has input rows.
+        fn initialCapacity(rows: usize) usize {
+            var cap: usize = 1024;
+            while (cap < rows and cap < (1 << 17)) cap *= 2;
+            return cap;
+        }
         fn runPacked(d: *@This(), idsv: []const u32) void {
             const m = d.rows.len;
             if (m == 0) return;
             // (gid, dict-id) packed into one u64: 8-byte slots instead of the
             // 16-byte {key, gid1} pair, which halves the dedupe table and keeps
             // more of it in cache (q14/q9/q10 all distinct on a dict column).
-            var cap: usize = 1024;
-            const need = m + m / 8 + 16;
-            if (need <= (2 << 20)) {
-                while (cap < need) cap <<= 1;
-            }
-            var slots = d.alloc.alloc(u64, cap) catch return;
+            var cap = initialCapacity(m);
+            var slots = d.alloc.alloc(u64, cap) catch {
+                d.failed = true;
+                return;
+            };
             defer d.alloc.free(slots);
             @memset(slots, 0);
             var mask = cap - 1;
@@ -3942,7 +3944,10 @@ fn groupedDistinctFast(
                 pos += 1;
                 if ((count + 1) * 4 >= cap * 3) {
                     const ncap = cap * 2;
-                    const ns = d.alloc.alloc(u64, ncap) catch break;
+                    const ns = d.alloc.alloc(u64, ncap) catch {
+                        d.failed = true;
+                        return;
+                    };
                     @memset(ns, 0);
                     const nmask = ncap - 1;
                     for (slots) |e| {
@@ -3977,14 +3982,11 @@ fn groupedDistinctFast(
             if (d.ids) |idsv| return d.runPacked(idsv);
             const m = d.rows.len;
             if (m == 0) return;
-            var cap: usize = 1024;
-            // Pre-size from the partition length (75% load): growing from 1024
-            // rehashes the whole table ~2.7x the row count.
-            const need = m + m / 8 + 16;
-            // Eagerly size only small partitions; large ones (q9/q10: 6M rows
-            // per thread) would allocate ~270 MB per thread up front and thrash.
-            if (need <= (2 << 20)) { while (cap < need) cap <<= 1; }
-            var slots = d.alloc.alloc(Slot, cap) catch return;
+            var cap = initialCapacity(m);
+            var slots = d.alloc.alloc(Slot, cap) catch {
+                d.failed = true;
+                return;
+            };
             defer d.alloc.free(slots);
             @memset(slots, Slot.empty);
             var mask = cap - 1;
@@ -4005,7 +4007,10 @@ fn groupedDistinctFast(
                 pos += 1;
                 if ((count + 1) * 4 >= cap * 3) {
                     const ncap = cap * 2;
-                    const ns = d.alloc.alloc(Slot, ncap) catch break;
+                    const ns = d.alloc.alloc(Slot, ncap) catch {
+                        d.failed = true;
+                        return;
+                    };
                     @memset(ns, Slot.empty);
                     const nmask = ncap - 1;
                     for (slots) |e| {
@@ -4037,25 +4042,18 @@ fn groupedDistinctFast(
             }
         }
     };
-    const pack_ids: ?[]const u32 = blk: {
-        if (ng > (1 << 25)) break :blk null;
-        if (dcol >= t.enc.len) break :blk null;
-        const e = t.enc[dcol] orelse break :blk null;
-        if (e.first.len == 0 or e.first.len >= (1 << 25)) break :blk null;
-        if (e.ids.len < t.nrows) break :blk null;
-        break :blk e.ids;
-    };
     {
         const ws = try alloc.alloc(D, T);
         defer alloc.free(ws);
         const ths = try alloc.alloc(?std.Thread, T);
         defer alloc.free(ths);
         for (0..T) |ti| {
-            ws[ti] = .{ .t = t, .dcol = dcol, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = src[1].n, .ids = pack_ids, .rows = part[buckets[ti]..buckets[ti + 1]], .out = dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
+            ws[ti] = .{ .t = t, .dcol = dcol, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = if (two) src[1].n else 1, .ids = pack_ids, .rows = part[buckets[ti]..buckets[ti + 1]], .out = dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
             ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, D.run, .{&ws[ti]}) catch null;
             if (ths[ti] == null) ws[ti].run();
         }
         for (ths) |mth| if (mth) |th| th.join();
+        for (ws) |worker| if (worker.failed) return error.OutOfMemory;
     }
 
     var present: usize = 0;
