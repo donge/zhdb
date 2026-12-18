@@ -75,7 +75,6 @@ pub const likeMatch = functions_mod.likeMatch;
 pub const likeMatchEscape = functions_mod.likeMatchEscape;
 pub const likeMatchCiEscape = functions_mod.likeMatchCiEscape;
 pub const epochSeconds = functions_mod.epochSeconds;
-pub const hostOfUrl = functions_mod.hostOfUrl;
 pub const dateParts = functions_mod.dateParts;
 pub const reverseUtf8 = functions_mod.reverseUtf8;
 pub const pgToDate = functions_mod.pgToDate;

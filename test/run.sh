@@ -71,7 +71,7 @@ run_one() {
     if [[ ! -f "$data" ]]; then
       echo "SKIP $suite/$name (missing $load)"; skip=$((skip + 1)); rm -f "$actual"; return
     fi
-    ZHDB_DUMP_ALL=1 ZHDB_COL_LOAD=1 "$BIN" bench --load="$data" --repeat=1 "$sql" \
+    ZHDB_DUMP_ALL=1 ZHDB_COL_LOAD=1 ZHDB_TABLE=hits "$BIN" bench --load="$data" --repeat=1 "$sql" \
       >/dev/null 2>"$actual.err"
     extract_rows "$actual.err" > "$actual"
     rm -f "$actual.err"

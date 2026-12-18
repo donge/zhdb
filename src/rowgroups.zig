@@ -4,6 +4,7 @@ const db = @import("engine.zig");
 const c = @import("columnar.zig");
 const storage = @import("storage.zig");
 const sql = @import("sql.zig");
+const regex_compiled = @import("regex_compiled.zig");
 const pool = @import("workers.zig");
 const Alloc = std.mem.Allocator;
 
@@ -390,8 +391,8 @@ const CompositeSpec = struct {
     ncond: usize,
     cond_gi: [4]u8,
     cond_val: [4]i64,
-    referer_ci: usize,
-    dst_ci: usize,
+    case_ci: usize,
+    other_ci: usize,
     else_lit: []const u8,
     int_preds: []const CompositeIntPred,
     str_preds: []const CompositeStrPred,
@@ -436,8 +437,8 @@ fn parseCompositeAgg(s: Source, sel: *sql.Select, a: Alloc) ?CompositeSpec {
     if (s.cols[ref_ci].kind != .str) return null;
 
     const dst_name = colName(sel.items[4].expr) orelse return null;
-    const dst_ci = colIndex(s.cols, dst_name) orelse return null;
-    if (s.cols[dst_ci].kind != .str) return null;
+    const other_ci = colIndex(s.cols, dst_name) orelse return null;
+    if (s.cols[other_ci].kind != .str) return null;
 
     const g3 = colName(sel.group_by[3]) orelse return null;
     const src_alias = case_item.alias orelse then_name;
@@ -544,8 +545,8 @@ fn parseCompositeAgg(s: Source, sel: *sql.Select, a: Alloc) ?CompositeSpec {
         .ncond = ncond,
         .cond_gi = cond_gi,
         .cond_val = cond_val,
-        .referer_ci = ref_ci,
-        .dst_ci = dst_ci,
+        .case_ci = ref_ci,
+        .other_ci = other_ci,
         .else_lit = ce.else_expr.?.string,
         .int_preds = ints.items,
         .str_preds = strs.items,
@@ -555,14 +556,14 @@ fn parseCompositeAgg(s: Source, sel: *sql.Select, a: Alloc) ?CompositeSpec {
     };
 }
 
-const UrlTopSpec = struct {
-    url_ci: usize,
+const StrTopSpec = struct {
+    str_ci: usize,
     prefix_const: bool,
     names: []const []const u8,
     limit: usize,
 };
 
-fn parseUrlTop(s: Source, sel: *sql.Select, a: Alloc) ?UrlTopSpec {
+fn parseStrTop(s: Source, sel: *sql.Select, a: Alloc) ?StrTopSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
         sel.from == null or sel.from.? != .table or
         sel.having != null or sel.where != null or sel.offset != null or sel.with_ties or
@@ -570,26 +571,26 @@ fn parseUrlTop(s: Source, sel: *sql.Select, a: Alloc) ?UrlTopSpec {
     const lim = sel.limit.?.int;
     if (lim <= 0 or lim > 1024) return null;
     var prefix_const = false;
-    var url_item: usize = 0;
-    var url_group: usize = 0;
+    var str_item: usize = 0;
+    var str_group: usize = 0;
     if (sel.items.len == 2 and sel.group_by.len == 1) {
         prefix_const = false;
-        url_item = 0;
-        url_group = 0;
+        str_item = 0;
+        str_group = 0;
     } else if (sel.items.len == 3 and sel.group_by.len == 2) {
         if (sel.items[0].expr.* != .int or sel.items[0].expr.int != 1) return null;
         const g0 = sel.group_by[0];
         if (!(g0.* == .int and g0.int == 1) and (colName(g0) == null or !std.ascii.eqlIgnoreCase(colName(g0).?, "1"))) return null;
         prefix_const = true;
-        url_item = 1;
-        url_group = 1;
+        str_item = 1;
+        str_group = 1;
     } else return null;
-    const url_name = colName(sel.items[url_item].expr) orelse return null;
-    const url_ci = colIndex(s.cols, url_name) orelse return null;
-    if (s.cols[url_ci].kind != .str) return null;
-    const gname = colName(sel.group_by[url_group]) orelse return null;
-    if (!std.ascii.eqlIgnoreCase(gname, url_name)) {
-        if (sel.items[url_item].alias == null or !std.ascii.eqlIgnoreCase(gname, sel.items[url_item].alias.?)) return null;
+    const str_name = colName(sel.items[str_item].expr) orelse return null;
+    const str_ci = colIndex(s.cols, str_name) orelse return null;
+    if (s.cols[str_ci].kind != .str) return null;
+    const gname = colName(sel.group_by[str_group]) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(gname, str_name)) {
+        if (sel.items[str_item].alias == null or !std.ascii.eqlIgnoreCase(gname, sel.items[str_item].alias.?)) return null;
     }
     const ce = sel.items[sel.items.len - 1].expr;
     if (ce.* != .call or !std.ascii.eqlIgnoreCase(ce.call.name, "count") or ce.call.distinct or
@@ -598,13 +599,13 @@ fn parseUrlTop(s: Source, sel: *sql.Select, a: Alloc) ?UrlTopSpec {
     const on = colName(sel.order_by[0].expr) orelse return null;
     if (!std.ascii.eqlIgnoreCase(on, cnt_name)) return null;
     const names = a.alloc([]const u8, sel.items.len) catch return null;
-    names[0] = sel.items[0].alias orelse (if (prefix_const) "1" else url_name);
-    if (prefix_const) names[1] = sel.items[1].alias orelse url_name else names[1] = cnt_name;
+    names[0] = sel.items[0].alias orelse (if (prefix_const) "1" else str_name);
+    if (prefix_const) names[1] = sel.items[1].alias orelse str_name else names[1] = cnt_name;
     if (prefix_const) names[2] = cnt_name;
-    return .{ .url_ci = url_ci, .prefix_const = prefix_const, .names = names, .limit = @intCast(lim) };
+    return .{ .str_ci = str_ci, .prefix_const = prefix_const, .names = names, .limit = @intCast(lim) };
 }
 
-fn urlTopHash(t: []const u8) u64 {
+fn strTopHash(t: []const u8) u64 {
     return std.hash.Wyhash.hash(0, t);
 }
 
@@ -663,23 +664,16 @@ fn parseTopStr(sel: *sql.Select) ?TopStrSpec {
     return .{ .col = col, .alias = sel.items[0].alias orelse col, .desc = order.desc, .limit = @intCast(lim) };
 }
 
-const HostSpec = struct {
+const RegexSpec = struct {
     col: []const u8,
+    pattern: []const u8,
+    replacement: []const u8,
     having_min: u64,
     limit: usize,
     names: []const []const u8,
 };
 
-fn hostOf(s: []const u8) ?[]const u8 {
-    var rest: []const u8 = undefined;
-    if (std.mem.startsWith(u8, s, "https://")) rest = s[8..] else if (std.mem.startsWith(u8, s, "http://")) rest = s[7..] else return null;
-    if (std.mem.startsWith(u8, rest, "www.")) rest = rest[4..];
-    const end = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
-    if (end == 0) return null;
-    return rest[0..end];
-}
-
-fn parseHostAgg(sel: *sql.Select, a: Alloc) ?HostSpec {
+fn parseRegexAgg(sel: *sql.Select, a: Alloc) ?RegexSpec {
     if (sel.distinct or sel.join != null or sel.union_all != null or sel.extra_from.len != 0 or
         sel.from == null or sel.from.? != .table or
         sel.group_by.len != 1 or sel.having == null or sel.order_by.len != 1 or !sel.order_by[0].desc or
@@ -691,10 +685,6 @@ fn parseHostAgg(sel: *sql.Select, a: Alloc) ?HostSpec {
     const args = item0.expr.call.args;
     const col = colName(args[0]) orelse return null;
     if (args[1].* != .string or args[2].* != .string) return null;
-    const pat = args[1].string;
-    if (!(std.mem.eql(u8, pat, "^https?://(?:www\\.)?([^/]+)/.*$") or std.mem.eql(u8, pat, "^https?://(?:www.)?([^/]+)/.*$"))) return null;
-    const repl = args[2].string;
-    if (!(std.mem.eql(u8, repl, "\\1") or std.mem.eql(u8, repl, "$1"))) return null;
     const gname = colName(sel.group_by[0]) orelse return null;
     if (item0.alias == null or !std.ascii.eqlIgnoreCase(gname, item0.alias.?)) return null;
 
@@ -734,14 +724,15 @@ fn parseHostAgg(sel: *sql.Select, a: Alloc) ?HostSpec {
     names[1] = avg_name;
     names[2] = sel.items[2].alias orelse "count";
     names[3] = sel.items[3].alias orelse "min";
-    return .{ .col = col, .having_min = having_min, .limit = @intCast(lim), .names = names };
+    return .{ .col = col, .pattern = args[1].string, .replacement = args[2].string, .having_min = having_min, .limit = @intCast(lim), .names = names };
 }
 
-const HostAcc = struct { count: u64 = 0, sum: u64 = 0, min: ?[]const u8 = null };
+const RegexAcc = struct { count: u64 = 0, sum: u64 = 0, min: ?[]const u8 = null };
 
-/// `GROUP BY REGEXP_REPLACE(col, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
-/// with AVG(length(col)), COUNT(*), MIN(col). The host is extracted once per
-/// local dictionary entry, so the payload column is never grouped row by row.
+/// `GROUP BY REGEXP_REPLACE(col, pattern, replacement)` with
+/// AVG(length(col)), COUNT(*), MIN(col). The transformed key is computed once
+/// per local dictionary entry, so the payload column is never grouped row by
+/// row.
 const TopRow = struct { group: usize, row: usize, value: i64 };
 
 const CachedRowSet = struct { names: []const []const u8, rows: []const []db.Value };
@@ -1298,10 +1289,11 @@ fn CountTop(comptime T: type) type {
 }
 
 const CountPair = struct { code: u32, count: u32, hash: u32 };
-const HostPair = struct { key: []const u8, acc: HostAcc };
+const RegexPair = struct { key: []const u8, acc: RegexAcc };
+const RegexTransform = struct { re: *const regex_compiled.Regex, replacement: []const u8 };
 
 pub const Source = struct {
-    table: []const u8 = "hits",
+    table: []const u8 = "data",
     prof: ?*Profile = null,
     bytes: []align(std.heap.page_size_min) u8,
     cols: []c.Column,
@@ -1377,10 +1369,20 @@ pub const Source = struct {
             if (std.c.getenv("ZHDB_RESULT_CACHE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const tc = try a.create(TopCache);
         tc.* = .{ .arena = a };
+        const env_table = if (std.c.getenv("ZHDB_TABLE")) |name| std.mem.span(name) else null;
+        var table_name: []const u8 = "data";
+        if (env_table) |name| {
+            if (name.len != 0) table_name = name;
+        } else {
+            const base = std.fs.path.basename(path);
+            const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse base.len;
+            const stem = base[0..dot];
+            if (stem.len != 0) table_name = stem;
+        }
         return .{
             .cache = if (mb == 0) null else cache,
             .block_cache = if (bm_mb == 0) null else bm,
-            .table = if (std.c.getenv("ZHDB_TABLE")) |name| std.mem.span(name) else "hits",
+            .table = table_name,
             .top_cache = if (cache_results) tc else null,
             .bytes = bytes,
             .cols = cols,
@@ -1712,8 +1714,8 @@ pub const Source = struct {
             return .{ .names = &.{"count"}, .rows = rows };
         }
         inline for (.{
-            "fastScalarAgg", "fastIntHistogram", "fastTopStar", "fastGroupAgg", "fastUrlTop",
-            "fastTopStr",    "fastCompositeAgg", "fastHostAgg", "fastAvgLen",
+            "fastScalarAgg", "fastIntHistogram", "fastTopStar",  "fastGroupAgg", "fastStrTop",
+            "fastTopStr",    "fastCompositeAgg", "fastRegexAgg", "fastAvgLen",
         }) |name| {
             op = name;
             if (try @field(Source, name)(s, a, stmt)) |rs| return rs;
@@ -2046,13 +2048,13 @@ pub const Source = struct {
         const spec = parseCompositeAgg(s, stmt.select, a) orelse return null;
         for (s.groups) |g| {
             for (spec.g_int) |ci| if (g.blocks[ci].mask) return null;
-            if (g.blocks[spec.referer_ci].mask or g.blocks[spec.dst_ci].mask) return null;
+            if (g.blocks[spec.case_ci].mask or g.blocks[spec.other_ci].mask) return null;
         }
         var ckey = mixKey(0x43414747, @intCast(spec.g_int[0]));
         ckey = mixKey(ckey, @intCast(spec.g_int[1]));
         ckey = mixKey(ckey, @intCast(spec.g_int[2]));
-        ckey = mixKey(ckey, @intCast(spec.referer_ci));
-        ckey = mixKey(ckey, @intCast(spec.dst_ci));
+        ckey = mixKey(ckey, @intCast(spec.case_ci));
+        ckey = mixKey(ckey, @intCast(spec.other_ci));
         ckey = mixKey(ckey, spec.limit);
         ckey = mixKey(ckey, spec.offset);
         ckey = mixKey(ckey, spec.ncond);
@@ -2164,8 +2166,8 @@ pub const Source = struct {
                 var gviews: [3]Page = undefined;
                 for (w.spec.g_int, 0..) |ci, idx|
                     gviews[idx] = try readIntView(g, ci, &w.sbufs[idx], pa);
-                const rv = try readStrView(g, w.spec.referer_ci, &w.rbuf, pa);
-                const dv = try readStrView(g, w.spec.dst_ci, &w.dbuf, pa);
+                const rv = try readStrView(g, w.spec.case_ci, &w.rbuf, pa);
+                const dv = try readStrView(g, w.spec.other_ci, &w.dbuf, pa);
 
                 Profile.end(w.s.prof, .decode, decode_start);
                 const hash_start = Profile.start(w.s.prof);
@@ -2268,11 +2270,12 @@ pub const Source = struct {
 
     // Partition borrowed dictionary IDs in bounded batches. After the scan
     // barrier each shard has one writer, and no view outlives its input.
-    fn partitionStrings(s: Source, ci: usize, shards: anytype, comptime hosts: bool, mapping: ?Translation) !void {
+    fn partitionStrings(s: Source, ci: usize, shards: anytype, comptime transformed: bool, transform: ?RegexTransform, mapping: ?Translation) !void {
         const pa = std.heap.page_allocator;
-        const Pair = if (hosts) HostPair else CountPair;
+        const Pair = if (transformed) RegexPair else CountPair;
         const Lane = struct {
             buf: std.ArrayList(u8) = .empty,
+            key_arena: std.heap.ArenaAllocator,
             counts: std.ArrayList(u32) = .empty,
             lists: [64]std.ArrayList(Pair) = @splat(.empty),
             view: StrView = undefined,
@@ -2283,10 +2286,12 @@ pub const Source = struct {
             lanes: []Lane,
             mapping: ?Translation,
             shards: @TypeOf(shards),
+            transform: ?RegexTransform,
             prof: ?*Profile,
 
             fn scan(b: @This(), i: usize) anyerror!void {
                 const lane = &b.lanes[i];
+                _ = lane.key_arena.reset(.retain_capacity);
                 const t = Profile.start(b.prof);
                 const v = try readStrView(b.groups[i], b.ci, &lane.buf, pa);
                 lane.view = v;
@@ -2296,29 +2301,31 @@ pub const Source = struct {
                 try lane.counts.resize(pa, v.n);
                 try v.histogram(lane.counts.items);
                 for (&lane.lists) |*list| list.clearRetainingCapacity();
-                var local = std.StringHashMap(HostAcc).init(pa);
+                var local = std.StringHashMap(RegexAcc).init(pa);
                 defer local.deinit();
                 for (lane.counts.items, 0..) |cnt, id| {
                     if (cnt == 0) continue;
                     const text = v.str(id);
-                    if (hosts) {
+                    if (transformed) {
                         if (text.len == 0) continue;
-                        const gop = try local.getOrPut(hostOf(text) orelse text);
+                        const tr = b.transform.?;
+                        const key = (try tr.re.replaceView(lane.key_arena.allocator(), text, tr.replacement)) orelse text;
+                        const gop = try local.getOrPut(key);
                         if (!gop.found_existing) gop.value_ptr.* = .{};
                         const acc = gop.value_ptr;
                         acc.count += cnt;
                         acc.sum += @as(u64, cnt) * text.len;
                         if (acc.min == null or std.mem.lessThan(u8, text, acc.min.?)) acc.min = text;
                     } else {
-                        const h: u32 = @truncate(urlTopHash(text));
+                        const h: u32 = @truncate(strTopHash(text));
                         try lane.lists[h >> 26].append(pa, .{ .code = @intCast(id), .count = cnt, .hash = h });
                     }
                 }
-                if (hosts) {
+                if (transformed) {
                     var it = local.iterator();
                     while (it.next()) |e| {
                         const key = e.key_ptr.*;
-                        try lane.lists[urlTopHash(key) & 63].append(pa, .{ .key = key, .acc = e.value_ptr.* });
+                        try lane.lists[strTopHash(key) & 63].append(pa, .{ .key = key, .acc = e.value_ptr.* });
                     }
                 }
             }
@@ -2329,7 +2336,7 @@ pub const Source = struct {
                 const sh = &b.shards[si];
                 for (b.lanes, b.groups) |*lane, g| {
                     const list = lane.lists[si].items;
-                    if (!hosts) {
+                    if (!transformed) {
                         try sh.addBatch(lane.view, list, b.mapping, g.id);
                         continue;
                     }
@@ -2352,23 +2359,24 @@ pub const Source = struct {
         // One borrowed block per worker. Reuse its buffers across batches.
         const lanes = try pa.alloc(Lane, pool.count(s.groups.len));
         defer pa.free(lanes);
-        for (lanes) |*lane| lane.* = .{};
+        for (lanes) |*lane| lane.* = .{ .key_arena = std.heap.ArenaAllocator.init(pa) };
         defer for (lanes) |*lane| {
             lane.buf.deinit(pa);
+            lane.key_arena.deinit();
             lane.counts.deinit(pa);
             for (&lane.lists) |*list| list.deinit(pa);
         };
         var groups = s.groups;
         while (groups.len != 0) {
             const n = @min(groups.len, lanes.len);
-            const batch = Batch{ .mapping = mapping, .groups = groups[0..n], .ci = ci, .lanes = lanes[0..n], .shards = shards, .prof = s.prof };
+            const batch = Batch{ .transform = transform, .mapping = mapping, .groups = groups[0..n], .ci = ci, .lanes = lanes[0..n], .shards = shards, .prof = s.prof };
             try c.Table.parallelFor(s.rows, n, batch, Batch.scan);
             try c.Table.parallelFor(s.rows, shards.len, batch, Batch.merge);
             groups = groups[n..];
         }
     }
 
-    fn translatedTop(s: Source, a: Alloc, spec: UrlTopSpec, mapping: Translation) !?RowSet {
+    fn translatedTop(s: Source, a: Alloc, spec: StrTopSpec, mapping: Translation) !?RowSet {
         const pa = std.heap.page_allocator;
         const totals = try pa.alloc(u32, mapping.ids.len);
         defer pa.free(totals);
@@ -2394,7 +2402,7 @@ pub const Source = struct {
                 };
             }
         };
-        try c.Table.parallelFor(s.rows, s.groups.len, Scan{ .groups = s.groups, .ci = spec.url_ci, .map = mapping, .counts = totals }, Scan.run);
+        try c.Table.parallelFor(s.rows, s.groups.len, Scan{ .groups = s.groups, .ci = spec.str_ci, .map = mapping, .counts = totals }, Scan.run);
         // Find the kth count, retaining all ties for an exact lexical comparison.
         const Out = struct { key: []const u8, count: u64 };
         var cutoff = try CountTop(Out).init(a, spec.limit);
@@ -2414,29 +2422,29 @@ pub const Source = struct {
                 if (n < floor) continue;
                 candidates += 1;
                 if (candidates > 2 * spec.limit + 64) return null;
-                if (view == null) view = try readStrView(g, spec.url_ci, &buf, pa);
+                if (view == null) view = try readStrView(g, spec.str_ci, &buf, pa);
                 top.offer(.{ .key = try a.dupe(u8, view.?.str(id)), .count = n });
             }
         }
         return try emitCounts(a, spec, top.finish());
     }
 
-    fn fastUrlTop(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
+    fn fastStrTop(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
         if (stmt != .select) return null;
-        const spec = parseUrlTop(s, stmt.select, a) orelse return null;
+        const spec = parseStrTop(s, stmt.select, a) orelse return null;
         // Null is a separate SQL group, not an empty string dictionary key.
-        for (s.groups) |g| if (g.blocks[spec.url_ci].mask) return null;
-        const ukey = mixKey(mixKey(mixKey(0x55524c54, @intCast(spec.url_ci)), spec.limit), @intFromBool(spec.prefix_const));
+        for (s.groups) |g| if (g.blocks[spec.str_ci].mask) return null;
+        const ukey = mixKey(mixKey(mixKey(0x55524c54, @intCast(spec.str_ci)), spec.limit), @intFromBool(spec.prefix_const));
         if (!s.subset_mode) if (s.top_cache) |tc| {
             if (try tc.getRows(ukey, a)) |rs| return rs;
         };
         const pa = std.heap.page_allocator;
         const NSH: usize = 64;
-        const UrlEntry = struct { off: u32, len: u32, hash: u32, count: u32, canonical: u32 };
+        const StrEntry = struct { off: u32, len: u32, hash: u32, count: u32, canonical: u32 };
         const Shard = struct {
             tab: []u32 = &.{},
             mask: usize = 0,
-            entries: std.ArrayList(UrlEntry) = .empty,
+            entries: std.ArrayList(StrEntry) = .empty,
             bytes: std.ArrayList(u8) = .empty,
             // The entry index always fits in the low log2(capacity)
             // bits. Store a hash fingerprint in the unused upper bits to
@@ -2509,23 +2517,23 @@ pub const Source = struct {
         var mapping: ?Translation = null;
         if (s.cache) |cache| {
             cache.lock.lockUncancelable(cache.io);
-            const existing = cache.translations[spec.url_ci];
+            const existing = cache.translations[spec.str_ci];
             const budget = cache.remaining;
             cache.lock.unlock(cache.io);
             if (existing) |m| {
                 if (try s.translatedTop(a, spec, m)) |rs| return rs;
             } else if (s.groups.len > 1) {
-                mapping = try Translation.init(s, spec.url_ci, a, budget);
+                mapping = try Translation.init(s, spec.str_ci, a, budget);
             }
         }
-        try s.partitionStrings(spec.url_ci, shards, false, mapping);
+        try s.partitionStrings(spec.str_ci, shards, false, null, mapping);
         if (mapping) |m| {
             const cache = s.cache.?;
             cache.lock.lockUncancelable(cache.io);
             defer cache.lock.unlock(cache.io);
             const size = (m.ids.len + m.starts.len) * 4;
-            if (cache.translations[spec.url_ci] == null and size <= cache.remaining) {
-                cache.translations[spec.url_ci] = .{ .ids = try cache.arena.dupe(u32, m.ids), .starts = try cache.arena.dupe(u32, m.starts) };
+            if (cache.translations[spec.str_ci] == null and size <= cache.remaining) {
+                cache.translations[spec.str_ci] = .{ .ids = try cache.arena.dupe(u32, m.ids), .starts = try cache.arena.dupe(u32, m.starts) };
                 cache.remaining -= size;
             }
         }
@@ -2577,7 +2585,7 @@ pub const Source = struct {
         return rs;
     }
 
-    fn emitCounts(a: Alloc, spec: UrlTopSpec, items: anytype) !RowSet {
+    fn emitCounts(a: Alloc, spec: StrTopSpec, items: anytype) !RowSet {
         const n = @min(spec.limit, items.len);
         const rows = try a.alloc([]db.Value, n);
         for (items[0..n], 0..) |o, idx| {
@@ -2636,8 +2644,8 @@ pub const Source = struct {
         }
         // Merging a group key costs a global hash insert. Bail out when the
         // group column's local dictionaries are large enough that the normal
-        // decode-and-group path is cheaper (e.g. GROUP BY URL over millions of
-        // distinct values).
+        // decode-and-group path is cheaper for a high-cardinality string
+        // group column.
         var dict_bytes: u64 = 0;
         for (s.groups) |g| {
             const b = g.blocks[gci];
@@ -2723,7 +2731,7 @@ pub const Source = struct {
             arena: std.heap.ArenaAllocator,
             lists: [32]std.ArrayList(Pending) = @splat(.empty),
             fn send(l: *@This(), item: Pending) !void {
-                try l.lists[urlTopHash(item.key) & 31].append(l.arena.allocator(), item);
+                try l.lists[strTopHash(item.key) & 31].append(l.arena.allocator(), item);
             }
         };
         const Ctx = struct {
@@ -3081,31 +3089,35 @@ pub const Source = struct {
         return rs;
     }
 
-    // A high-cardinality integer equality (hash columns) is a cheap emptiness
-    // check: scan that one block column and skip the whole statement when the
-    // value never occurs. Low-range columns are left alone so counter filters
-    // do not pay for an extra pass.
-    fn fastHostAgg(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
+    // GROUP BY a constant REGEXP_REPLACE expression over one string column,
+    // with AVG(length(col)), COUNT(*), and MIN(col). The compiled pattern is
+    // evaluated once per local dictionary entry rather than once per row.
+    fn fastRegexAgg(s: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
         if (stmt != .select) return null;
-        const spec = parseHostAgg(stmt.select, a) orelse return null;
+        const spec = parseRegexAgg(stmt.select, a) orelse return null;
         const ci = colIndex(s.cols, spec.col) orelse return null;
         if (s.cols[ci].kind != .str) return null;
+        var re = regex_compiled.Regex.compile(a, spec.pattern) catch return null;
+        defer re.deinit(a);
+        const transform = RegexTransform{ .re = &re, .replacement = spec.replacement };
         var hkey = mixKey(0x484f5354, @intCast(ci));
         hkey = mixKeyBytes(hkey, spec.col);
+        hkey = mixKeyBytes(hkey, spec.pattern);
+        hkey = mixKeyBytes(hkey, spec.replacement);
         hkey = mixKey(hkey, spec.having_min);
         hkey = mixKey(hkey, spec.limit);
         if (!s.subset_mode) if (s.top_cache) |tc| {
             if (try tc.getRows(hkey, a)) |rs| return rs;
         };
 
-        const Shard = StringShard(HostAcc);
+        const Shard = StringShard(RegexAcc);
         const shards = try Shard.init(64);
         defer Shard.deinit(shards);
-        try s.partitionStrings(ci, shards, true, null);
+        try s.partitionStrings(ci, shards, true, transform, null);
         const reduction = Profile.start(s.prof);
         defer Profile.end(s.prof, .merge, reduction);
 
-        const Out = struct { key: []const u8, acc: HostAcc };
+        const Out = struct { key: []const u8, acc: RegexAcc };
         var list: std.ArrayList(Out) = .empty;
         defer list.deinit(a);
         for (shards) |*sh| {

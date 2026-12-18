@@ -863,10 +863,6 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
         const src = try formatValue(alloc, args[0]);
         const pat = try formatValue(alloc, args[1]);
         const rep = try formatValue(alloc, args[2]);
-        if (std.mem.eql(u8, pat, "^https?://(?:www\\.)?([^/]+)/.*$") and std.mem.eql(u8, rep, "\\1")) {
-            if (hostOfUrl(src)) |host| return .{ .text = host };
-            return .{ .text = src };
-        }
         if (try regex_mod.replace(alloc, src, pat, rep)) |out| return .{ .text = out };
         return .{ .text = try alloc.dupe(u8, src) };
     }
@@ -2611,18 +2607,6 @@ pub fn dateParts(s: []const u8) [6]u32 {
         out[5] = std.fmt.parseInt(u32, s[17..19], 10) catch 0;
     }
     return out;
-}
-pub fn hostOfUrl(s: []const u8) ?[]const u8 {
-    var rest: []const u8 = undefined;
-    if (std.mem.startsWith(u8, s, "https://")) {
-        rest = s["https://".len..];
-    } else if (std.mem.startsWith(u8, s, "http://")) {
-        rest = s["http://".len..];
-    } else return null;
-    if (std.mem.startsWith(u8, rest, "www.")) rest = rest[4..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
-    if (slash == 0) return null;
-    return rest[0..slash];
 }
 pub fn epochSeconds(v: Value) EngineError!i64 {
     return switch (v) {

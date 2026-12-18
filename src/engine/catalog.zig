@@ -2142,26 +2142,6 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
     // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
     // so the row-store rebuild below would silently produce an empty table.
     // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
-    if (self.findColumnar(a.table)) |ct| {
-        var hit = false;
-        for (ct.cols) |*c2| {
-            if (std.ascii.eqlIgnoreCase(c2.name, a.old)) {
-                c2.name = try self.gpa.dupe(u8, a.new);
-                hit = true;
-            }
-        }
-        if (self.find(a.table)) |rt| {
-            for (rt.cols) |*rc| {
-                if (std.ascii.eqlIgnoreCase(rc.name, a.old)) rc.name = try self.gpa.dupe(u8, a.new);
-            }
-        }
-        if (!hit) {
-            setDiag("column \"{s}\" of relation \"{s}\" does not exist", .{ a.old, stripSchema(a.table) });
-            return error.RawDdlError;
-        }
-        self.schema_version += 1;
-        return .{};
-    }
     try self.typedTableGuard(a.table, "cannot rename column of typed table");
     const base_t = self.find(a.table) orelse {
         setDiag("relation \"{s}\" does not exist", .{a.table});
@@ -2202,11 +2182,9 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
     for (members.items) |mn| {
         const t = self.find(mn) orelse continue;
         const ci = findCol(t, a.old) orelse continue;
-        const oldname = t.cols[ci].name;
         const nm = self.gpa.dupe(u8, a.new) catch continue;
         t.cols[ci].name = nm;
         const nm2 = t.arena.allocator().dupe(u8, a.new) catch nm;
-        _ = oldname;
         if (self.findColumnar(t.name)) |ct| {
             if (ci < ct.cols.len) ct.cols[ci].name = nm2;
         }
@@ -2221,7 +2199,8 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
     // below would produce an empty table. Append the column in place instead:
     // existing column buffers are shared, the new column is all-NULL, nrows is
     // unchanged.
-    if (self.findColumnar(a.table)) |ct| {
+    if (!a.tree and self.findColumnar(a.table) != null) {
+        const ct = self.findColumnar(a.table).?;
         const gpa = self.gpa;
         const ncols = ct.cols.len;
         const kind: columnar.Kind = blk: {
@@ -3221,6 +3200,10 @@ pub fn execDropColumn(self: *Engine, d: anytype) EngineError!Result {
                 var j: usize = idx;
                 while (j + 1 < rt.nulls.len) : (j += 1) rt.nulls[j] = rt.nulls[j + 1];
                 rt.nulls = rt.nulls[0 .. rt.nulls.len - 1];
+            }
+            for (rt.rows.items) |row| {
+                var j: usize = idx;
+                while (j + 1 < row.len) : (j += 1) row[j] = row[j + 1];
             }
         }
         self.schema_version += 1;

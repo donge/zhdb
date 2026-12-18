@@ -23,15 +23,15 @@ EXPECTED_SUM=99000000
 fail=0
 check() { if [[ "$2" == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: $2 != $3"; fail=$((fail+1)); fi }
 
-"$BIN" jitbench --load="$TMP/hits.tsv" > /dev/null 2> "$TMP/jitbench.err"
+"$BIN" jitbench --load="$TMP/hits.tsv" --column=ResolutionWidth --filter-column=AdvEngineID > /dev/null 2> "$TMP/jitbench.err"
 check "JIT scalar/NEON sums match Zig" "check neon8=$EXPECTED_SUM neon16=$EXPECTED_SUM" "$(grep 'check neon' "$TMP/jitbench.err")"
 check "JIT row count" "rows=2000000" "$(grep '^rows=' "$TMP/jitbench.err")"
 
-"$BIN" jitgroup --load="$TMP/hits.tsv" --iters=3 > /dev/null 2> "$TMP/jitgroup.err"
+"$BIN" jitgroup --load="$TMP/hits.tsv" --iters=3 --column=UserID > /dev/null 2> "$TMP/jitgroup.err"
 check "JIT group count" "groups=1000 rows=2000000 sum_counts=2000000 iters=3 acc=3000" "$(grep 'groups=' "$TMP/jitgroup.err")"
 
 for k in zig neon16; do
-    /usr/bin/time -p "$BIN" jitloop --load="$TMP/hits.tsv" --kernel=$k --iters=5000 > /dev/null 2> "$TMP/$k.err"
+    /usr/bin/time -p "$BIN" jitloop --load="$TMP/hits.tsv" --column=ResolutionWidth --kernel=$k --iters=5000 > /dev/null 2> "$TMP/$k.err"
     eval "${k}_real=$(awk '/^real/{print $2}' "$TMP/$k.err")"
     eval "${k}_acc=$(sed -n 's/.*acc=//p' "$TMP/$k.err")"
 done
