@@ -6,11 +6,13 @@ set -euo pipefail
 SUDO=""
 if [[ "$(id -u)" != "0" ]]; then SUDO="sudo"; fi
 
-if ! command -v psql >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1 || ! dpkg -s git build-essential libicu-dev libzstd-dev python3-venv >/dev/null 2>&1; then
+if ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1 || ! dpkg -s git build-essential libpq-dev libicu-dev libzstd-dev python3-venv >/dev/null 2>&1; then
     $SUDO apt-get update
     $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        postgresql-client curl xz-utils git build-essential libicu-dev libzstd-dev python3-venv
+        curl xz-utils git build-essential libpq-dev libicu-dev libzstd-dev python3-venv
 fi
+
+cc -O2 -I"$(pg_config --includedir)" pgquery.c -lpq -o pgquery
 
 if [[ ! -x ./zhdb ]]; then
     arch="$(uname -m)"

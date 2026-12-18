@@ -57,6 +57,12 @@ the final reduction. Both versions are read-only and use 32-bit dictionary offse
 
 ### Measuring execution
 
+On Ubuntu 24.04, `install` builds a small libpq client. Each invocation
+opens a new loopback connection, runs the SQL and prints all rows.
+Bash 5 measures elapsed time from before process launch through exit,
+including connection setup and output. The readiness check uses the same
+client. Set `PGPORT` to test the client against another local port.
+
 Row-group result and aggregate-statistic caches are off by default.
 The driver sets `ZHDB_CLICKBENCH_COMPLIANT=1`, overriding even an
 explicit `ZHDB_RESULT_CACHE=1`. Set `ZHDB_TABLE` to change the snapshot's
