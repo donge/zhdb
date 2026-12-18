@@ -16,7 +16,7 @@ parser.add_argument('--rounds', type=int, default=1)
 args = parser.parse_args()
 queries = (Path(__file__).resolve().parents[1] / 'clickbench/zhdb/queries.sql').read_text().splitlines()
 assert len(queries) == 43
-env = dict(os.environ, ZHDB_CLICKBENCH_COMPLIANT='1', ZHDB_RESULT_CACHE='0')
+env = dict(os.environ, ZHDB_TABLE='hits', ZHDB_CLICKBENCH_COMPLIANT='1', ZHDB_RESULT_CACHE='0')
 out = csv.writer(sys.stdout)
 out.writerow(['round', 'query', 'build', 'first_ms', 'second_ms', 'third_ms'])
 with tempfile.TemporaryDirectory() as folder:

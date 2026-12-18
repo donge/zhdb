@@ -6,6 +6,8 @@ const std = @import("std");
 pub const Op = union(enum) {
     ch: u8,
     any,
+    line_tail,
+    until: u8,
     class: struct { neg: bool, bits: [32]u8 },
     save: u8,
     split: [2]u32,
@@ -29,6 +31,18 @@ pub const Regex = struct {
         if (c.p.ncap > 9) return error.UnsupportedPattern;
         _ = c.emit(.match);
         const ops = try c.p.ops.toOwnedSlice(alloc);
+        // [^d]+ followed by its delimiter has exactly one possible end.
+        // Keep capture saves and instruction indices intact.
+        for (ops, 0..) |op, i| {
+            if (op != .class or !op.class.neg or i + 2 >= ops.len) continue;
+            if (ops[i + 1] != .split or ops[i + 1].split[0] != i or ops[i + 1].split[1] != i + 2) continue;
+            var j = i + 2;
+            while (j < ops.len and ops[j] == .save) j += 1;
+            if (j == ops.len or ops[j] != .ch) continue;
+            var bits: [32]u8 = @splat(0);
+            addBit(&bits, ops[j].ch);
+            if (std.mem.eql(u8, &bits, &op.class.bits)) ops[i] = .{ .until = ops[j].ch };
+        }
         return .{
             .ops = ops,
             .anchored_start = ops.len > 0 and ops[0] == .bol,
@@ -329,6 +343,15 @@ const Compiler = struct {
                 },
                 '*' => {
                     self.i += 1;
+                    // A final .*$ can only succeed by consuming the entire
+                    // remainder. No shorter match can satisfy the end anchor.
+                    if (self.p.ops.items.len == atom_pc + 1 and self.p.ops.items[atom_pc] == .any and
+                        std.mem.eql(u8, self.pat[self.i..], "$"))
+                    {
+                        self.p.ops.items[atom_pc] = .line_tail;
+                        self.i += 1;
+                        return;
+                    }
                     const body_len = @as(u32, @intCast(self.p.ops.items.len)) - atom_pc;
                     const tmp = self.alloc.alloc(Op, body_len) catch {
                         self.err = true;
@@ -375,6 +398,17 @@ const Runner = struct {
                 .ch => |c| {
                     if (s >= self.text.len or self.text[s] != c) return null;
                     s += 1;
+                    p += 1;
+                },
+                .until => |ch| {
+                    const n = std.mem.indexOfScalar(u8, self.text[s..], ch) orelse return null;
+                    if (n == 0) return null;
+                    s += n;
+                    p += 2;
+                },
+                .line_tail => {
+                    if (std.mem.indexOfScalar(u8, self.text[s..], '\n') != null) return null;
+                    s = self.text.len;
                     p += 1;
                 },
                 .any => {
@@ -433,4 +467,22 @@ test "compiled regexp_replace partial match preserves prefix and suffix" {
     const got = try re.replace(a, "a12b", "X");
     defer if (got) |g| a.free(g);
     try std.testing.expectEqualStrings("aXb", got.?);
+}
+
+test "anchored wildcard tail handles empty, multiline and long inputs" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "^(x).*$");
+    defer re.deinit(a);
+    try std.testing.expectEqualStrings("x", (try re.replaceView(a, "x", "\\1")).?);
+    try std.testing.expect(try re.replaceView(a, "xabc\ndef", "\\1") == null);
+    try std.testing.expectEqualStrings("x", (try re.replaceView(a, &@as([65536]u8, @splat('x')), "\\1")).?);
+}
+
+test "delimiter scan preserves captures and requires a nonempty run" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "^([^:]+):.*$");
+    defer re.deinit(a);
+    try std.testing.expectEqualStrings("ab", (try re.replaceView(a, "ab:c:d", "\\1")).?);
+    try std.testing.expect(try re.replaceView(a, ":c", "\\1") == null);
+    try std.testing.expect(try re.replaceView(a, "abc", "\\1") == null);
 }

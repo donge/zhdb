@@ -226,6 +226,7 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     # and winners that repeat after the first batch of views is released.
     keys = [f'k{i:06d}' for i in range(210000)]
     pq.write_table(pa.table({
+        'bucket': [i // 4096 for i in range(len(keys))] + [99] * 5,
         'rankval': [0] * len(keys) + [1] * 5,
         'URL': keys + [keys[-1], keys[-1], keys[0], keys[0], keys[1]],
         'Referer': ['https://example.org/z'] * len(keys) + ['https://example.org/a'] * 5,
@@ -252,6 +253,14 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
         "SELECT URL FROM hits ORDER BY rankval DESC, URL LIMIT 3;")
     assert run('bench', '--db=partition', 'q') == [
         '0\tk209999', '0\tk209998', 'k000000', 'k000000', 'k000001']
+    # The best block only supplies five qualifying rows. It cannot prune
+    # the next block until K rows have been found.
+    Path('q').write_text(
+        "SELECT URL FROM hits ORDER BY bucket DESC, URL LIMIT 6;\n"
+        "SELECT URL FROM hits WHERE rankval = 0 ORDER BY bucket DESC, URL DESC LIMIT 2;")
+    assert run('bench', '--db=partition', 'q') == [
+        'k000000', 'k000000', 'k000001', 'k209999', 'k209999', 'k208896',
+        'k209999', 'k209998']
     strings = ['x' * i + 'abc' + 'x' * 20 for i in range(35)] + ['abXc' * 10, None, '']
     pq.write_table(pa.table({'s': strings, 'n': [None, *range(37)]}), 'vectors.parquet')
     run('copy', 'vectors.parquet', 'vectors')

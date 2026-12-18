@@ -132,7 +132,7 @@ Parquet file separately because the driver removes its copy after load.
 
 ```sh
 ZHDB_DUMP_ALL=1 zig-out/bin/zhdb bench --db=hits.zdb clickbench/zhdb/queries.sql 2>rows.log
-python3 bench/duck_compare.py hits.parquet rows.log
+python3 bench/duck_compare.py hits.parquet rows.log --duckdb-regex
 ```
 
 The checker compares ordered values, with tolerance for float output.
@@ -144,6 +144,6 @@ Use `ZHDB_SOURCE_REF` to select a commit available in the upstream repository.
 For Athena Parquet, the checker converts epoch days and seconds to dates
 and timestamps. Q28 and Q29 use DuckDB STRLEN for byte lengths as in
 [the DuckDB entry](https://github.com/ClickHouse/ClickBench/blob/main/duckdb/queries.sql).
-The default comparison makes the regex wildcard span newlines to match
-zhdb host extraction. Append `--duckdb-regex` to test DuckDB's default
-newline behavior. This changes Q29 on the full dataset.
+The compiled regex engine and DuckDB both exclude newlines from the
+wildcard by default. Use `--duckdb-regex` for current builds. Omit the flag
+to compare historical runs that used DOTALL for Q29.

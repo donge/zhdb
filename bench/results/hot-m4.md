@@ -24,3 +24,13 @@ surviving group. Q35 first execution also increased at 10M.
 DOTALL). At 100M, 40 outputs matched the previously verified baseline
 exactly. Q18, Q32 and Q33 passed DuckDB membership checks against Parquet,
 with equal rank values for Q32 and Q33. No 100M hot comparison was measured.
+
+## December 18 follow-up
+
+[Raw CLI timings](hot-m4-topn-regex.csv) compare merge dde7c6d against
+block pruning, LIKE and regex changes on the same snapshots. The merge
+includes the generic regex engine from 6435532. Use this new baseline for
+Q29. One round of hot_compare.py, taking the minimum of runs two and three,
+gave 519 vs 423 ms at 1M and 2900 vs 1932 ms at 10M. Q29 alone saved
+999 ms at 10M. The remaining queries combined got 31 ms slower.
+The 10M result matched DuckDB on all 43 queries with --duckdb-regex.

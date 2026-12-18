@@ -227,9 +227,9 @@ fn filterInt(rows: []u32, page: Page, op: sql.BinOp, value: i64) []u32 {
     return rows[0..n];
 }
 
-fn matchesString(text: []const u8, pred: anytype) bool {
+fn matchesString(text: []const u8, pred: anytype, needle: ?[]const u8) bool {
     return switch (@TypeOf(pred)) {
-        StrPred => fastLike(text, pred.pat) != pred.negated,
+        StrPred => (if (needle) |lit| containsBytes(text, lit) else fastLike(text, pred.pat)) != pred.negated,
         []const u8 => containsBytes(text, pred),
         else => strCmp(text, pred.op, pred.lit),
     };
@@ -238,13 +238,14 @@ fn matchesString(text: []const u8, pred: anytype) bool {
 fn filterStrings(rows: []u32, v: StrView, pred: anytype, a: Alloc) ![]u32 {
     const matches = try a.alloc(bool, if (v.sparse or rows.len < v.n / 2) 0 else v.n);
     defer a.free(matches);
-    for (matches, 0..) |*m, id| m.* = matchesString(v.str(id), pred);
+    const needle = if (@TypeOf(pred) == StrPred) containsPattern(pred.pat) else null;
+    for (matches, 0..) |*m, id| m.* = matchesString(v.str(id), pred, needle);
     var n: usize = 0;
     for (rows) |row| {
         if (!v.valid(row)) continue;
         const id = v.code(row);
         if (id >= v.n) return error.BadSnapshot;
-        const ok = if (matches.len == 0) matchesString(v.str(id), pred) else matches[id];
+        const ok = if (matches.len == 0) matchesString(v.str(id), pred, needle) else matches[id];
         if (ok) {
             rows[n] = row;
             n += 1;
@@ -4048,7 +4049,25 @@ const Plan = struct {
                 }
             }
         }
-        const work = Work{ .prof = s.prof, .plan = p, .groups = s.groups, .parts = parts, .gpa = gpa };
+        // Visit the most promising blocks first. Preserve original group IDs
+        // for stable ties and for the final gather.
+        var bound = std.atomic.Value(i64).init(if (p.desc) std.math.minInt(i64) else std.math.maxInt(i64));
+        const visit = try a.alloc(usize, if (p.order != null) group_count else 0);
+        if (p.order) |ci| {
+            for (visit, 0..) |*id, i| id.* = i;
+            const Order = struct {
+                groups: []Group,
+                ci: usize,
+                desc: bool,
+                fn before(ctx: @This(), x: usize, y: usize) bool {
+                    const l = ctx.groups[x].blocks[ctx.ci];
+                    const r = ctx.groups[y].blocks[ctx.ci];
+                    return if (ctx.desc) l.hi > r.hi else l.lo < r.lo;
+                }
+            };
+            std.mem.sort(usize, visit, Order{ .groups = s.groups, .ci = ci, .desc = p.desc }, Order.before);
+        }
+        const work = Work{ .bound = &bound, .visit = visit, .prof = s.prof, .plan = p, .groups = s.groups, .parts = parts, .gpa = gpa };
         defer for (parts) |part| {
             gpa.free(part.rows);
             gpa.free(part.hits);
@@ -4090,9 +4109,17 @@ const Plan = struct {
         groups: []Group,
         parts: []Part,
         gpa: Alloc,
-        fn run(w: @This(), gi: usize) anyerror!void {
+        bound: *std.atomic.Value(i64),
+        visit: []const usize,
+        fn run(w: @This(), index_in_queue: usize) anyerror!void {
+            const gi = if (w.visit.len == 0) index_in_queue else w.visit[index_in_queue];
             const g = w.groups[gi];
             const p = w.plan;
+            if (p.order) |ci| {
+                const blk = g.blocks[ci];
+                const cutoff = w.bound.load(.monotonic);
+                if (if (p.desc) blk.hi < cutoff else blk.lo > cutoff) return;
+            }
             const out = &w.parts[gi];
             var scratch: std.ArrayList(u8) = .empty;
             defer scratch.deinit(w.gpa);
@@ -4167,6 +4194,12 @@ const Plan = struct {
                     }
                 }
                 std.mem.sort(Hit, hits[0..used], p, Hit.less);
+                // Only a complete local K proves a bound. Equal primary
+                // keys may still win on a secondary key or input order.
+                if (take == p.k) {
+                    const kth = hits[take - 1].key;
+                    _ = if (p.desc) w.bound.fetchMax(kth, .monotonic) else w.bound.fetchMin(kth, .monotonic);
+                }
                 out.hits = try w.gpa.dupe(Hit, hits[0..take]);
                 if (tie != null) {
                     var size: usize = 0;
