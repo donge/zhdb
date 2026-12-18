@@ -850,6 +850,7 @@ const BlockCache = struct {
     uses: std.AutoHashMapUnmanaged(u64, u32) = .{},
     remaining: usize,
 
+    overflow: ?*Cache = null,
     fn get(self: *BlockCache, key: u64) ?[]const u8 {
         while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer self.lock.store(false, .release);
@@ -874,7 +875,16 @@ const BlockCache = struct {
             return;
         }
         gop.value_ptr.* += 1;
-        if (gop.value_ptr.* != 2 or bytes.len > self.remaining or self.map.contains(key)) return;
+        if (gop.value_ptr.* != 2 or self.map.contains(key)) return;
+        if (bytes.len > self.remaining) {
+            const cache = self.overflow orelse return;
+            cache.lock.lockUncancelable(cache.io);
+            defer cache.lock.unlock(cache.io);
+            const extra = bytes.len - self.remaining;
+            if (extra > cache.remaining) return;
+            cache.remaining -= extra;
+            self.remaining += extra;
+        }
         // Reserve under the lock but copy large pages in parallel.
         const copy = self.arena.alloc(u8, bytes.len) catch return;
         self.remaining -= copy.len;
@@ -1349,7 +1359,8 @@ pub const Source = struct {
         defer f.close(io);
         var magic: [4]u8 = undefined;
         if (try f.readPositionalAll(io, &magic, 0) != 4) return null;
-        const extended = std.mem.eql(u8, &magic, "ZRG3");
+        const numeric = std.mem.eql(u8, &magic, "ZRG4");
+        const extended = numeric or std.mem.eql(u8, &magic, "ZRG3");
         const indexed = extended or std.mem.eql(u8, &magic, "ZRG2");
         if (!indexed and !std.mem.eql(u8, &magic, "ZRG1")) return null;
         const bytes = try std.posix.mmap(null, @intCast((try f.stat(io)).size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
@@ -1400,7 +1411,12 @@ pub const Source = struct {
         if (extended) while (index.rest.len != 0) {
             const ci = try index.read(u16);
             const raw = try index.read(u32);
-            if (ci >= count or cols[ci].kind != .str or dictionaries[ci] != null or raw > 256 << 20) return error.BadSnapshot;
+            if (ci >= count or dictionaries[ci] != null) return error.BadSnapshot;
+            switch (cols[ci].kind) {
+                .str => if (raw > 256 << 20) return error.BadSnapshot,
+                .int => if (!numeric or raw != rows * 4 or raw > 1 << 30) return error.BadSnapshot,
+                .float => return error.BadSnapshot,
+            }
             for (groups.items) |g| if (g.blocks[ci].mask) return error.BadSnapshot;
             dictionaries[ci] = .{ .raw = raw, .data = try r.take(try index.read(u32)) };
         };
@@ -1414,7 +1430,7 @@ pub const Source = struct {
         @memset(cache.denied, false);
         const bm_mb = if (std.c.getenv("ZHDB_RG_BLOCK_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 1024;
         const bm = try a.create(BlockCache);
-        bm.* = .{ .arena = a, .capacity = @as(usize, bm_mb) << 20, .remaining = @as(usize, bm_mb) << 20 };
+        bm.* = .{ .arena = a, .overflow = if (bm_mb != 0) cache else null, .capacity = if (bm_mb == 0) 0 else (@as(usize, bm_mb) + mb) << 20, .remaining = @as(usize, bm_mb) << 20 };
         const cache_results = std.c.getenv("ZHDB_CLICKBENCH_COMPLIANT") == null and
             if (std.c.getenv("ZHDB_RESULT_CACHE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const tc = try a.create(TopCache);
@@ -1457,6 +1473,43 @@ pub const Source = struct {
 
     // Each PG statement gets its own engine so a concurrent projection cannot
     // invalidate borrowed strings while a response is being written.
+    fn loadIntIDs(s: Source, t: *c.Table, i: usize, ci: usize) !bool {
+        if (s.subset_mode or s.groups.len == 0 or s.groups[0].pick != null or t.nrows != s.rows or std.c.getenv("ZHDB_NO_INTENC") != null) return false;
+        const frame = s.dictionaries[ci] orelse return false;
+        var r = Reader{ .rest = frame.data };
+        const n = try r.read(u32);
+        if (n == 0 or n > s.rows / 4) return error.BadSnapshot;
+        var sizes = Reader{ .rest = try r.take(s.groups.len * 4) };
+        const a = t.arena.allocator();
+        const ids = try a.alloc(u32, s.rows);
+        const Job = struct {
+            src: []const u8,
+            out: []u32,
+            fn run(js: []@This(), gi: usize) anyerror!void {
+                try c.zstdDecompressInto(std.mem.sliceAsBytes(js[gi].out), js[gi].src);
+            }
+        };
+        const jobs = try a.alloc(Job, s.groups.len);
+        var off: usize = 0;
+        for (s.groups, jobs) |g, *j| {
+            j.* = .{ .src = try r.take(try sizes.read(u32)), .out = ids[off..][0..g.rows] };
+            off += g.rows;
+        }
+        if (r.rest.len != 0 or off != ids.len) return error.BadSnapshot;
+        try c.Table.parallelFor(s.rows, jobs.len, jobs, Job.run);
+        const first = try a.alloc(u32, n);
+        const counts = try a.alloc(u32, n);
+        @memset(counts, 0);
+        for (ids, 0..) |id, row| {
+            if (id >= n) return error.BadSnapshot;
+            if (counts[id] == 0) first[id] = @intCast(row);
+            counts[id] += 1;
+        }
+        for (counts) |v| if (v == 0) return error.BadSnapshot;
+        t.enc[i] = .{ .ids = ids, .first = first, .counts = counts };
+        return true;
+    }
+
     pub fn prepare(source: Source, engine: *db.Engine, a: Alloc, tokens: []const sql.Token, stmt: sql.Stmt) !void {
         if (stmt != .select) return error.ReadOnlySnapshot;
         const sel = stmt.select;
@@ -1557,7 +1610,7 @@ pub const Source = struct {
                 try ctx.source.decodeParallel(ctx.t, i, ctx.columns[i], ctx.workers);
                 try ctx.t.computeStats(ctx.t.arena.allocator(), i);
                 if (ctx.wants[i] and ctx.t.cols[i].kind == .int and
-                    needsDictionary(ctx.sel, ctx.t.cols[i].name))
+                    needsDictionary(ctx.sel, ctx.t.cols[i].name) and !try ctx.source.loadIntIDs(ctx.t, i, ctx.columns[i]))
                     try ctx.t.buildIntEncoding(ctx.t.arena.allocator(), i);
             }
         };
@@ -2390,13 +2443,22 @@ pub const Source = struct {
             mapping: ?Translation,
             shards: @TypeOf(shards),
             transform: ?RegexTransform,
+            blocks: ?*BlockCache,
             prof: ?*Profile,
 
             fn scan(b: @This(), i: usize) anyerror!void {
                 const lane = &b.lanes[i];
                 _ = lane.key_arena.reset(.retain_capacity);
                 const t = Profile.start(b.prof);
-                const v = try readStrView(b.groups[i], b.ci, &lane.buf, pa);
+                const g = b.groups[i];
+                const page_key = (@as(u64, g.id) << 32) | b.ci;
+                const block = g.blocks[b.ci];
+                const v = blk: {
+                    if (b.blocks) |bc| if (bc.get(page_key)) |raw| break :blk try strViewOf(raw, g.rows, block.width, block.mask);
+                    const view = try readStrView(g, b.ci, &lane.buf, pa);
+                    if (b.blocks) |bc| bc.store(page_key, lane.buf.items);
+                    break :blk view;
+                };
                 lane.view = v;
                 Profile.end(b.prof, .decode, t);
                 const h0 = Profile.start(b.prof);
@@ -2472,7 +2534,7 @@ pub const Source = struct {
         var groups = s.groups;
         while (groups.len != 0) {
             const n = @min(groups.len, lanes.len);
-            const batch = Batch{ .transform = transform, .mapping = mapping, .groups = groups[0..n], .ci = ci, .lanes = lanes[0..n], .shards = shards, .prof = s.prof };
+            const batch = Batch{ .blocks = if (transformed) s.block_cache else null, .transform = transform, .mapping = mapping, .groups = groups[0..n], .ci = ci, .lanes = lanes[0..n], .shards = shards, .prof = s.prof };
             try c.Table.parallelFor(s.rows, n, batch, Batch.scan);
             try c.Table.parallelFor(s.rows, shards.len, batch, Batch.merge);
             groups = groups[n..];

@@ -182,12 +182,37 @@ def load(src, dst, schema):
             # Bound retained input independently of the number of rows.
             budget = int(os.getenv("ZHDB_RG_DICT_MB", "512")) << 20
             candidates = {i: [] for i, field in enumerate(columns) if kind(field.type) == 2 and budget > 0}
+            # Keep one moderately repetitive column per width.
+            ints = {}
+            int_budget = int(os.getenv("ZHDB_RG_INT_MB", "1536")) << 20
             sizes = [0] * len(columns)
             with ThreadPoolExecutor(jobs) as pool:
                 for batch in grouped(batches):
                     if not batch.num_rows:
                         continue
                     chunks = list(pool.map(encode, batch.columns))
+                    if not rows and batch.num_rows >= 4096 and int_budget > 0 and budget > 0:
+                        best = {}
+                        for ci, (header, _, _) in enumerate(chunks):
+                            if kind(columns[ci].type) or header[0] < 4 or header[1]:
+                                continue
+                            sample = batch.column(ci)
+                            if not pa.types.is_integer(sample.type):
+                                continue
+                            ratio = pc.count_distinct(sample).as_py() / batch.num_rows
+                            if .015 <= ratio <= .12:
+                                best[header[0]] = max(best.get(header[0], (0, 0)), (ratio, -ci))
+                        ints = {-ci: [] for _, ci in best.values()}
+                    for ci in list(ints):
+                        header = chunks[ci][0]
+                        nbytes = batch.num_rows * (ints[ci][0].type.byte_width if ints[ci] else header[0])
+                        if header[1] or nbytes > int_budget or (ints[ci] and header[0] > ints[ci][0].type.byte_width):
+                            int_budget += sum(x.nbytes for x in ints.pop(ci))
+                            continue
+                        t = ints[ci][0].type if ints[ci] else getattr(pa, f"int{header[0]*8}")()
+                        part = batch.column(ci).cast(t)
+                        ints[ci].append(part)
+                        int_budget -= part.nbytes
                     index.extend(struct.pack("<I", batch.num_rows))
                     for ci, (header, _, part) in enumerate(chunks):
                         index.extend(header)
@@ -219,11 +244,32 @@ def load(src, dst, schema):
                 f.write(blob)
                 allowance -= len(blob) + 10
                 extended = True
+            allowance += f.tell() // 50
+            numeric = False
+            # Store IDs, never counts or query outputs. Original value blocks
+            # remain independently readable by scans that don't need IDs.
+            for ci in sorted(ints, key=lambda i: -ints[i][0].type.byte_width):
+                parts = ints[ci]
+                if len(parts) < 4 or 4 * rows > 1 << 30:
+                    continue
+                enc = pc.dictionary_encode(pa.chunked_array(parts))
+                ndv = len(enc.chunk(0).dictionary)
+                if not ndv or ndv > rows // 4:
+                    continue
+                packed = [pa.compress(values(c.indices), codec="zstd") for c in enc.chunks]
+                size = 4 + 4 * len(parts) + sum(map(len, packed))
+                if size + 10 > allowance or list(map(len, enc.chunks)) != list(map(len, parts)):
+                    continue
+                index.extend(struct.pack("<HII", ci, 4 * rows, size))
+                f.write(struct.pack(f"<{1+len(parts)}I", ndv, *map(len, packed)))
+                f.writelines(packed)
+                numeric = True
+                allowance -= size + 10
             f.write(index)
             f.write(struct.pack("<Q", len(index)))
-            if extended:
+            if extended or numeric:
                 f.seek(0)
-                f.write(b"ZRG3")
+                f.write(b"ZRG4" if numeric else b"ZRG3")
             f.seek(4)
             f.write(struct.pack("<Q", rows))
             f.flush()

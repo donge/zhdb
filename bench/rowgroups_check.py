@@ -233,6 +233,12 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     old = os.environ.get('ZHDB_RG_ROWS')
     os.environ['ZHDB_RG_ROWS'] = '16384'
     run('copy', 'global.parquet', 'global.db')
+    pq.write_table(pa.table(dict(uid=[(i % 997) * 10**10 for i in range(size)],
+                                 noise=[rng.getrandbits(60) for _ in range(size)])), 'ids.parquet')
+    run('copy', 'ids.parquet', 'ids.db')
+    assert Path('ids.db').read_bytes()[:4] == b'ZRG4'
+    Path('q').write_text('SELECT COUNT(DISTINCT uid) FROM hits;\n' * 3)
+    assert run('bench', '--db=ids.db', 'q') == ['997'] * 3
     if old is None:
         del os.environ['ZHDB_RG_ROWS']
     else:

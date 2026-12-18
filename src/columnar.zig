@@ -4560,8 +4560,8 @@ const FastAggShard = struct {
                 const pos0 = w.rows[ridx0 + u];
                 const ri0 = w.sel.at(pos0);
                 rib[u] = @intCast(ri0);
-                if (w.hs.len == m) {
-                    hb[u] = w.hs[ridx0 + u];
+                if (w.hs.len != 0) {
+                    hb[u] = w.hs[pos0];
                 } else if (w.pk_mode) {
                     const k0: u64 = @bitCast(w.keys[0].at(ri0));
                     const pk: u64 = if (w.kc == 1) k0 else (k0 << 32) | @as(u64, @bitCast(w.keys[1].at(ri0)));
@@ -5275,11 +5275,19 @@ fn fastGroupAgg(
     const lcounts = try alloc.alloc(usize, T * SH);
     defer alloc.free(lcounts);
     @memset(lcounts, 0);
+    const pk_on = (kc == 1 or (kc == 2 and group_keys[0].ids != null and group_keys[1].ids != null)) and !offBy("ZHDB_NO_PK", "nopk");
+    const want_h32 = !pk_on and !offBy("ZHDB_NO_H32", "noh32");
+    var mh32: []u32 = &.{};
+    defer if (mh32.len > 0) alloc.free(mh32);
+    if (want_h32) mh32 = try alloc.alloc(u32, n);
+    // Keep shard bits through scatter so composite keys are read only once.
+    const buckets = try std.heap.page_allocator.alloc(u8, if (want_h32) n else 0);
     {
         const HW = struct {
             keys: []const KeySrc,
             kc: usize,
             sel: Sel,
+            hashes: []u32, bucket: []u8,
             lc: []usize,
             sh: usize,
             start: usize,
@@ -5291,6 +5299,7 @@ fn fastGroupAgg(
                 while (i < x.end) : (i += 1) {
                     const ri = x.sel.at(i);
                     const h = fastKeyHash(x.keys, x.kc, ri);
+                    if (x.bucket.len != 0) { x.bucket[i] = @intCast(h & mask); x.hashes[i] = @truncate(h >> 32); }
                     local[h & mask] += 1;
                 }
                 for (0..x.sh) |k| x.lc[k] = local[k];
@@ -5301,15 +5310,11 @@ fn fastGroupAgg(
         for (0..T) |ti| {
             const s0 = ti * chunk;
             const e0 = @min(s0 + chunk, n);
-            hw[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .lc = lcounts[ti * SH .. (ti + 1) * SH], .sh = SH, .start = s0, .end = e0 };
+            hw[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .hashes = mh32, .bucket = buckets, .lc = lcounts[ti * SH .. (ti + 1) * SH], .sh = SH, .start = s0, .end = e0 };
         }
         runPartitions(hw[0..T]);
     }
-    const pk_on = (kc == 1 or (kc == 2 and group_keys[0].ids != null and group_keys[1].ids != null)) and !offBy("ZHDB_NO_PK", "nopk");
-    const want_h32 = !pk_on and !offBy("ZHDB_NO_H32", "noh32");
-    var mh32: []u32 = &.{};
-    defer if (mh32.len > 0) alloc.free(mh32);
-    if (want_h32) mh32 = try alloc.alloc(u32, n);
+    defer std.heap.page_allocator.free(buckets);
     PhMark.mark(ph_on, &ph_last, "hist");
     for (0..SH) |b| {
         var c: usize = 0;
@@ -5325,9 +5330,8 @@ fn fastGroupAgg(
         @memcpy(cur, counts[0..SH]);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const h = fastKeyHash(group_keys, kc, selection.at(i));
+            const h = if (buckets.len != 0) buckets[i] else fastKeyHash(group_keys, kc, selection.at(i));
             const b: usize = @intCast(h & (SH - 1));
-            if (mh32.len > 0) mh32[cur[b]] = @truncate(h >> 32);
             order[cur[b]] = @intCast(i);
             cur[b] += 1;
         }
@@ -5346,7 +5350,7 @@ fn fastGroupAgg(
             kc: usize,
             sel: Sel,
             order: []u32,
-            mh: []u32,
+            bucket: []u8,
             bases: []const usize,
             sh: usize,
             shards: usize,
@@ -5359,9 +5363,8 @@ fn fastGroupAgg(
                 for (0..x.shards) |b| cur[b] = x.bases[x.ti * x.shards + b];
                 var i = x.start;
                 while (i < x.end) : (i += 1) {
-                    const h = fastKeyHash(x.keys, x.kc, x.sel.at(i));
+                    const h = if (x.bucket.len != 0) x.bucket[i] else fastKeyHash(x.keys, x.kc, x.sel.at(i));
                     const b: usize = @intCast(h & mask);
-                    if (x.mh.len > 0) x.mh[cur[b]] = @truncate(h >> 32);
                     x.order[cur[b]] = @intCast(i);
                     cur[b] += 1;
                 }
@@ -5372,7 +5375,7 @@ fn fastGroupAgg(
         for (0..T) |ti| {
             const s0 = ti * ochunk;
             const e0 = @min(s0 + ochunk, n);
-            ow[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .order = order, .mh = mh32, .bases = bases, .sh = SH, .shards = SH, .start = s0, .end = e0, .ti = ti };
+            ow[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .order = order, .bucket = buckets, .bases = bases, .sh = SH, .shards = SH, .start = s0, .end = e0, .ti = ti };
         }
         runPartitions(ow[0..T]);
     }
@@ -5413,7 +5416,7 @@ fn fastGroupAgg(
     for (0..SH) |si| {
         const lo = counts[si];
         const hi = counts[si + 1];
-        ws[si] = .{ .local_k = local_k, .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator, .pk_mode = pk_on, .hs = if (mh32.len > 0) mh32[lo..hi] else &.{} };
+        ws[si] = .{ .local_k = local_k, .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator, .pk_mode = pk_on, .hs = mh32 };
     }
     runPartitions(ws[0..SH]);
     PhMark.mark(ph_on, &ph_last, "agg");
