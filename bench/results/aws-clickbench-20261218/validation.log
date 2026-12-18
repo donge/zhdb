@@ -1,0 +1,8 @@
+warning: infobright/results/20220701/c6a.4xlarge.json: result row 34, run 1 is unusually high: 182468.89 seconds
+warning: infobright/results/20220701/c6a.4xlarge.json: result row 34, run 2 is unusually high: 182468.89 seconds
+warning: infobright/results/20220701/c6a.4xlarge.json: result row 34, run 3 is unusually high: 182468.89 seconds
+warning: infobright/results/20220701/c6a.4xlarge.json: result row 35, run 1 is unusually high: 182468.89 seconds
+warning: infobright/results/20220701/c6a.4xlarge.json: result row 35, run 2 is unusually high: 182468.89 seconds
+warning: infobright/results/20220701/c6a.4xlarge.json: result row 35, run 3 is unusually high: 182468.89 seconds
+Validated 50539 result files (1682 active).
+Warnings: 6

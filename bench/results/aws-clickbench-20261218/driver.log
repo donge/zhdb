@@ -1,0 +1,85 @@
+zhdb 0.1.0 (Zig 0.17, PostgreSQL 18.1 wire compatible)
+pyarrow 21.0.0
+--2026-12-18 09:15:03--  https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet
+Resolving datasets.clickhouse.com (datasets.clickhouse.com)... 172.66.40.249, 172.66.43.7, 2606:4700:3108::ac42:2b07, ...
+Connecting to datasets.clickhouse.com (datasets.clickhouse.com)|172.66.40.249|:443... connected.
+HTTP request sent, awaiting response... 416 Range Not Satisfiable
+
+    The file is already fully retrieved; nothing to do.
+
+99997497 rows, 105 columns, 8980856421 bytes
+Load time: 59.906
+bench: startup: ready after 0.063 ± 0.044 s (the first successful ./check returned after 0.112 s, ./check takes 0.004 s on a running server)
+bench: startup: ready after 0.064 ± 0.044 s (the first successful ./check returned after 0.112 s, ./check takes 0.004 s on a running server)
+bench: startup: ready after 0.065 ± 0.045 s (the first successful ./check returned after 0.113 s, ./check takes 0.004 s on a running server)
+Startup time: 0.064
+[0.003365,0.002518,0.002486],
+[0.126455,0.084702,0.079401],
+[0.134891,0.019614,0.019531],
+[1.011289,0.033749,0.034010],
+[2.029835,0.897493,0.103531],
+[0.996110,1.082632,0.019520],
+[0.319457,0.367376,0.003324],
+[0.132699,0.089863,0.084604],
+[0.782361,1.611541,0.241426],
+[1.907074,1.855079,0.291180],
+[1.083224,1.306871,0.127700],
+[1.068702,1.365233,0.128557],
+[1.038893,1.146440,0.083787],
+[2.521795,1.772667,0.316080],
+[1.236166,1.346699,0.194729],
+[0.595320,0.991862,0.158994],
+[2.594559,1.905262,0.385199],
+[2.308694,1.607699,0.102141],
+[4.170841,2.311408,0.565310],
+[0.139983,0.053577,0.053187],
+[5.404883,0.572936,0.087857],
+[6.399127,1.179324,0.595997],
+[7.584447,1.216332,0.599684],
+[0.596508,0.087454,0.109069],
+[0.196234,0.031876,0.031552],
+[1.291167,0.062205,0.061439],
+[0.154274,0.040917,0.041404],
+[2.377236,0.118934,0.116278],
+[5.743472,1.178193,0.720048],
+[0.079635,0.016170,0.016117],
+[3.584585,2.180533,0.218621],
+[6.456935,2.379372,0.226250],
+[5.201771,1.667826,0.720700],
+[5.177789,0.204453,0.209970],
+[5.307680,0.209191,0.225984],
+[0.468539,0.815520,0.175083],
+[0.080126,0.049768,0.032346],
+[0.030167,0.015670,0.010474],
+[0.058703,0.030976,0.011084],
+[0.210843,0.182948,0.148013],
+[0.113717,0.047040,0.046381],
+[0.059275,0.030200,0.029320],
+[0.072467,0.036286,0.035504],
+Data size: 8980856421
+Concurrent QPS: 5.325
+Concurrent error ratio: 0.000
+	Command being timed: "./benchmark.sh"
+	User time (seconds): 238.07
+	System time (seconds): 47.95
+	Percent of CPU this job got: 35%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 13:18.79
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 7708940
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 4958
+	Minor (reclaiming a frame) page faults: 13501049
+	Voluntary context switches: 741949
+	Involuntary context switches: 17781
+	Swaps: 0
+	File system inputs: 1108208
+	File system outputs: 17542016
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+BENCH_RC=0

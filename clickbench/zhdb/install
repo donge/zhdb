@@ -32,14 +32,14 @@ if [[ ! -x ./zhdb ]]; then
         tar -xJf "$zig_tar" -C "$tool_dir/zig" --strip-components=1
     fi
     rm -rf "$tool_dir/src"
-    src_ref="${ZHDB_SOURCE_REF:-main}"
+    src_ref="${ZHDB_SOURCE_REF:-12808ec2346e0cecf2274b2ef447ee82086aa945}"
     src_url="${ZHDB_SOURCE_URL:-https://github.com/donge/zhdb/archive/${src_ref}.tar.gz}"
     src_tar="$tool_dir/source.tar.gz"
     curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o "$src_tar" "$src_url"
     mkdir -p "$tool_dir/src"
     tar -xzf "$src_tar" -C "$tool_dir/src" --strip-components=1
     support_rev="${ZHDB_SUPPORT_REV:-e8a6dfcc9ddfc75668c6b5d623ab46a27d3ef47e}"
-    support_url="${ZHDB_SUPPORT_URL:-https://github.com/donge/zhdb-support/archive/${support_rev}.tar.gz}"
+    support_url="${ZHDB_SUPPORT_URL:-https://codeload.github.com/donge/zhdb-support/tar.gz/${support_rev}}"
     support_tar="$tool_dir/support.tar.gz"
     curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o "$support_tar" "$support_url"
     rm -rf "$tool_dir/src/deps/zhdb-support"
