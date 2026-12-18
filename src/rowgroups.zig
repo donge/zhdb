@@ -611,6 +611,7 @@ fn strTopHash(t: []const u8) u64 {
 }
 
 const ViewSet = struct {
+    cache: ?*BlockCache,
     pa: Alloc,
     n: usize = 0,
     cis: [16]usize = undefined,
@@ -624,10 +625,20 @@ const ViewSet = struct {
         defer Profile.end(self.prof, .decode, t);
         const buf = &self.bufs[self.n];
         errdefer buf.deinit(self.pa);
-        const v = if (selection) |rows| blk: {
-            const page = try Page.gather(g, ci, rows, self.pa, buf);
-            break :blk StrView{ .sparse = true, .mask = if (page.mask.len == 0) null else page.mask, .n = page.ndv, .offs = page.offsets, .dict = page.bytes, .codes = page.values, .width = g.blocks[ci].width, .rows = g.rows };
-        } else try readStrView(g, ci, buf, self.pa);
+        const key = (@as(u64, g.id) << 32) | ci;
+        const block = g.blocks[ci];
+        const v = blk: {
+            if (self.cache) |cache| if (cache.get(key)) |raw|
+                break :blk try strViewOf(raw, g.rows, block.width, block.mask);
+            // Partial gathers may leave holes in the dictionary payload.
+            if (selection) |rows| if (rows.len <= 4096 and block.lo > 0) {
+                const page = try Page.gather(g, ci, rows, self.pa, buf);
+                break :blk StrView{ .sparse = true, .mask = if (page.mask.len == 0) null else page.mask, .n = page.ndv, .offs = page.offsets, .dict = page.bytes, .codes = page.values, .width = block.width, .rows = g.rows };
+            };
+            const view = try readStrView(g, ci, buf, self.pa);
+            if (self.cache) |cache| cache.store(key, buf.items);
+            break :blk view;
+        };
         self.cis[self.n] = ci;
         self.views[self.n] = v;
         self.n += 1;
@@ -863,9 +874,13 @@ const BlockCache = struct {
         }
         gop.value_ptr.* += 1;
         if (gop.value_ptr.* != 2 or bytes.len > self.remaining or self.map.contains(key)) return;
-        const copy = self.arena.dupe(u8, bytes) catch return;
-        self.map.put(self.arena, key, copy) catch return;
+        // Reserve under the lock but copy large pages in parallel.
+        const copy = self.arena.alloc(u8, bytes.len) catch return;
         self.remaining -= copy.len;
+        self.lock.store(false, .release);
+        @memcpy(copy, bytes);
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        if (!self.map.contains(key)) self.map.put(self.arena, key, copy) catch return;
     }
 };
 
@@ -2870,7 +2885,7 @@ pub const Source = struct {
         var groups = s.groups;
         while (groups.len != 0) {
             const batch = lanes[0..@min(groups.len, lanes.len)];
-            for (batch) |*l| l.* = .{ .views = .{ .pa = pa, .prof = s.prof }, .arena = std.heap.ArenaAllocator.init(pa) };
+            for (batch) |*l| l.* = .{ .views = .{ .cache = s.block_cache, .pa = pa, .prof = s.prof }, .arena = std.heap.ArenaAllocator.init(pa) };
             defer for (batch) |*l| {
                 l.views.deinit();
                 l.arena.deinit();

@@ -34,3 +34,18 @@ Q29. One round of hot_compare.py, taking the minimum of runs two and three,
 gave 519 vs 423 ms at 1M and 2900 vs 1932 ms at 10M. Q29 alone saved
 999 ms at 10M. The remaining queries combined got 31 ms slower.
 The 10M result matched DuckDB on all 43 queries with --duckdb-regex.
+
+## Reusing decoded string blocks in filtered grouping
+
+[Three 10M rounds](hot-m4-blocks.csv) compare 02fc1cf and the block reuse
+change using one round then two rounds of hot_compare.py. Each process
+runs one query three times with result caching disabled. The sum of
+per-query median warm minima fell from 1392.59 to 1331.35 ms. Individual
+rounds varied, including a slower first round. Q22 fell from 82.04 to
+33.30 ms and Q23 from 137.54 to 63.23 ms. The second execution admits
+blocks and rose from 83.91 to 123.29 ms and 146.95 to 179.94 ms respectively.
+
+Separate macOS time -l runs showed Q22 peak RSS rising from 300 to 633
+MiB and Q23 from 429 to 841 MiB. The existing ZHDB_RG_BLOCK_MB budget
+defaults to 1024 MiB per source. Zero disables it. Only full source blocks
+are admitted. The 10M output matched DuckDB (43/43 with --duckdb-regex).

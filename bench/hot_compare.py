@@ -13,6 +13,7 @@ parser.add_argument('base', type=Path)
 parser.add_argument('candidate', type=Path)
 parser.add_argument('snapshot', type=Path)
 parser.add_argument('--rounds', type=int, default=1)
+parser.add_argument('--queries', type=int, nargs='+', choices=range(1, 44), metavar='N')
 args = parser.parse_args()
 queries = (Path(__file__).resolve().parents[1] / 'clickbench/zhdb/queries.sql').read_text().splitlines()
 assert len(queries) == 43
@@ -23,6 +24,8 @@ with tempfile.TemporaryDirectory() as folder:
     sql = Path(folder) / 'repeat.sql'
     for r in range(args.rounds):
         for i, query in enumerate(queries, 1):
+            if args.queries and i not in args.queries:
+                continue
             sql.write_text((query + '\n') * 3)
             builds = [('base', args.base), ('candidate', args.candidate)]
             for label, binary in (builds if (r+i) % 2 else builds[::-1]):

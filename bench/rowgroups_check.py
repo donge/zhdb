@@ -222,6 +222,10 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     Path('q').write_text(queries[22] + '\n' + queries[39].replace(' OFFSET 1000', ''))
     assert run('bench', '--db=hits.db', 'q') == [
         'word\ta\tGoogle a\t4\t3', '3\t0\t0\tr\tb\t2', '3\t1\t0\t\ta\t1']
+    # Read admitted source pages with a different predicate on the third scan.
+    Path('q').write_text('\n'.join([queries[22], queries[22], queries[22].replace('%Google%', '%Other%')]))
+    assert run('bench', '--db=hits.db', 'q') == [
+        'word\ta\tGoogle a\t4\t3', 'word\ta\tGoogle a\t4\t3', 'word\ta\tOther\t1\t1']
     # More than 32 groups, enough unique keys to grow the 64 hash tables,
     # and winners that repeat after the first batch of views is released.
     keys = [f'k{i:06d}' for i in range(210000)]
