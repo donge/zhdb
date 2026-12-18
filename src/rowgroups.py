@@ -51,6 +51,7 @@ def grouped(batches):
 
 
 def encode(a):
+    dictionary = None
     k = kind(a.type)
     lo = hi = 0
     mask = b""
@@ -60,6 +61,7 @@ def encode(a):
         if pa.types.is_date(a.type):
             a = a.cast(pa.string())
         d = pc.dictionary_encode(pc.fill_null(a.cast(pa.binary()), b""))
+        dictionary = d.dictionary if not mask else None
         offsets, data = d.dictionary.buffers()[1:]
         width = 1 if len(d.dictionary) <= 256 else 2 if len(d.dictionary) <= 65536 else 4
         ids = d.indices.cast({1: pa.uint8(), 2: pa.uint16(), 4: pa.uint32()}[width])
@@ -78,7 +80,7 @@ def encode(a):
             lo = (len(prefix) << 32) | len(frames[0])
             hi = len(frames[-1])
             size = len(prefix) + len(data) + len(codes)
-            return struct.pack("<BBIIqq", width, bool(mask), size, sum(map(len, frames)), lo, hi), frames
+            return struct.pack("<BBIIqq", width, bool(mask), size, sum(map(len, frames)), lo, hi), frames, dictionary
         raw = b"".join((prefix, data, codes))
     else:
         if pa.types.is_timestamp(a.type):
@@ -98,7 +100,29 @@ def encode(a):
         payload = values(a)
         raw = b"".join((mask, payload)) if mask else payload
     compressed = pa.compress(raw, codec="zstd")
-    return struct.pack("<BBIIqq", width, bool(mask), len(raw), len(compressed), lo, hi), [compressed]
+    return struct.pack("<BBIIqq", width, bool(mask), len(raw), len(compressed), lo, hi), [compressed], dictionary
+
+
+def global_ids(parts):
+    # Only keep dictionaries with substantial cross-group reuse. Arrow
+    # resolves collisions by value and assigns dense, first-seen IDs.
+    if len(parts) < 4:
+        return
+    local = pa.chunked_array(parts)
+    if len(local) < 256:
+        return
+    encoded = pc.dictionary_encode(local)
+    unique = encoded.chunk(0).dictionary
+    if len(unique) * 2 > len(local):
+        return
+    starts = [0]
+    for part in parts:
+        starts.append(starts[-1] + len(part))
+    offsets, text = unique.buffers()[1:]
+    raw = b"".join([struct.pack("<I", len(unique)), offsets, text,
+                    struct.pack(f"<{len(starts)}I", *starts),
+                    *(values(chunk.indices) for chunk in encoded.chunks)])
+    return len(raw), pa.compress(raw, codec="zstd")
 
 
 def load(src, dst, schema):
@@ -155,20 +179,51 @@ def load(src, dst, schema):
                 f.write(struct.pack("<BH", kind(field.type), len(name)) + name)
             rows = 0
             index = bytearray()
+            # Bound retained input independently of the number of rows.
+            budget = int(os.getenv("ZHDB_RG_DICT_MB", "512")) << 20
+            candidates = {i: [] for i, field in enumerate(columns) if kind(field.type) == 2 and budget > 0}
+            sizes = [0] * len(columns)
             with ThreadPoolExecutor(jobs) as pool:
                 for batch in grouped(batches):
                     if not batch.num_rows:
                         continue
                     chunks = list(pool.map(encode, batch.columns))
                     index.extend(struct.pack("<I", batch.num_rows))
-                    for header, _ in chunks:
+                    for ci, (header, _, part) in enumerate(chunks):
                         index.extend(header)
-                    for _, frames in chunks:
+                        if ci not in candidates:
+                            continue
+                        if (part is None or part.nbytes > budget or
+                                sizes[ci] + part.nbytes > 128 << 20 or
+                                len(part) * 2 > batch.num_rows and batch.num_rows >= 4096):
+                            del candidates[ci]
+                            budget += sizes[ci]
+                            continue
+                        candidates[ci].append(part)
+                        sizes[ci] += part.nbytes
+                        budget -= part.nbytes
+                    for _, frames, _ in chunks:
                         f.writelines(frames)
                     rows += batch.num_rows
                     del chunks
+            allowance = f.tell() // 50
+            extended = False
+            for ci, parts in candidates.items():
+                result = global_ids(parts)
+                if not result:
+                    continue
+                raw, blob = result
+                if len(blob) + 10 > allowance:
+                    continue
+                index.extend(struct.pack("<HII", ci, raw, len(blob)))
+                f.write(blob)
+                allowance -= len(blob) + 10
+                extended = True
             f.write(index)
             f.write(struct.pack("<Q", len(index)))
+            if extended:
+                f.seek(0)
+                f.write(b"ZRG3")
             f.seek(4)
             f.write(struct.pack("<Q", rows))
             f.flush()

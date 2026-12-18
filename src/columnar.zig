@@ -3585,6 +3585,25 @@ fn makeGidSrc(t: *Table, col: u32) ?GidSrc {
     return .{ .vals = t.data[col], .lo = lo, .n = @intCast(span) };
 }
 
+// Partition owners have disjoint output slots. Drain all jobs even when
+// concurrent scans already occupy some of the process-wide workers.
+fn runPartitions(jobs: anytype) void {
+    const Batch = struct {
+        items: @TypeOf(jobs),
+        next: std.atomic.Value(usize) = .init(0),
+        fn run(b: *@This()) void {
+            while (true) {
+                const i = b.next.fetchAdd(1, .monotonic);
+                if (i >= b.items.len) return;
+                b.items[i].run();
+            }
+        }
+    };
+    var batch = Batch{ .items = jobs };
+    const pool = @import("workers.zig");
+    pool.drain(pool.count(jobs.len), &batch, Batch.run);
+}
+
 fn groupedDistinctFast(
     t: *Table,
     alloc: std.mem.Allocator,
@@ -3725,15 +3744,11 @@ fn groupedDistinctFast(
     {
         const ws = try alloc.alloc(A, T);
         defer alloc.free(ws);
-        const ths = try alloc.alloc(?std.Thread, T);
-        defer alloc.free(ths);
         const chunk = (n + T - 1) / T;
         for (0..T) |ti| {
             ws[ti] = .{ .t = t, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = if (two) src[1].n else 1, .specs = specs, .sel = selection, .start = ti * chunk, .end = @min((ti + 1) * chunk, n), .cnts = cnts[ti * per .. (ti + 1) * per], .sums = if (sums.len > 0) sums[ti * per .. (ti + 1) * per] else &.{}, .rep = rep, .partition = partition, .histogram = lbase[ti * T ..][0..T] };
-            ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, A.run, .{&ws[ti]}) catch null;
-            if (ths[ti] == null) ws[ti].run();
         }
-        for (ths) |mth| if (mth) |th| th.join();
+        runPartitions(ws);
     }
 
     const part = try alloc.alloc(u32, n);
@@ -3779,15 +3794,12 @@ fn groupedDistinctFast(
         };
         const chunk = (n + T - 1) / T;
         var sw: [16]SW = undefined;
-        var st: [16]?std.Thread = undefined;
         for (0..T) |ti| {
             const s0 = ti * chunk;
             const e0 = @min(s0 + chunk, n);
             sw[ti] = .{ .partition = partition, .sel = selection, .part = part, .bases = bases, .sh = T, .start = s0, .end = e0, .ti = ti };
-            st[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, SW.run, .{&sw[ti]}) catch null;
-            if (st[ti] == null and s0 < e0) sw[ti].run();
         }
-        for (0..T) |ti| if (st[ti]) |th| th.join();
+        runPartitions(sw[0..T]);
     }
     const dcnts = try alloc.alloc(u64, T * ng);
     defer alloc.free(dcnts);
@@ -3948,14 +3960,10 @@ fn groupedDistinctFast(
     {
         const ws = try alloc.alloc(D, T);
         defer alloc.free(ws);
-        const ths = try alloc.alloc(?std.Thread, T);
-        defer alloc.free(ths);
         for (0..T) |ti| {
             ws[ti] = .{ .t = t, .dcol = dcol, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = if (two) src[1].n else 1, .ids = pack_ids, .rows = part[buckets[ti]..buckets[ti + 1]], .out = dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
-            ths[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, D.run, .{&ws[ti]}) catch null;
-            if (ths[ti] == null) ws[ti].run();
         }
-        for (ths) |mth| if (mth) |th| th.join();
+        runPartitions(ws);
         for (ws) |worker| if (worker.failed) return error.OutOfMemory;
     }
 
@@ -4500,6 +4508,7 @@ const FastAggShard = struct {
     out_mh: []u8 = &.{},
     hs: []const u32 = &.{},
     pk_mode: bool = false,
+    local_k: usize = 0,
     ng: usize = 0,
     err: ?anyerror = null,
 
@@ -4525,7 +4534,7 @@ const FastAggShard = struct {
         const rh = try w.alloc.alloc(u64, if (w.pk_mode) m + 1 else 0);
         const index_mask: u32 = @intCast(cap - 1);
         defer w.alloc.free(rh);
-        const xfer = !offBy("ZHDB_NO_XFER", "noxfer");
+        const xfer = w.local_k == 0 and !offBy("ZHDB_NO_XFER", "noxfer");
         const rf = try w.alloc.alloc(u32, m + 1);
         defer if (!xfer) w.alloc.free(rf);
         const rc = try w.alloc.alloc(u32, m + 1);
@@ -4673,6 +4682,26 @@ const FastAggShard = struct {
             }
             }
             ridx0 += nb;
+        }
+        if (w.local_k != 0 and ng > w.local_k) {
+            var best: [512]u32 = undefined;
+            var used: usize = 0;
+            for (0..ng) |i| {
+                if (used == w.local_k and rc[i] <= rc[best[used - 1]]) continue;
+                var pos = @min(used, w.local_k - 1);
+                while (pos > 0 and rc[best[pos - 1]] < rc[i]) : (pos -= 1)
+                    best[pos] = best[pos - 1];
+                best[pos] = @intCast(i);
+                used = @min(used + 1, w.local_k);
+            }
+            // Ascending source indices make forward compaction overlap-safe.
+            std.mem.sort(u32, best[0..used], {}, std.sort.asc(u32));
+            for (best[0..used], 0..) |src, dst| {
+                rf[dst] = rf[src];
+                rc[dst] = rc[src];
+                for (0..w.ns) |q| rs[dst * w.ns + q] = rs[src * w.ns + q];
+            }
+            ng = used;
         }
         if (xfer) {
             w.out_first = rf;
@@ -5269,15 +5298,12 @@ fn fastGroupAgg(
         };
         const chunk = (n + T - 1) / T;
         var hw: [16]HW = undefined;
-        var ht: [16]?std.Thread = undefined;
         for (0..T) |ti| {
             const s0 = ti * chunk;
             const e0 = @min(s0 + chunk, n);
             hw[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .lc = lcounts[ti * SH .. (ti + 1) * SH], .sh = SH, .start = s0, .end = e0 };
-            ht[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, HW.run, .{&hw[ti]}) catch null;
-            if (ht[ti] == null and s0 < e0) hw[ti].run();
         }
-        for (0..T) |ti| if (ht[ti]) |th| th.join();
+        runPartitions(hw[0..T]);
     }
     const pk_on = (kc == 1 or (kc == 2 and group_keys[0].ids != null and group_keys[1].ids != null)) and !offBy("ZHDB_NO_PK", "nopk");
     const want_h32 = !pk_on and !offBy("ZHDB_NO_H32", "noh32");
@@ -5343,46 +5369,18 @@ fn fastGroupAgg(
         };
         const ochunk = (n + T - 1) / T;
         var ow: [16]OW = undefined;
-        var ot: [16]?std.Thread = undefined;
         for (0..T) |ti| {
             const s0 = ti * ochunk;
             const e0 = @min(s0 + ochunk, n);
             ow[ti] = .{ .keys = group_keys, .kc = kc, .sel = selection, .order = order, .mh = mh32, .bases = bases, .sh = SH, .shards = SH, .start = s0, .end = e0, .ti = ti };
-            ot[ti] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, OW.run, .{&ow[ti]}) catch null;
-            if (ot[ti] == null and s0 < e0) ow[ti].run();
         }
-        for (0..T) |ti| if (ot[ti]) |th| th.join();
+        runPartitions(ow[0..T]);
     }
     PhMark.mark(ph_on, &ph_last, "order");
-    var ws: [128]FastAggShard = undefined;
-    {
-        var base: usize = 0;
-        while (base < SH) : (base += T) {
-            const wend = @min(base + T, SH);
-            var ths: [16]?std.Thread = undefined;
-            for (base..wend) |si| {
-                const lo = counts[si];
-                const hi = counts[si + 1];
-                ws[si] = .{ .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator, .pk_mode = pk_on, .hs = if (mh32.len > 0) mh32[lo..hi] else &.{} };
-                ths[si - base] = std.Thread.spawn(.{ .stack_size = 2 << 20 }, FastAggShard.run, .{&ws[si]}) catch null;
-                if (ths[si - base] == null) ws[si].run();
-            }
-            for (0..wend - base) |k| if (ths[k]) |th| th.join();
-        }
-    }
-    PhMark.mark(ph_on, &ph_last, "agg");
-    if (ph_on) std.debug.print("  [phase] total-groups {d}\n", .{blk: {
-        var tt: usize = 0;
-        for (ws[0..SH]) |w| tt += w.ng;
-        break :blk tt;
-    }});
-    for (ws[0..SH]) |w| if (w.err) |e| return e;
-    var total: usize = 0;
-    for (ws[0..SH]) |w| total += w.ng;
     var keep_si: ?usize = null;
     var keep_desc = false;
     var keep_k: usize = 0;
-    if (sel_q.having == null and sel_q.order_by.len == 1 and sel_q.limit != null) {
+    if (!sel_q.with_ties and sel_q.having == null and sel_q.order_by.len == 1 and sel_q.limit != null) {
         const item = sel_q.order_by[0];
         var oe = item.expr;
         if (oe.* == .column) {
@@ -5401,13 +5399,32 @@ fn fastGroupAgg(
             const lim = exprUsize(t, sel_q.limit.?);
             const off = if (sel_q.offset) |o| exprUsize(t, o) else 0;
             keep_k = lim + off;
-            if (keep_k > total) keep_k = 0;
+
             if (keep_k > 0 and keep_k <= 512) {
                 keep_si = si;
                 keep_desc = item.desc;
             }
         }
     }
+    // A partition can discard losers before publishing its accumulators.
+    const local_k = if (keep_si != null and keep_desc and nmm == 0 and
+        (specs[keep_si.?].kind == .count_all or specs[keep_si.?].kind == .count)) keep_k else 0;
+    var ws: [128]FastAggShard = undefined;
+    for (0..SH) |si| {
+        const lo = counts[si];
+        const hi = counts[si + 1];
+        ws[si] = .{ .local_k = local_k, .t = t, .keys = group_keys, .kc = kc, .specs = specs, .sum_idx = sum_idx, .sum_kind = sum_kind, .sum_col = sum_col, .ns = ns, .mm_idx = mm_idx, .mm_kind = mm_kind, .mm_col = mm_col, .mm_desc = mm_desc, .nmm = nmm, .rows = order[lo..hi], .sel = selection, .alloc = std.heap.page_allocator, .pk_mode = pk_on, .hs = if (mh32.len > 0) mh32[lo..hi] else &.{} };
+    }
+    runPartitions(ws[0..SH]);
+    PhMark.mark(ph_on, &ph_last, "agg");
+    if (ph_on) std.debug.print("  [phase] total-groups {d}\n", .{blk: {
+        var tt: usize = 0;
+        for (ws[0..SH]) |w| tt += w.ng;
+        break :blk tt;
+    }});
+    for (ws[0..SH]) |w| if (w.err) |e| return e;
+    var total: usize = 0;
+    for (ws[0..SH]) |w| total += w.ng;
     if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [fastagg] n={d} total={d} T={d} keep_si={?d} keep_k={d} desc={} order_by={d} having={} specs={d}\n", .{ n, total, T, keep_si, keep_k, keep_desc, sel_q.order_by.len, sel_q.having != null, nspec });
     var groups: []Group = &.{};
     var accs: []Acc = &.{};
@@ -5464,15 +5481,12 @@ fn fastGroupAgg(
             }
         };
         var tw: [16]TW = undefined;
-        var tt: [16]?std.Thread = undefined;
         for (0..nw) |i| {
             const lo = i * per;
             const hi = @min(lo + per, SH);
             tw[i] = .{ .ws = ws[0..SH], .kind = sp0.kind, .qsum = qsum, .desc = keep_desc, .keep_k = keep_k, .lo = lo, .hi = hi, .out = cand[i * keep_k .. (i + 1) * keep_k] };
-            tt[i] = std.Thread.spawn(.{ .stack_size = 1 << 20 }, TW.run, .{&tw[i]}) catch null;
-            if (tt[i] == null) tw[i].run();
         }
-        for (0..nw) |i| if (tt[i]) |th| th.join();
+        runPartitions(tw[0..nw]);
         for (0..nw) |i| {
             for (tw[i].out[0..tw[i].n]) |e| {
                 if (selected.items.len == keep_k) {

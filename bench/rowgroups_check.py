@@ -226,6 +226,33 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     Path('q').write_text('\n'.join([queries[22], queries[22], queries[22].replace('%Google%', '%Other%')]))
     assert run('bench', '--db=hits.db', 'q') == [
         'word\ta\tGoogle a\t4\t3', 'word\ta\tGoogle a\t4\t3', 'word\ta\tOther\t1\t1']
+    # Local IDs rotate each group, but dictionary values are shared.
+    size = 262144
+    keys = [f"city{i % 97}" for i in range(size)]
+    pq.write_table(pa.table(dict(city=keys, x=[(i*65537) % 100003 for i in range(size)])), 'global.parquet')
+    old = os.environ.get('ZHDB_RG_ROWS')
+    os.environ['ZHDB_RG_ROWS'] = '16384'
+    run('copy', 'global.parquet', 'global.db')
+    if old is None:
+        del os.environ['ZHDB_RG_ROWS']
+    else:
+        os.environ['ZHDB_RG_ROWS'] = old
+    data = Path('global.db').read_bytes()
+    assert data[:4] == b'ZRG3'
+    Path('q').write_text("SELECT COUNT(*) FROM hits WHERE city LIKE '%7%';\n"
+                         "SELECT COUNT(*) FROM hits WHERE city LIKE 'city9%';\n"
+                         "SELECT COUNT(DISTINCT city) FROM hits;")
+    assert run('bench', '--db=global.db', 'q') == [
+        str(sum('7' in k for k in keys)), str(sum(k.startswith('city9') for k in keys)), '97']
+    Path('broken').write_bytes(data[:-12] + b'\xff'*4 + data[-8:])
+    run('bench', '--db=broken', 'q', fail=True)
+    # Verify SUM follows the right group after local COUNT TopK compaction.
+    nums = [k for k in range(1, 601) for _ in range(k)]
+    pq.write_table(pa.table(dict(x=nums,y=[k+1 for k in nums])), 'compact.parquet')
+    run('copy', 'compact.parquet', 'compact.db')
+    Path('q').write_text('SELECT x, y, count(*) AS c, sum(y) FROM hits GROUP BY x, y ORDER BY c DESC LIMIT 3 OFFSET 2;')
+    assert run('bench', '--db=compact.db', 'q') == [
+        f'{k}\t{k+1}\t{k}\t{k*(k+1)}' for k in (598,597,596)]
     # More than 32 groups, enough unique keys to grow the 64 hash tables,
     # and winners that repeat after the first batch of views is released.
     keys = [f'k{i:06d}' for i in range(210000)]

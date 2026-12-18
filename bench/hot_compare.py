@@ -12,6 +12,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('base', type=Path)
 parser.add_argument('candidate', type=Path)
 parser.add_argument('snapshot', type=Path)
+parser.add_argument('--candidate-snapshot', type=Path, help='Use a separately loaded snapshot for the candidate')
 parser.add_argument('--rounds', type=int, default=1)
 parser.add_argument('--queries', type=int, nargs='+', choices=range(1, 44), metavar='N')
 args = parser.parse_args()
@@ -29,7 +30,8 @@ with tempfile.TemporaryDirectory() as folder:
             sql.write_text((query + '\n') * 3)
             builds = [('base', args.base), ('candidate', args.candidate)]
             for label, binary in (builds if (r+i) % 2 else builds[::-1]):
-                result = subprocess.run([binary.resolve(), 'bench', f'--db={args.snapshot}', sql],
+                snapshot = args.candidate_snapshot if label == 'candidate' and args.candidate_snapshot else args.snapshot
+                result = subprocess.run([binary.resolve(), 'bench', f'--db={snapshot}', sql],
                                         capture_output=True, env=env)
                 times = re.findall(rb'^q\d+\s+([.\d]+) ms\s+(\d+) rows', result.stderr, re.M)
                 if result.returncode or len(times) != 3 or len({n for _, n in times}) != 1:

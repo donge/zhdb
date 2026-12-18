@@ -843,6 +843,7 @@ fn topHitLess(desc: bool, x: TopHit, y: TopHit) bool {
 }
 
 const BlockCache = struct {
+    capacity: usize,
     lock: std.atomic.Value(bool) = .init(false),
     arena: Alloc,
     map: std.AutoHashMapUnmanaged(u64, []u8) = .{},
@@ -1308,7 +1309,30 @@ const CountPair = struct { code: u32, count: u32, hash: u32 };
 const RegexPair = struct { key: []const u8, acc: RegexAcc };
 const RegexTransform = struct { re: *const regex_compiled.Regex, replacement: []const u8 };
 
+// Optional ZRG3 column dictionary. Materialize only for full scans;
+// filtered or nullable columns keep their original row-group layout.
+const GlobalDict = struct {
+    offsets: []u32,
+    bytes: []u8,
+    starts: []const u8,
+    ids: []const u8,
+    fn value(d: GlobalDict, id: usize) []const u8 {
+        return d.bytes[d.offsets[id]..d.offsets[id + 1]];
+    }
+    fn at(buf: []const u8, i: usize) u32 {
+        return std.mem.readInt(u32, buf[i * 4 ..][0..4], .little);
+    }
+    fn local(d: GlobalDict, gi: usize, n: usize) ![]const u8 {
+        const lo = at(d.starts, gi);
+        const hi = at(d.starts, gi + 1);
+        if (hi < lo or hi - lo != n or hi > d.ids.len / 4) return error.BadSnapshot;
+        return d.ids[@as(usize, lo) * 4 .. @as(usize, hi) * 4];
+    }
+};
+const DictFrame = struct { raw: usize, data: []const u8 };
+
 pub const Source = struct {
+    dictionaries: []?DictFrame,
     table: []const u8 = "data",
     prof: ?*Profile = null,
     bytes: []align(std.heap.page_size_min) u8,
@@ -1325,7 +1349,8 @@ pub const Source = struct {
         defer f.close(io);
         var magic: [4]u8 = undefined;
         if (try f.readPositionalAll(io, &magic, 0) != 4) return null;
-        const indexed = std.mem.eql(u8, &magic, "ZRG2");
+        const extended = std.mem.eql(u8, &magic, "ZRG3");
+        const indexed = extended or std.mem.eql(u8, &magic, "ZRG2");
         if (!indexed and !std.mem.eql(u8, &magic, "ZRG1")) return null;
         const bytes = try std.posix.mmap(null, @intCast((try f.stat(io)).size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         errdefer std.posix.munmap(bytes);
@@ -1370,6 +1395,15 @@ pub const Source = struct {
             }
             try groups.append(a, .{ .id = @intCast(groups.items.len), .rows = n, .blocks = blocks });
         }
+        const dictionaries = try a.alloc(?DictFrame, count);
+        @memset(dictionaries, null);
+        if (extended) while (index.rest.len != 0) {
+            const ci = try index.read(u16);
+            const raw = try index.read(u32);
+            if (ci >= count or cols[ci].kind != .str or dictionaries[ci] != null or raw > 256 << 20) return error.BadSnapshot;
+            for (groups.items) |g| if (g.blocks[ci].mask) return error.BadSnapshot;
+            dictionaries[ci] = .{ .raw = raw, .data = try r.take(try index.read(u32)) };
+        };
         if (r.rest.len != 0 or index.rest.len != 0) return error.BadSnapshot;
         const cache = try a.create(Cache);
         const mb = if (std.c.getenv("ZHDB_RG_CACHE_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 4096;
@@ -1380,7 +1414,7 @@ pub const Source = struct {
         @memset(cache.denied, false);
         const bm_mb = if (std.c.getenv("ZHDB_RG_BLOCK_MB")) |v| try std.fmt.parseInt(u32, std.mem.span(v), 10) else 1024;
         const bm = try a.create(BlockCache);
-        bm.* = .{ .arena = a, .remaining = @as(usize, bm_mb) << 20 };
+        bm.* = .{ .arena = a, .capacity = @as(usize, bm_mb) << 20, .remaining = @as(usize, bm_mb) << 20 };
         const cache_results = std.c.getenv("ZHDB_CLICKBENCH_COMPLIANT") == null and
             if (std.c.getenv("ZHDB_RESULT_CACHE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const tc = try a.create(TopCache);
@@ -1396,6 +1430,7 @@ pub const Source = struct {
             if (stem.len != 0) table_name = stem;
         }
         return .{
+            .dictionaries = dictionaries,
             .cache = if (mb == 0) null else cache,
             .block_cache = if (bm_mb == 0) null else bm,
             .table = table_name,
@@ -1723,7 +1758,7 @@ pub const Source = struct {
         const start = Profile.start(s.prof);
         var op: []const u8 = "fastCountLike";
         defer if (s.prof) |p| p.report(op, s.groups.len, start);
-        if (try s.fastCountLike(stmt)) |cnt| {
+        if (try s.fastCountLike(a, stmt)) |cnt| {
             const rows = try a.alloc([]db.Value, 1);
             rows[0] = try a.alloc(db.Value, 1);
             rows[0][0] = .{ .int = @intCast(cnt) };
@@ -1870,7 +1905,26 @@ pub const Source = struct {
         return .{ .names = names, .rows = rows };
     }
 
-    fn fastCountLike(s: Source, stmt: sql.Stmt) !?u64 {
+    fn globalDict(s: Source, ci: usize, a: Alloc) !?GlobalDict {
+        if (s.subset_mode or s.groups.len == 0 or s.groups[0].pick != null) return null;
+        const frame = s.dictionaries[ci] orelse return null;
+        const buf = try a.alloc(u8, frame.raw);
+        try c.zstdDecompressInto(buf, frame.data);
+        var r = Reader{ .rest = buf };
+        const n: usize = try r.read(u32);
+        if (n == 0 or n > s.rows or n + 1 > r.rest.len / 4) return error.BadSnapshot;
+        const offsets = try a.alloc(u32, n + 1);
+        for (offsets, 0..) |*v, i| {
+            v.* = try r.read(u32);
+            if (if (i == 0) v.* != 0 else v.* < offsets[i - 1]) return error.BadSnapshot;
+        }
+        const data = try r.take(offsets[n]);
+        const starts = try r.take(4 * (s.groups.len + 1));
+        if (GlobalDict.at(starts, 0) != 0 or @as(usize, GlobalDict.at(starts, s.groups.len)) * 4 != r.rest.len) return error.BadSnapshot;
+        return .{ .offsets = offsets, .bytes = @constCast(data), .starts = starts, .ids = r.rest };
+    }
+
+    fn fastCountLike(s: Source, a: Alloc, stmt: sql.Stmt) !?u64 {
         if (std.c.getenv("ZHDB_NO_FASTLIKE") != null) return null;
         if (stmt != .select) return null;
         const sel = stmt.select;
@@ -1895,9 +1949,21 @@ pub const Source = struct {
         if (!s.subset_mode) if (s.top_cache) |tc| {
             if (tc.getCount(ckey)) |cnt| return cnt;
         };
+        // Streaming a column larger than the cache should not crowd out the
+        // working set or allocate a fresh decoded buffer per row group.
+        var raw_bytes: usize = 0;
+        for (s.groups) |g| raw_bytes += g.blocks[cidx].raw;
+        const global = try s.globalDict(cidx, a);
+        const matched = try a.alloc(bool, if (global) |d| d.offsets.len - 1 else 0);
+        if (global) |d| for (matched, 0..) |*m, id| {
+            m.* = fastLike(d.value(id), pat);
+        };
         const Ctx = struct {
             s: Source,
             ci: usize,
+            cacheable: bool,
+            global: ?GlobalDict,
+            matched: []const bool,
             pat: []const u8,
             next: *std.atomic.Value(usize),
             total: *std.atomic.Value(u64),
@@ -1905,20 +1971,43 @@ pub const Source = struct {
             fn one(self: *@This(), g: Group, scratch: *std.ArrayList(u8)) !u64 {
                 const pa = std.heap.page_allocator;
                 const decode_start = Profile.start(self.s.prof);
-                const page = try Page.open(g, self.ci, .str, pa, scratch);
-                Profile.end(self.s.prof, .decode, decode_start);
+                if (self.global) |d| {
+                    const page = try Page.lengths(g, self.ci, pa, scratch);
+                    Profile.end(self.s.prof, .decode, decode_start);
+                    const map = try d.local(g.id, page.ndv);
+                    const flags = try pa.alloc(bool, page.ndv);
+                    defer pa.free(flags);
+                    for (flags, 0..) |*m, id| {
+                        const global_id = GlobalDict.at(map, id);
+                        if (global_id >= self.matched.len) return error.BadSnapshot;
+                        m.* = self.matched[global_id];
+                    }
+                    var total: u64 = 0;
+                    for (0..g.rows) |row| total += @intFromBool(flags[try page.id(row)]);
+                    return total;
+                }
+                var views = ViewSet{ .pa = pa, .prof = self.s.prof, .cache = self.s.block_cache };
+                defer views.deinit();
+                const v = if (self.cacheable) try views.add(g, self.ci, null) else blk: {
+                    const view = try readStrView(g, self.ci, scratch, pa);
+                    Profile.end(self.s.prof, .decode, decode_start);
+                    break :blk view;
+                };
                 const filter_start = Profile.start(self.s.prof);
                 defer Profile.end(self.s.prof, .filter, filter_start);
-                const matches = try pa.alloc(bool, page.ndv);
+                const matches = try pa.alloc(bool, v.n);
                 defer pa.free(matches);
                 const lit = containsPattern(self.pat);
-                for (matches, 0..) |*m, i| {
-                    const text = try page.string(i);
+                for (matches, 0..) |*m, id| {
+                    const text = v.str(id);
                     m.* = if (lit) |needle| containsBytes(text, needle) else fastLike(text, self.pat);
                 }
                 var hit: u64 = 0;
                 for (0..g.rows) |row| {
-                    if (page.valid(row) and matches[try page.id(row)]) hit += 1;
+                    if (!v.valid(row)) continue;
+                    const id = v.code(row);
+                    if (id >= v.n) return error.BadSnapshot;
+                    if (matches[id]) hit += 1;
                 }
                 return hit;
             }
@@ -1940,7 +2029,7 @@ pub const Source = struct {
         var next = std.atomic.Value(usize).init(0);
         var total = std.atomic.Value(u64).init(0);
         var failed = std.atomic.Value(bool).init(false);
-        var ctx = Ctx{ .s = s, .ci = cidx, .pat = pat, .next = &next, .total = &total, .failed = &failed };
+        var ctx = Ctx{ .cacheable = if (s.block_cache) |bc| raw_bytes <= bc.capacity else false, .global = global, .matched = matched, .s = s, .ci = cidx, .pat = pat, .next = &next, .total = &total, .failed = &failed };
         const nt = pool.count(s.groups.len);
         pool.drain(nt, &ctx, Ctx.run);
         if (failed.load(.acquire)) return error.BadSnapshot;
@@ -2106,8 +2195,6 @@ pub const Source = struct {
             next: *std.atomic.Value(usize),
             err: *std.atomic.Value(u16),
             sbufs: [3]std.ArrayList(u8),
-            rbuf: std.ArrayList(u8) = .empty,
-            dbuf: std.ArrayList(u8) = .empty,
             selrows: std.ArrayList(u32) = .empty,
             keybuf: std.ArrayList(u8) = .empty,
             ibuf: std.ArrayList(u8) = .empty,
@@ -2126,8 +2213,6 @@ pub const Source = struct {
             fn run(w: *@This()) void {
                 defer {
                     for (&w.sbufs) |*b| b.deinit(pa);
-                    w.rbuf.deinit(pa);
-                    w.dbuf.deinit(pa);
                     w.selrows.deinit(pa);
                     w.keybuf.deinit(pa);
                     w.ibuf.deinit(pa);
@@ -2182,8 +2267,10 @@ pub const Source = struct {
                 var gviews: [3]Page = undefined;
                 for (w.spec.g_int, 0..) |ci, idx|
                     gviews[idx] = try readIntView(g, ci, &w.sbufs[idx], pa);
-                const rv = try readStrView(g, w.spec.case_ci, &w.rbuf, pa);
-                const dv = try readStrView(g, w.spec.other_ci, &w.dbuf, pa);
+                var views = ViewSet{ .pa = pa, .prof = null, .cache = w.s.block_cache };
+                defer views.deinit();
+                const rv = try views.add(g, w.spec.case_ci, w.selrows.items);
+                const dv = try views.add(g, w.spec.other_ci, w.selrows.items);
 
                 Profile.end(w.s.prof, .decode, decode_start);
                 const hash_start = Profile.start(w.s.prof);
@@ -3598,6 +3685,28 @@ pub const Source = struct {
                 pos += g.rows;
             }
         }
+        if (try s.globalDict(ci, a)) |d| {
+            const Expand = struct {
+                groups: []Group,
+                ci: usize,
+                dict: GlobalDict,
+                dest: []u32,
+                bases: []usize,
+                fn run(x: @This(), gi: usize) anyerror!void {
+                    var buf: std.ArrayList(u8) = .empty;
+                    defer buf.deinit(pa);
+                    const g = x.groups[gi];
+                    const page = try Page.lengths(g, x.ci, pa, &buf);
+                    const map = try x.dict.local(gi, page.ndv);
+                    for (0..page.ndv) |k| if (GlobalDict.at(map, k) >= x.dict.offsets.len - 1) return error.BadSnapshot;
+                    for (x.dest[x.bases[gi]..][0..g.rows], 0..) |*id, row| id.* = GlobalDict.at(map, try page.id(row));
+                }
+            };
+            try c.Table.parallelFor(s.rows, s.groups.len, Expand{ .groups = s.groups, .ci = ci, .dict = d, .dest = ids, .bases = starts }, Expand.run);
+            t.data[i].strs.offsets = d.offsets;
+            t.data[i].strs.bytes = d.bytes;
+            return;
+        }
         const NSH: usize = 128;
         const shards = try pa.alloc(StrShard, NSH);
         for (shards) |*sh| sh.* = .{};
@@ -4170,7 +4279,9 @@ const Plan = struct {
                             if (kept == 0) return;
                             continue;
                         }
-                        const view = try readStrView(g, pred.ci, &scratch, w.gpa);
+                        var views = ViewSet{ .pa = w.gpa, .prof = null, .cache = null };
+                        defer views.deinit();
+                        const view = try views.add(g, pred.ci, selected);
                         Profile.end(w.prof, .decode, t0);
                         const t = Profile.start(w.prof);
                         selected = try filterStrings(selected, view, lit, w.gpa);
