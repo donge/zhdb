@@ -3604,12 +3604,36 @@ fn runPartitions(jobs: anytype) void {
     pool.drain(pool.count(jobs.len), &batch, Batch.run);
 }
 
+const AggregateRank = struct { si: usize, k: usize, desc: bool };
+
+fn rankedAggregate(t: *Table, sel: *sql.Select, specs: []const AggSpec) ?AggregateRank {
+    if (sel.distinct or sel.with_ties or sel.having != null or sel.order_by.len != 1 or sel.limit == null) return null;
+    const item = sel.order_by[0];
+    var expr = item.expr;
+    if (expr.* == .column) {
+        const name = expr.column;
+        for (sel.items) |it| {
+            if (it.alias) |alias| {
+                if (std.ascii.eqlIgnoreCase(alias, name)) {
+                    expr = it.expr;
+                    break;
+                }
+            }
+        }
+    }
+    const si = findSpecIndex(specs, t, expr) orelse return null;
+    const k = exprUsize(t, sel.limit.?) +| (if (sel.offset) |o| exprUsize(t, o) else 0);
+    if (k == 0 or k > 512) return null;
+    return .{ .si = si, .k = k, .desc = item.desc };
+}
+
 fn groupedDistinctFast(
     t: *Table,
     alloc: std.mem.Allocator,
     group_cols: []const u32,
     specs: []const AggSpec,
     selection: Sel,
+    sel: *sql.Select,
 ) !?ShardedGroups {
     if (group_cols.len == 0 or group_cols.len > 2) return null;
     var src: [2]GidSrc = undefined;
@@ -3645,7 +3669,9 @@ fn groupedDistinctFast(
     if (n < 65_536) return null;
     if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] gdf groups={d} ng={d} n={d}\n", .{ group_cols.len, ng, n });
     const nspec = specs.len;
-    const per = ng * nspec;
+    const rank = if (nspec == 1) rankedAggregate(t, sel, specs) else null;
+    const top = if (rank) |r| (if (r.desc) r.k else 0) else 0;
+    const per = if (top != 0) 0 else ng * nspec;
     var need_sums = false;
     for (specs) |sp| {
         if (sp.kind == .sum or sp.kind == .avg) need_sums = true;
@@ -3654,7 +3680,7 @@ fn groupedDistinctFast(
     // threads zeroes 385 MB and then has to merge T samples per group. Cap the
     // worker count so that buffer stays small; pass 1 is a simple count and
     // loses little from fewer threads.
-    const per_bytes: usize = per * 4 + (if (need_sums) per * 16 else 0);
+    const per_bytes: usize = @max(ng, per) * 4 + (if (need_sums) per * 16 else 0);
     var T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
     while (T > 1 and T * per_bytes > (192 << 20)) T /= 2;
     const cnts = try alloc.alloc(u32, T * per);
@@ -3720,6 +3746,7 @@ fn groupedDistinctFast(
                 const gid: usize = if (a.two) @as(usize, a.src0.at(ri)) * a.ng1 + a.src1.at(ri) else a.src0.at(ri);
                 if (@atomicLoad(u32, &a.rep[gid], .monotonic) == std.math.maxInt(u32))
                     @atomicStore(u32, &a.rep[gid], @intCast(ri), .monotonic);
+                if (a.cnts.len == 0) continue;
                 const base = gid * a.specs.len;
                 for (a.specs, 0..) |sp, si| {
                     switch (sp.kind) {
@@ -3801,7 +3828,7 @@ fn groupedDistinctFast(
         }
         runPartitions(sw[0..T]);
     }
-    const dcnts = try alloc.alloc(u64, T * ng);
+    const dcnts = try alloc.alloc(u32, T * ng);
     defer alloc.free(dcnts);
     @memset(dcnts, 0);
     const D = struct {
@@ -3812,7 +3839,7 @@ fn groupedDistinctFast(
         two: bool,
         ng1: usize,
         rows: []const u32,
-        out: []u64,
+        out: []u32,
         alloc: std.mem.Allocator,
         ids: ?[]const u32 = null,
         failed: bool = false,
@@ -3967,6 +3994,32 @@ fn groupedDistinctFast(
         for (ws) |worker| if (worker.failed) return error.OutOfMemory;
     }
 
+    // Each row belongs to one partition. Rank only after all workers
+    // have contributed their distinct pairs for the group.
+    if (top != 0) {
+        const Winner = struct { first: u32, count: i64 };
+        var best: [512]Winner = undefined;
+        var used: usize = 0;
+        for (rep, 0..) |row, g| {
+            if (row == std.math.maxInt(u32)) continue;
+            var count: i64 = 0;
+            for (0..T) |ti| count += dcnts[ti * ng + g];
+            if (used == top and count <= best[top - 1].count) continue;
+            var pos = @min(used, top - 1);
+            while (pos > 0 and best[pos - 1].count < count) : (pos -= 1)
+                best[pos] = best[pos - 1];
+            best[pos] = .{ .first = row, .count = count };
+            used = @min(used + 1, top);
+        }
+        const groups = try alloc.alloc(Group, used);
+        errdefer alloc.free(groups);
+        const accs = try alloc.alloc(Acc, used);
+        for (best[0..used], 0..) |win, i| {
+            groups[i] = .{ .first = win.first, .acc_off = i };
+            accs[i] = .{ .n = win.count };
+        }
+        return .{ .groups = groups, .accs = accs };
+    }
     var present: usize = 0;
     for (0..ng) |g| {
         var any = false;
@@ -5380,35 +5433,10 @@ fn fastGroupAgg(
         runPartitions(ow[0..T]);
     }
     PhMark.mark(ph_on, &ph_last, "order");
-    var keep_si: ?usize = null;
-    var keep_desc = false;
-    var keep_k: usize = 0;
-    if (!sel_q.with_ties and sel_q.having == null and sel_q.order_by.len == 1 and sel_q.limit != null) {
-        const item = sel_q.order_by[0];
-        var oe = item.expr;
-        if (oe.* == .column) {
-            const name = oe.column;
-            for (sel_q.items) |it| {
-                if (it.alias) |al| {
-                    if (std.ascii.eqlIgnoreCase(al, name)) {
-                        oe = it.expr;
-                        break;
-                    }
-                }
-            }
-        }
-        if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [orderby] tag={s} call={s} star={} args={d} kind0={s} col0={d}\n", .{ @tagName(oe.*), if (oe.* == .call) oe.call.name else "-", if (oe.* == .call) oe.call.star else false, if (oe.* == .call) oe.call.args.len else 0, if (specs.len > 0) @tagName(specs[0].kind) else "-", if (specs.len > 0) specs[0].col else -9 });
-        if (findSpecIndex(specs, t, oe)) |si| {
-            const lim = exprUsize(t, sel_q.limit.?);
-            const off = if (sel_q.offset) |o| exprUsize(t, o) else 0;
-            keep_k = lim + off;
-
-            if (keep_k > 0 and keep_k <= 512) {
-                keep_si = si;
-                keep_desc = item.desc;
-            }
-        }
-    }
+    const rank = rankedAggregate(t, sel_q, specs);
+    const keep_si: ?usize = if (rank) |r| r.si else null;
+    const keep_desc = if (rank) |r| r.desc else false;
+    const keep_k = if (rank) |r| r.k else 0;
     // A partition can discard losers before publishing its accumulators.
     const local_k = if (keep_si != null and keep_desc and nmm == 0 and
         (specs[keep_si.?].kind == .count_all or specs[keep_si.?].kind == .count)) keep_k else 0;
@@ -5866,7 +5894,8 @@ fn memLog(label: []const u8) void {
     std.debug.print("  [memx] {s} hwm={d} MB\n", .{ label, rssMb() });
 }
 
-fn aggregate(t: *Table, alloc: std.mem.Allocator, sel: *sql.Select, specs: []const AggSpec, selection: Sel, full_scan: bool, s: *Scratch) !?QueryResult {
+fn aggregate(t: *Table, alloc: std.mem.Allocator, query: *sql.Select, specs: []const AggSpec, selection: Sel, full_scan: bool, s: *Scratch) !?QueryResult {
+    var sel = query;
     memLog("agg-entry");
 if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [aggregate-entry] gb={d} nspec={d} nsel={d}\n", .{ sel.group_by.len, specs.len, selection.len() }); s.reset(); profReset();
 if (sel.group_by.len > 0) { var replaced = false; var cur: *Table = t; const gb = try alloc.alloc(*sql.Expr, sel.group_by.len); const items = try alloc.alloc(sql.SelectItem, sel.items.len);
@@ -5966,7 +5995,14 @@ const cnt: ?i64 = switch (t.data[ci]) { .ints, .ints8, .ints16, .ints32 => if (t
 .strs => if (t.enc[ci]) |e| try countDistinctDense(alloc, e.ids, selection, e.first.len) else try countDistinctStr(t, alloc, ci, selection), else => null, }; prof("agg:scalar-distinct");
 if (cnt) |c| { const vals = try alloc.alloc(Value, 1); vals[0] = .{ .int = c }; const r = try emitScalar(t, alloc, sel, specs, vals); prof("agg:emit"); return r; } } if (group_cols.items.len == 0 and selection.len() >= 100_000) {
 var parallel_ok = true; for (specs) |sp| if (sp.kind == .count_distinct) { parallel_ok = false; }; if (parallel_ok) { var pre: ?[]?i64 = null; defer if (pre) |p| alloc.free(p); if (full_scan and jit.supported and std.c.getenv("ZHDB_NO_JIT") == null and !disable_jit) pre = try jitPrecompute(t, alloc, specs);
-const vals = try scalarAggParallel(t, alloc, specs, selection, pre); return try emitScalar(t, alloc, sel, specs, vals); } } var sharded: ?ShardedGroups = null; defer if (sharded) |*sh| sh.deinit(alloc);
+const vals = try scalarAggParallel(t, alloc, specs, selection, pre); return try emitScalar(t, alloc, sel, specs, vals); } } // A fixed-size heap would discard peers before the final sort.
+    var unbounded: sql.Select = undefined;
+    if (query.with_ties) {
+        unbounded = query.*;
+        unbounded.limit = null;
+        sel = &unbounded;
+    }
+    var sharded: ?ShardedGroups = null; defer if (sharded) |*sh| sh.deinit(alloc);
 if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] jit gate: full_scan={} list={} sel_n={d} gcols={d} supported={} sharded={}\n", .{ full_scan, selection.list != null, selection.len(), group_cols.items.len, jit.supported, sharded != null });
 if (sharded == null and group_cols.items.len >= 1 and sel.order_by.len == 0 and sel.having == null and sel.limit != null and selection.len() >= 65_536) { const k0 = exprUsize(t, sel.limit.?) + (if (sel.offset) |o| exprUsize(t, o) else 0);
 if (try earlyPickGroups(alloc, group_keys.items, specs, selection, k0)) |sg| { sharded = sg; } } if (sharded == null and sel.having == null and sel.order_by.len == 1 and sel.limit != null and group_cols.items.len == 1 and group_cols.items[0] != no_col and selection.len() >= 1_000_000 and std.c.getenv("ZHDB_NO_DENSECOUNT") == null) {
@@ -6006,7 +6042,7 @@ if (try earlyPickGroups(alloc, group_keys.items, specs, selection, k0)) |sg| { s
     if (sharded == null and group_cols.items.len == 1 and group_cols.items[0] != no_col and selection.len() >= 16_384) {
 if (try denseGroupAgg(t, alloc, group_cols.items[0], specs, selection, s)) |sg| { sharded = sg; }
 }  if (sharded == null and std.c.getenv("ZHDB_NO_FASTAGG") == null and (full_scan or selection.list != null) and group_cols.items.len >= 1 and group_cols.items.len <= 8 and selection.len() >= 65_536 and specs.len > 0) { if (try fastGroupAgg(t, alloc, group_keys.items, group_cols.items, specs, selection, sel, s)) |sg| { sharded = sg; } }var has_distinct_spec = false; for (specs) |sp| { if (sp.kind == .count_distinct) has_distinct_spec = true;
-} if (sharded == null and has_distinct_spec and std.c.getenv("ZHDB_NO_GDF") == null and !has_expr_key and group_cols.items.len >= 1 and group_cols.items.len <= 2 and selection.len() >= 65_536) { if (try groupedDistinctFast(t, alloc, group_cols.items, specs, selection)) |sg| { sharded = sg; } } if (sharded == null and !has_distinct_spec and group_cols.items.len == 1 and group_cols.items[0] < t.enc.len and t.enc[group_cols.items[0]] != null and t.enc[group_cols.items[0]].?.first.len > 0 and selection.len() >= 200_000)
+} if (sharded == null and has_distinct_spec and std.c.getenv("ZHDB_NO_GDF") == null and !has_expr_key and group_cols.items.len >= 1 and group_cols.items.len <= 2 and selection.len() >= 65_536) { if (try groupedDistinctFast(t, alloc, group_cols.items, specs, selection, sel)) |sg| { sharded = sg; } } if (sharded == null and !has_distinct_spec and group_cols.items.len == 1 and group_cols.items[0] < t.enc.len and t.enc[group_cols.items[0]] != null and t.enc[group_cols.items[0]].?.first.len > 0 and selection.len() >= 200_000)
 { sharded = try denseShardedAggregate(t, alloc, specs, group_cols.items[0], selection); } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and
 selection.len() >= 65_536 and specs.len > 0 and std.c.getenv("ZHDB_NO_SORTD") == null) { if (try sortedGroupedDistinct(t, alloc, group_cols.items, specs, selection, s)) |sg| { sharded = sg;
 } } if (sharded == null and group_cols.items.len >= 1 and group_cols.items.len <= 2 and !has_expr_key and selection.len() >= 16_384 and specs.len > 0) { if (try groupedDistinctAgg(t, alloc, group_cols.items, specs, selection, s)) |sg| {
@@ -6039,7 +6075,11 @@ if (hlen < k) { var i = hlen; hlen += 1; while (i > 0) { const parent = (i - 1) 
 if (!cmp.worse(heap[c].key, item_k.key)) break; heap[i] = heap[c]; i = c; } heap[i] = item_k; } } if (ok) { const pl = try alloc.alloc(u32, hlen); for (heap[0..hlen], 0..) |it, idx| pl[idx] = it.gi; picked = pl;
 } } } } { const total = if (picked) |pl| pl.len else groups_slice.len; var sel_i: usize = 0; while (sel_i < total) : (sel_i += 1) { const gi: usize = if (picked) |pl| pl[sel_i] else sel_i;
 const g = &groups_slice[gi]; const vals = try alloc.alloc(Value, specs.len); const gaccs = accsFor(groups_slice, accs_slice, specs.len, gi); for (specs, 0..) |spec, si| vals[si] = finalize(&gaccs[si], spec);
-if (sel.having) |h| { if (!havingOk(t, sel, h, g.first, specs, vals)) continue; } try out_groups.append(alloc, .{ .g = @intCast(gi), .vals = vals }); } } var sorted_fast = false; if (sel.order_by.len == 1) {
+if (sel.having) |h| { if (!havingOk(t, sel, h, g.first, specs, vals)) continue; } try out_groups.append(alloc, .{ .g = @intCast(gi), .vals = vals }); } } const start = @min(out_groups.items.len, if (sel.offset) |o| exprUsize(t, o) else 0);
+    var end = out_groups.items.len;
+    if (query.limit) |l| end = @min(end, start +| exprUsize(t, l));
+    var sorted_fast = false;
+    if (!sel.with_ties and sel.order_by.len == 1) {
 const item = sel.order_by[0]; if (findSpecIndex(specs, t, item.expr)) |si| { const KCtx = struct { si: usize, desc: bool, fn less(c: @This(), a: Out, b: Out) bool { const ord = Value.order(a.vals[c.si], b.vals[c.si]);
 if (ord == .eq) return false; return if (c.desc) ord == .gt else ord == .lt; } }; std.mem.sort(Out, out_groups.items, KCtx{ .si = si, .desc = item.desc }, KCtx.less); sorted_fast = true;
 } } if (sel.order_by.len > 0 and !sorted_fast) { const Ctx = struct { t: *Table, sel: *sql.Select, specs: []const AggSpec, groups: []Group, outs: []Out, }; var ctx = Ctx{ .t = t, .sel = sel, .specs = specs, .groups = groups_slice, .outs = out_groups.items };
@@ -6048,8 +6088,12 @@ const Cmp = struct { fn less(c: *Ctx, a: Out, b: Out) bool { for (c.sel.order_by
 const less_ = ord == .lt; return if (item.desc) !less_ else less_; } return false; } fn aggOrderValue(c: *Ctx, e: *sql.Expr, o: Out) Value { if (findSpecIndex(c.specs, c.t, e)) |si| return o.vals[si];
 switch (e.*) { .column => |name| { for (c.sel.items, 0..) |it, oi| { if (it.alias) |al| { if (std.ascii.eqlIgnoreCase(al, name)) return itemValue(c, it.expr, o, oi); } } if (c.t.find(name)) |ci| return cellValue(c.t, ci, c.groups[o.g].first);
 return .null; }, else => return toValue(evalScalar(c.t, e, c.groups[o.g].first)), } } fn itemValue(c: *Ctx, e: *sql.Expr, o: Out, oi: usize) Value { _ = oi; if (e.* == .call) { if (findSpecIndex(c.specs, c.t, e)) |si| return o.vals[si];
-return toValue(evalScalar(c.t, e, c.groups[o.g].first)); } return toValue(evalScalar(c.t, e, c.groups[o.g].first)); } }; std.mem.sort(Out, out_groups.items, &ctx, Cmp.less); } var start: usize = if (sel.offset) |o| exprUsize(t, o) else 0;
-var end: usize = out_groups.items.len; if (sel.limit) |l| { const lim = exprUsize(t, l); if (start + lim < end) end = start + lim; } if (start > end) start = end; var rows = std.ArrayList([]Value).empty; defer rows.deinit(alloc);
+return toValue(evalScalar(c.t, e, c.groups[o.g].first)); } return toValue(evalScalar(c.t, e, c.groups[o.g].first)); } }; std.mem.sort(Out, out_groups.items, &ctx, Cmp.less);
+    if (sel.with_ties and end > start) {
+        while (end < out_groups.items.len and !Cmp.less(&ctx, out_groups.items[end - 1], out_groups.items[end])) end += 1;
+    }
+}
+var rows = std.ArrayList([]Value).empty; defer rows.deinit(alloc);
 var cols = std.ArrayList([]const u8).empty; defer cols.deinit(alloc); for (out_groups.items[start..end]) |o| { var vals = std.ArrayList(Value).empty; for (sel.items) |it| { if (it.expr.* == .star) {
 for (t.cols, 0..) |c, ci| { _ = c; try vals.append(alloc, cellValue(t, ci, groups_slice[o.g].first)); } } else if (findSpecIndex(specs, t, it.expr)) |si| { try vals.append(alloc, o.vals[si]);
 } else { try vals.append(alloc, try evalOwned(t, alloc, it.expr, groups_slice[o.g].first)); } } try rows.append(alloc, try vals.toOwnedSlice(alloc)); } for (sel.items) |it| try cols.append(alloc, it.alias orelse exprLabel(it.expr));

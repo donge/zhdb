@@ -65,6 +65,8 @@ with TemporaryDirectory() as tmp:
             values = [v for x, y, v in pairs if x == a and y == b]
             expected.append(f'{a}\t{b}\t{len(set(values))}\t{len(values)}')
     assert run('bench', '--db=distinct.db', 'q') == expected * 3
+    Path('q').write_text("SELECT a, COUNT(DISTINCT v) AS c FROM hits GROUP BY a ORDER BY c DESC FETCH FIRST 1 ROW WITH TIES;")
+    assert sorted(run('bench', '--db=distinct.db', 'q')) == [f'{a}\t997' for a in range(7)]
     n = 131075
     table = pa.table(dict(id=range(n), label=['x'] * (n-3) + ['end', None, 'end'],
                           cost=pa.array([1] * (n-1) + [50000], pa.int32()),
@@ -259,6 +261,22 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     Path('q').write_text('SELECT x, y, count(*) AS c, sum(y) FROM hits GROUP BY x, y ORDER BY c DESC LIMIT 3 OFFSET 2;')
     assert run('bench', '--db=compact.db', 'q') == [
         f'{k}\t{k+1}\t{k}\t{k*(k+1)}' for k in (598,597,596)]
+    # The distinct counts per group are 1..600, irrespective of partitioning.
+    pq.write_table(pa.table(dict(x=nums, v=range(len(nums)))), 'rank.parquet')
+    run('copy', 'rank.parquet', 'rank.db')
+    sql = 'SELECT x, COUNT(DISTINCT v) AS c FROM hits GROUP BY x ORDER BY c DESC LIMIT 3 OFFSET 2;'
+    Path('q').write_text((sql + '\n') * 3)
+    assert run('bench', '--db=rank.db', 'q') == [f'{k}\t{k}' for k in (598,597,596)] * 3
+    Path('q').write_text(sql.replace('c DESC', 'c ASC'))
+    assert run('bench', '--db=rank.db', 'q') == [f'{k}\t{k}' for k in (3,4,5)]
+    Path('q').write_text(sql.replace('ORDER BY', 'HAVING COUNT(DISTINCT v) < 15 ORDER BY'))
+    assert run('bench', '--db=rank.db', 'q') == [f'{k}\t{k}' for k in (12,11,10)]
+    Path('q').write_text('SELECT v, x, COUNT(*) AS c, SUM(x) FROM hits GROUP BY v, x ORDER BY c DESC LIMIT 10;')
+    rows = run('bench', '--db=rank.db', 'q')
+    assert len(rows) == 10
+    for row in rows:
+        v, x, count, total = map(int, row.split('\t'))
+        assert count == 1 and total == x == nums[v]
     # More than 32 groups, enough unique keys to grow the 64 hash tables,
     # and winners that repeat after the first batch of views is released.
     keys = [f'k{i:06d}' for i in range(210000)]

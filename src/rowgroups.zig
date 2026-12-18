@@ -1805,6 +1805,7 @@ pub const Source = struct {
     pub fn execute(source: Source, a: Alloc, stmt: sql.Stmt) !?RowSet {
         if (stmt != .select or stmt.select.from == null or stmt.select.from.? != .table or
             !std.ascii.eqlIgnoreCase(stmt.select.from.?.table, source.table)) return null;
+        if (stmt.select.with_ties and stmt.select.group_by.len != 0) return null;
         var s = source;
         var metrics = Profile{};
         if (std.c.getenv("ZHDB_PROF") != null) s.prof = &metrics;
