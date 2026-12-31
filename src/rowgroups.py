@@ -72,10 +72,10 @@ def encode(a):
             # prefix sizes in lo and compressed code size in hi.
             # A Zstd skippable frame indexes the independently compressed
             # text pages. Older readers still see the same uncompressed bytes.
-            page_size = 1024 * 1024
+            page_size = 256 * 1024
             pages = [pa.compress(data.slice(i, min(page_size, len(data) - i)), codec="zstd")
                      for i in range(0, len(data), page_size)]
-            index = struct.pack(f"<II{len(pages)}I", 0x184D2A51, 4 * len(pages), *map(len, pages))
+            index = struct.pack(f"<II{len(pages)}I", 0x184D2A50, 4 * len(pages), *map(len, pages))
             frames = [pa.compress(prefix, codec="zstd"), index, *pages, pa.compress(codes, codec="zstd")]
             lo = (len(prefix) << 32) | len(frames[0])
             hi = len(frames[-1])

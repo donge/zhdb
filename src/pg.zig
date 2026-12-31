@@ -25,6 +25,8 @@ pub const Server = struct {
     scram: bool = false,
     cancel_map: std.AutoHashMap(u32, *Conn) = undefined,
     cancel_lock: SpinLock = .{},
+    scratch_lock: SpinLock = .{},
+    scratch: ?std.heap.ArenaAllocator = null,
     next_pid: std.atomic.Value(u32) = std.atomic.Value(u32).init(1000),
     mutex: std.Io.RwLock = .init,
     page_map: ?[]align(std.heap.page_size_min) u8 = null,
@@ -79,6 +81,13 @@ pub fn serve(server: *Server, io: std.Io, port: u16) !void {
     server.locks = lockmgr.LockMgr.init(std.heap.page_allocator, io);
     server.table_rw = std.StringHashMap(*std.Io.RwLock).init(std.heap.page_allocator);
     server.cancel_map = std.AutoHashMap(u32, *Conn).init(std.heap.page_allocator);
+    // Reserve one reusable row-index workspace. Pages are committed on use.
+    if (server.groups) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const rows = @min(source.rows, 1 << 27);
+        _ = arena.allocator().alloc(u64, rows) catch null;
+        server.scratch = arena;
+    }
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     std.debug.print("zhdb listening on 0.0.0.0:{d}\n", .{port});
@@ -169,13 +178,22 @@ fn handleConnection(server: *Server, io: std.Io, stream: std.Io.net.Stream) void
     engine_mod.lock_owner = cid;
     defer server.engine.releaseLocks();
     engine_mod.setPgFloatStyle(true);
-    const gpa = std.heap.page_allocator;
-    _ = gpa;
     defer stream.close(io);
     var out = Out{ .io = io, .stream = stream };
     out.init(io, stream);
     var conn = Conn{ .stream = stream, .io = io, .qarena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
-    defer conn.qarena.deinit();
+    defer {
+        // Retain at most one analytical workspace. No session owns it after handoff.
+        if (server.groups != null and conn.qarena.queryCapacity() <= 2 << 30) {
+            server.scratch_lock.lock();
+            if (server.scratch == null) {
+                server.scratch = conn.qarena;
+                conn.qarena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            }
+            server.scratch_lock.unlock();
+        }
+        conn.qarena.deinit();
+    }
     handleSession(server, io, std.heap.page_allocator, &conn, &out) catch |e| {
         std.debug.print("session ended: {s}\n", .{@errorName(e)});
     };
@@ -1315,6 +1333,12 @@ fn runSimpleQueryNoReady(server: *Server, io: std.Io, alloc: std.mem.Allocator, 
             try writeCommandComplete(writer, "SHOW");
             continue;
         }
+        if (server.groups != null and conn.qarena.queryCapacity() == 0) {
+            server.scratch_lock.lock();
+            if (server.scratch) |arena| conn.qarena = arena;
+            server.scratch = null;
+            server.scratch_lock.unlock();
+        }
         _ = conn.qarena.reset(.retain_capacity);
         const a = conn.qarena.allocator();
         if (sql.numericError(text)) |ne| {
@@ -1736,9 +1760,13 @@ fn sendDataRow(alloc: std.mem.Allocator, writer: *std.Io.Writer, row: []const Va
             try buf.appendSlice(alloc, bytes);
             continue;
         }
-        const need_free = v == .int or v == .uint or v == .float;
-        const s = if (v == .boolean) (if (v.boolean) "t" else "f") else engine_mod.formatValue(alloc, v) catch "";
-        defer if (need_free) alloc.free(s);
+        var digits: [40]u8 = undefined;
+        const s: []const u8 = switch (v) {
+            .boolean => |b| if (b) "t" else "f",
+            inline .int, .uint => |x| std.fmt.bufPrint(&digits, "{d}", .{x}) catch unreachable,
+            else => engine_mod.formatValue(alloc, v) catch "",
+        };
+        defer if (v == .float) alloc.free(s);
         try writeInt32(&buf, alloc, @intCast(s.len));
         try buf.appendSlice(alloc, s);
     }

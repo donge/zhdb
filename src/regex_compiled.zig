@@ -8,6 +8,7 @@ pub const Op = union(enum) {
     any,
     line_tail,
     until: u8,
+    capture_until: struct { slot: u8, ch: u8 },
     class: struct { neg: bool, bits: [32]u8 },
     save: u8,
     split: [2]u32,
@@ -17,7 +18,8 @@ pub const Op = union(enum) {
     match,
 };
 
-const Caps = [20]?usize;
+const absent = std.math.maxInt(usize);
+const Caps = [18]usize;
 
 pub const Regex = struct {
     ops: []Op,
@@ -30,9 +32,10 @@ pub const Regex = struct {
         if (c.err) return error.OutOfMemory;
         if (c.p.ncap > 9) return error.UnsupportedPattern;
         _ = c.emit(.match);
+        if (c.err) return error.OutOfMemory;
         const ops = try c.p.ops.toOwnedSlice(alloc);
         // [^d]+ followed by its delimiter has exactly one possible end.
-        // Keep capture saves and instruction indices intact.
+        // Keep interior instructions reachable from other branch targets.
         for (ops, 0..) |op, i| {
             if (op != .class or !op.class.neg or i + 2 >= ops.len) continue;
             if (ops[i + 1] != .split or ops[i + 1].split[0] != i or ops[i + 1].split[1] != i + 2) continue;
@@ -41,7 +44,13 @@ pub const Regex = struct {
             if (j == ops.len or ops[j] != .ch) continue;
             var bits: [32]u8 = @splat(0);
             addBit(&bits, ops[j].ch);
-            if (std.mem.eql(u8, &bits, &op.class.bits)) ops[i] = .{ .until = ops[j].ch };
+            if (!std.mem.eql(u8, &bits, &op.class.bits)) continue;
+            ops[i] = .{ .until = ops[j].ch };
+            if (i > 0 and j == i + 3 and ops[i - 1] == .save) {
+                const slot = ops[i - 1].save;
+                if (slot % 2 == 0 and ops[i + 2].save == slot + 1)
+                    ops[i - 1] = .{ .capture_until = .{ .slot = slot, .ch = ops[j].ch } };
+            }
         }
         return .{
             .ops = ops,
@@ -54,49 +63,34 @@ pub const Regex = struct {
         self.* = undefined;
     }
 
-    fn matchAt(self: *const Regex, text: []const u8, start: usize, caps: *Caps) ?usize {
-        var runner = Runner{ .prog = self.ops, .text = text, .caps = caps, .limit = 20_000 };
-        return runner.run(0, start);
-    }
-
-    fn find(self: *const Regex, text: []const u8, caps: *Caps, start: *usize, end: *usize) bool {
-        if (self.anchored_start) {
-            if (self.matchAt(text, 0, caps)) |e| {
-                start.* = 0;
-                end.* = e;
-                return true;
-            }
-            return false;
-        }
-        var pos: usize = 0;
-        while (pos <= text.len) : (pos += 1) {
-            var try_caps: Caps = @splat(null);
-            if (self.matchAt(text, pos, &try_caps)) |e| {
-                caps.* = try_caps;
-                start.* = pos;
-                end.* = e;
-                return true;
-            }
-        }
-        return false;
-    }
-
     /// Replace the first match of `self` in `text` and return a view of the
     /// result. When the replacement is a single capture group covering the
     /// whole match, the result borrows `text` without allocating. Returns null
     /// when there is no match (SQL callers keep the original source).
     pub fn replaceView(self: *const Regex, alloc: std.mem.Allocator, text: []const u8, replacement: []const u8) !?[]const u8 {
-        var caps: Caps = @splat(null);
+        return self.render(alloc, text, replacement, true);
+    }
+
+    /// Owned-string variant used by callers that need to free the result.
+    pub fn replace(self: *const Regex, alloc: std.mem.Allocator, text: []const u8, replacement: []const u8) !?[]u8 {
+        return self.render(alloc, text, replacement, false);
+    }
+
+    fn render(self: *const Regex, alloc: std.mem.Allocator, text: []const u8, replacement: []const u8, comptime borrow: bool) !?(if (borrow) []const u8 else []u8) {
+        var caps: Caps = @splat(absent);
         var start: usize = 0;
-        var end: usize = 0;
-        if (!self.find(text, &caps, &start, &end)) return null;
-        if (replacement.len == 2 and replacement[0] == '\\' and replacement[1] >= '1' and replacement[1] <= '9' and
+        const last = if (self.anchored_start) 0 else text.len;
+        const end = while (start <= last) : (start += 1) {
+            var runner = Runner{ .prog = self.ops, .text = text, .caps = &caps, .limit = 20_000 };
+            if (runner.run(0, start)) |e| break e;
+        } else return null;
+        if (borrow and replacement.len == 2 and replacement[0] == '\\' and replacement[1] >= '1' and replacement[1] <= '9' and
             start == 0 and end == text.len)
         {
             const g: usize = replacement[1] - '0';
             const cs = caps[(g - 1) * 2];
             const ce = caps[(g - 1) * 2 + 1];
-            if (cs != null and ce != null and ce.? >= cs.? and ce.? <= text.len) return text[cs.?..ce.?];
+            if (cs <= ce and ce <= text.len) return text[cs..ce];
             return "";
         }
         var out = std.ArrayList(u8).empty;
@@ -111,38 +105,8 @@ pub const Regex = struct {
                 if (g > 0 and g <= 9) {
                     const cs = caps[(g - 1) * 2];
                     const ce = caps[(g - 1) * 2 + 1];
-                    if (cs != null and ce != null and ce.? >= cs.? and ce.? <= text.len) {
-                        try out.appendSlice(alloc, text[cs.?..ce.?]);
-                    }
-                }
-                continue;
-            }
-            try out.append(alloc, ch);
-        }
-        try out.appendSlice(alloc, text[end..]);
-        return try out.toOwnedSlice(alloc);
-    }
-
-    /// Owned-string variant used by callers that need to free the result.
-    pub fn replace(self: *const Regex, alloc: std.mem.Allocator, text: []const u8, replacement: []const u8) !?[]u8 {
-        var caps: Caps = @splat(null);
-        var start: usize = 0;
-        var end: usize = 0;
-        if (!self.find(text, &caps, &start, &end)) return null;
-        var out = std.ArrayList(u8).empty;
-        defer out.deinit(alloc);
-        try out.appendSlice(alloc, text[0..start]);
-        var i: usize = 0;
-        while (i < replacement.len) : (i += 1) {
-            const ch = replacement[i];
-            if (ch == '\\' and i + 1 < replacement.len and replacement[i + 1] >= '0' and replacement[i + 1] <= '9') {
-                const g: usize = replacement[i + 1] - '0';
-                i += 1;
-                if (g > 0 and g <= 9) {
-                    const cs = caps[(g - 1) * 2];
-                    const ce = caps[(g - 1) * 2 + 1];
-                    if (cs != null and ce != null and ce.? >= cs.? and ce.? <= text.len) {
-                        try out.appendSlice(alloc, text[cs.?..ce.?]);
+                    if (cs <= ce and ce <= text.len) {
+                        try out.appendSlice(alloc, text[cs..ce]);
                     }
                 }
                 continue;
@@ -323,55 +287,37 @@ const Compiler = struct {
             self.parseAtom();
             const q = self.peek() orelse return;
             switch (q) {
-                '?' => {
-                    self.i += 1;
-                    const split_pc = self.emit(.{ .split = .{ 0, 0 } });
-                    const body_len = split_pc - atom_pc;
-                    const atom_ops = self.p.ops.items[atom_pc..split_pc];
-                    const tmp = self.alloc.alloc(Op, body_len) catch {
-                        self.err = true;
-                        return;
-                    };
-                    defer self.alloc.free(tmp);
-                    @memcpy(tmp, atom_ops);
-                    self.p.ops.shrinkRetainingCapacity(atom_pc);
-                    const sp = self.emit(.{ .split = .{ 0, 0 } });
-                    const body_start: u32 = @intCast(self.p.ops.items.len);
-                    for (tmp) |op| _ = self.emit(op);
-                    const after: u32 = @intCast(self.p.ops.items.len);
-                    self.p.ops.items[sp] = .{ .split = .{ body_start, after } };
-                },
-                '*' => {
+                '?', '*' => {
                     self.i += 1;
                     // A final .*$ can only succeed by consuming the entire
                     // remainder. No shorter match can satisfy the end anchor.
-                    if (self.p.ops.items.len == atom_pc + 1 and self.p.ops.items[atom_pc] == .any and
+                    if (q == '*' and self.p.ops.items.len == atom_pc + 1 and self.p.ops.items[atom_pc] == .any and
                         std.mem.eql(u8, self.pat[self.i..], "$"))
                     {
                         self.p.ops.items[atom_pc] = .line_tail;
                         self.i += 1;
                         return;
                     }
-                    const body_len = @as(u32, @intCast(self.p.ops.items.len)) - atom_pc;
-                    const tmp = self.alloc.alloc(Op, body_len) catch {
-                        self.err = true;
-                        return;
+                    // Inserting a split before the atom shifts all its internal
+                    // branch targets, including jumps to the end of the body.
+                    const end = self.emit(.match);
+                    if (self.err) return;
+                    const ops = self.p.ops.items;
+                    @memmove(ops[atom_pc + 1 ..], ops[atom_pc..end]);
+                    for (ops[atom_pc + 1 ..]) |*op| switch (op.*) {
+                        .split => |*targets| {
+                            targets[0] += 1;
+                            targets[1] += 1;
+                        },
+                        .jmp => |*target| target.* += 1,
+                        else => {},
                     };
-                    defer self.alloc.free(tmp);
-                    @memcpy(tmp, self.p.ops.items[atom_pc..]);
-                    self.p.ops.shrinkRetainingCapacity(atom_pc);
-                    const sp = self.emit(.{ .split = .{ 0, 0 } });
-                    const body_start: u32 = @intCast(self.p.ops.items.len);
-                    for (tmp) |op| _ = self.emit(op);
-                    _ = self.emit(.{ .jmp = sp });
-                    const after: u32 = @intCast(self.p.ops.items.len);
-                    self.p.ops.items[sp] = .{ .split = .{ body_start, after } };
+                    ops[atom_pc] = .{ .split = .{ atom_pc + 1, end + 1 + @as(u32, @intFromBool(q == '*')) } };
+                    if (q == '*') _ = self.emit(.{ .jmp = atom_pc });
                 },
                 '+' => {
                     self.i += 1;
-                    const sp = self.emit(.{ .split = .{ 0, 0 } });
-                    const after: u32 = @intCast(self.p.ops.items.len);
-                    self.p.ops.items[sp] = .{ .split = .{ atom_pc, after } };
+                    _ = self.emit(.{ .split = .{ atom_pc, @intCast(self.p.ops.items.len + 1) } });
                 },
                 else => {},
             }
@@ -400,6 +346,19 @@ const Runner = struct {
                     s += 1;
                     p += 1;
                 },
+                .capture_until => |c| {
+                    // Charge the skipped save, call, delimiter and scan against the step limit.
+                    self.steps += 2;
+                    const n = std.mem.indexOfScalar(u8, self.text[s..], c.ch) orelse return null;
+                    if (n == 0) return null;
+                    self.steps += 2;
+                    const end = self.run(p + 5, s + n + 1) orelse return null;
+                    if (self.caps[c.slot] == absent) {
+                        self.caps[c.slot] = s;
+                        self.caps[c.slot + 1] = s + n;
+                    }
+                    return end;
+                },
                 .until => |ch| {
                     const n = std.mem.indexOfScalar(u8, self.text[s..], ch) orelse return null;
                     if (n == 0) return null;
@@ -424,14 +383,17 @@ const Runner = struct {
                     p += 1;
                 },
                 .save => |slot| {
-                    const old = self.caps[slot];
-                    self.caps[slot] = s;
-                    if (self.run(p + 1, s)) |e| return e;
-                    self.caps[slot] = old;
-                    return null;
+                    // Only successful paths unwind here. The deepest save wins for repeated groups.
+                    const end = self.run(p + 1, s) orelse return null;
+                    if (self.caps[slot] == absent) self.caps[slot] = s;
+                    return end;
                 },
                 .split => |t| {
-                    if (self.run(t[0], s)) |e| return e;
+                    // A failed literal branch costs a call and one instruction.
+                    const first = self.prog[t[0]];
+                    if (first == .ch and (s >= self.text.len or self.text[s] != first.ch)) {
+                        self.steps += 2;
+                    } else if (self.run(t[0], s)) |e| return e;
                     p = t[1];
                 },
                 .jmp => |t| p = t,
@@ -485,4 +447,53 @@ test "delimiter scan preserves captures and requires a nonempty run" {
     try std.testing.expectEqualStrings("ab", (try re.replaceView(a, "ab:c:d", "\\1")).?);
     try std.testing.expect(try re.replaceView(a, ":c", "\\1") == null);
     try std.testing.expect(try re.replaceView(a, "abc", "\\1") == null);
+    var repeated = try Regex.compile(a, "^(?:([^:]+):)+end$");
+    defer repeated.deinit(a);
+    try std.testing.expectEqualStrings("bc", (try repeated.replaceView(a, "a:bc:end", "\\1")).?);
+}
+
+test "owned and borrowed replacements handle absent and ninth captures" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "^(a)?(b)(c)(d)(e)(f)(g)(h)(i)$");
+    defer re.deinit(a);
+    const owned = (try re.replace(a, "bcdefghi", "\\1-\\9")).?;
+    defer a.free(owned);
+    try std.testing.expectEqualStrings("-i", owned);
+    try std.testing.expectEqualStrings("i", (try re.replaceView(a, "abcdefghi", "\\9")).?);
+}
+
+test "nested repetition keeps internal branch targets" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "^(ab+c)?(d)$");
+    defer re.deinit(a);
+    try std.testing.expectEqualStrings("abbbc", (try re.replaceView(a, "abbbcd", "\\1")) orelse "");
+    try std.testing.expectEqualStrings("d", (try re.replaceView(a, "d", "\\2")) orelse "");
+    var repeated = try Regex.compile(a, "^(?:ab?c)*(d)$");
+    defer repeated.deinit(a);
+    try std.testing.expectEqualStrings("d", (try repeated.replaceView(a, "acabcd", "\\1")) orelse "");
+    var inner = try Regex.compile(a, "^(ab*c)?d$");
+    defer inner.deinit(a);
+    try std.testing.expectEqualStrings("abbc", (try inner.replaceView(a, "abbcd", "\\1")) orelse "");
+}
+
+test "failed starts discard captures and repeated groups keep the last match" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "(a)?([bc])+d");
+    defer re.deinit(a);
+    const out = (try re.replace(a, "abXbcd", "<\\1-\\2>")).?;
+    defer a.free(out);
+    try std.testing.expectEqualStrings("abX<-c>", out);
+}
+
+test "optional literal preserves fallback and charges failed branch" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "a?a");
+    defer re.deinit(a);
+    var caps: Caps = @splat(absent);
+    var runner = Runner{ .prog = re.ops, .text = "a", .caps = &caps, .limit = 20 };
+    try std.testing.expectEqual(@as(?usize, 1), runner.run(0, 0));
+    runner.text = "b";
+    runner.steps = 0;
+    try std.testing.expect(runner.run(0, 0) == null);
+    try std.testing.expectEqual(@as(usize, 5), runner.steps);
 }
