@@ -3399,6 +3399,7 @@ pub const Source = struct {
         };
         const pa = std.heap.page_allocator;
         const domain = if (dist_ci) |ci| s.smallDomain(ci, true) else null;
+        var owners: [32]Merge = undefined;
         // A wide DISTINCT set can be dominated by its busiest string key.
         // Prefer parallel encoded sets earlier when only the key is filtered
         // and the cache can hold both decoded columns and their encodings.
@@ -3406,9 +3407,10 @@ pub const Source = struct {
             const cache = s.cache.?;
             cache.lock.lockUncancelable(cache.io);
             defer cache.lock.unlock(cache.io);
-            break :blk if (cache.remaining >= dict_bytes + 2 * (4 + 8) * s.rows) 16 else 4;
+            // Each key belongs to one of the merge partitions. Switch to
+            // parallel sets once the selected rows exceed one partition's share.
+            break :blk if (cache.remaining >= dict_bytes + 2 * (4 + 8) * s.rows) owners.len else 4;
         } else 4;
-        var owners: [32]Merge = undefined;
         for (&owners) |*owner| {
             owner.arena = std.heap.ArenaAllocator.init(pa);
             owner.a = owner.arena.allocator();
