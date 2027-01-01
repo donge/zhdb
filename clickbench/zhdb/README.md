@@ -43,6 +43,8 @@ Aggregates are computed during each execution. The fallback columnar
 engine is created and disposed per statement, so its local sums and
 group state do not persist across queries.
 
+Cached text can have an in-memory n-gram index. It helps skip blocks for substring predicates. Candidate strings still undergo the original predicate check.
+
 For independent checks, retain a separate copy of hits.parquet before
 loading. The loader removes its input on success. From a checkout of
 the pinned zhdb source, run the following with DuckDB 2.0.1 installed

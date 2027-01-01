@@ -18,6 +18,8 @@ zig build --release=fast
 
 在隔离的开发环境中运行 `./zig-out/bin/zhdb serve --port=5432` 可启动 PostgreSQL 协议服务。默认监听所有网络接口并信任连接。迁移应用前请先查看[兼容性限制](docs/pg-compatibility-gap-and-todo.md)。
 
+对包含子串的过滤，zhdb 可在缓存的文本上构建内存 n-gram 索引，跳过不可能匹配的数据块，再用原谓词检查候选字符串。
+
 ## ClickBench 实测
 
 在 AWS c8g.4xlarge 上，关闭结果缓存，扫描 99,997,497 行、105 列的数据集，**43 条查询热跑合计 1.948 秒**。全部查询与 DuckDB 核验一致，包含并列结果。

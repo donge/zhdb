@@ -985,6 +985,11 @@ SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 2;
     for i, row in zip(list(reversed(range(17))) * 3, got):
         key, avg, count, minimum = row.split('\t')
         assert (key, float(avg), count, minimum) == (f'key-{i:05d}', (41 + i) / 5, '25', f'{i:05d}/aa'), row
+    maximum = query.replace('MIN(tag)', 'MAX(tag)')
+    Path('q').write_text((query + '\n' + maximum + '\n') * 3)
+    expected_max = [r.rsplit('\t', 1)[0] + f'\t{i:05d}/zz'
+                    for i, r in zip(reversed(range(17)), got)]
+    assert run('bench', '--db=many.db', 'q') == (got[:17] + expected_max) * 3
     # Alternate a captured slice with an allocated replacement on warm pages.
     capture = query.replace("key-", "")
     Path('q').write_text((capture + '\n' + query + '\n') * 3)

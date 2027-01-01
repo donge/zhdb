@@ -507,6 +507,7 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
     }
     if (std.ascii.eqlIgnoreCase(name, "uuidv7")) {
         var shift_secs: f64 = 0;
+        const now_ms = nowMillis();
         if (args.len >= 1) {
             const it = try formatValue(alloc, args[0]);
             switch (parseIntervalSecs(it)) {
@@ -518,17 +519,36 @@ pub fn scalarFunc(alloc: std.mem.Allocator, name: []const u8, args: []Value) Eng
                     setDiag("invalid input syntax for type interval: \"{s}\"", .{it});
                     return error.InvalidTime;
                 },
-                .secs => |s| shift_secs = s,
+                .secs => |seconds| {
+                    shift_secs = seconds;
+                    var fields = std.mem.tokenizeAny(u8, it, " \t");
+                    _ = fields.next();
+                    if (fields.next()) |unit| {
+                        const years = std.ascii.startsWithIgnoreCase(unit, "year");
+                        if (years or std.ascii.startsWithIgnoreCase(unit, "month")) {
+                            const months = seconds / 2629800;
+                            if (@abs(months) < 120000 and fields.next() == null) {
+                                const whole: i64 = @intFromFloat(months);
+                                const day = @divFloor(now_ms, 86400000);
+                                const date = civilFromDays(day);
+                                const target = date.y * 12 + date.m - 1 + whole;
+                                const year = @divFloor(target, 12);
+                                const month: u32 = @intCast(@mod(target, 12) + 1);
+                                const first = daysFromCivil(year, month, 1);
+                                const next = daysFromCivil(@divFloor(target + 1, 12), @intCast(@mod(target + 1, 12) + 1), 1);
+                                shift_secs = @as(f64, @floatFromInt((first + @min(@as(i64, date.d), next - first) - 1 - day) * 86400)) + (months - @as(f64, @floatFromInt(whole))) * 2592000;
+                            }
+                        }
+                    }
+                },
             }
         }
-        const now_ms = nowMillis();
-        const shift_ms: i128 = @intFromFloat(@round(shift_secs * 1000.0));
-        const ms: i128 = @as(i128, now_ms) + shift_ms;
-        if (ms < 0 or ms > 0xFFFFFFFFFFFF) {
+        const ms = @as(f64, @floatFromInt(now_ms)) + @round(shift_secs * 1000.0);
+        if (!(ms >= 0 and ms <= 0xFFFFFFFFFFFF)) {
             setDiag("timestamp out of range for UUID version 7\nDETAIL:  UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889.", .{});
             return error.UuidOutOfRange;
         }
-        const b = uuidFromMs(@intCast(ms)) orelse return error.UuidOutOfRange;
+        const b = uuidFromMs(@intFromFloat(ms)) orelse return error.UuidOutOfRange;
         return .{ .text = try formatUuid(alloc, b) };
     }
     if (std.ascii.eqlIgnoreCase(name, "uuid_extract_version") and args.len >= 1) {

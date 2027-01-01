@@ -889,6 +889,7 @@ fn parseTopStr(sel: *sql.Select) ?TopStrSpec {
 }
 
 const RegexSpec = struct {
+    max: bool,
     col: []const u8,
     pattern: []const u8,
     replacement: []const u8,
@@ -921,7 +922,9 @@ fn parseRegexAgg(sel: *sql.Select, a: Alloc) ?RegexSpec {
     const cnt_e = sel.items[2].expr;
     if (cnt_e.* != .call or !std.ascii.eqlIgnoreCase(cnt_e.call.name, "count") or !(cnt_e.call.star or cnt_e.call.args.len == 0) or cnt_e.call.distinct) return null;
     const min_e = sel.items[3].expr;
-    if (min_e.* != .call or !std.ascii.eqlIgnoreCase(min_e.call.name, "min") or min_e.call.args.len != 1) return null;
+    if (min_e.* != .call or min_e.call.args.len != 1) return null;
+    const max = std.ascii.eqlIgnoreCase(min_e.call.name, "max");
+    if (!max and !std.ascii.eqlIgnoreCase(min_e.call.name, "min")) return null;
     const mcol = colName(min_e.call.args[0]) orelse return null;
     if (!std.ascii.eqlIgnoreCase(mcol, col)) return null;
 
@@ -947,11 +950,11 @@ fn parseRegexAgg(sel: *sql.Select, a: Alloc) ?RegexSpec {
     names[0] = item0.alias.?;
     names[1] = avg_name;
     names[2] = sel.items[2].alias orelse "count";
-    names[3] = sel.items[3].alias orelse "min";
-    return .{ .col = col, .pattern = args[1].string, .replacement = args[2].string, .having_min = having_min, .limit = @intCast(lim), .names = names };
+    names[3] = sel.items[3].alias orelse if (max) "max" else "min";
+    return .{ .max = max, .col = col, .pattern = args[1].string, .replacement = args[2].string, .having_min = having_min, .limit = @intCast(lim), .names = names };
 }
 
-const RegexAcc = struct { count: u64 = 0, sum: u64 = 0, min: []const u8 = "" };
+const RegexAcc = struct { count: u64 = 0, sum: u64 = 0, extremum: []const u8 = "" };
 
 const CachedRowSet = struct { names: []const []const u8, rows: []const []db.Value };
 const TopCache = struct {
@@ -1510,7 +1513,7 @@ fn CountTop(comptime T: type) type {
 
 const CountPair = struct { code: u32, count: u32, hash: u32 };
 const RegexPair = struct { key: []const u8, acc: RegexAcc = .{}, hash: StringHash };
-const RegexTransform = struct { re: *const regex_compiled.Regex, replacement: []const u8 };
+const RegexTransform = struct { order: std.math.Order, re: *const regex_compiled.Regex, replacement: []const u8 };
 
 // Optional ZRG3 column dictionary. Materialize only for full scans;
 // filtered or nullable columns keep their original row-group layout.
@@ -2794,7 +2797,7 @@ pub const Source = struct {
                         const acc = &list.items[slot.* - 1].acc;
                         acc.count += cnt;
                         acc.sum += @as(u64, cnt) * text.len;
-                        if (acc.min.len == 0 or std.mem.lessThan(u8, text, acc.min)) acc.min = text;
+                        if (acc.extremum.len == 0 or std.mem.order(u8, text, acc.extremum) == tr.order) acc.extremum = text;
                     } else {
                         const h: u32 = @truncate(std.hash.Wyhash.hash(0, text));
                         try lane.lists[h >> 26].append(pa, .{ .code = @intCast(id), .count = cnt, .hash = h });
@@ -2825,8 +2828,8 @@ pub const Source = struct {
                         const acc = gop.value_ptr;
                         acc.count += pair.acc.count;
                         acc.sum += pair.acc.sum;
-                        const m = pair.acc.min;
-                        if (acc.min.len == 0 or std.mem.lessThan(u8, m, acc.min)) acc.min = if (lane.view.cached) m else try a.dupe(u8, m);
+                        const m = pair.acc.extremum;
+                        if (acc.extremum.len == 0 or std.mem.order(u8, m, acc.extremum) == b.transform.?.order) acc.extremum = if (lane.view.cached) m else try a.dupe(u8, m);
                     }
                 }
             }
@@ -3664,8 +3667,8 @@ pub const Source = struct {
         if (s.cols[ci].kind != .str) return null;
         var re = regex_compiled.Regex.compile(a, spec.pattern) catch return null;
         defer re.deinit(a);
-        const transform = RegexTransform{ .re = &re, .replacement = spec.replacement };
-        var hkey = mixKey(0x484f5354, @intCast(ci));
+        const transform = RegexTransform{ .order = if (spec.max) .gt else .lt, .re = &re, .replacement = spec.replacement };
+        var hkey = mixKey(0x484f5354 + @as(u64, @intFromBool(spec.max)), @intCast(ci));
         hkey = mixKeyBytes(hkey, spec.col);
         hkey = mixKeyBytes(hkey, spec.pattern);
         hkey = mixKeyBytes(hkey, spec.replacement);
@@ -3707,7 +3710,7 @@ pub const Source = struct {
             row[0] = .{ .text = try a.dupe(u8, o.key) };
             row[1] = .{ .float = @as(f64, @floatFromInt(o.acc.sum)) / @as(f64, @floatFromInt(o.acc.count)) };
             row[2] = .{ .int = @intCast(o.acc.count) };
-            row[3] = .{ .text = try a.dupe(u8, o.acc.min) };
+            row[3] = .{ .text = try a.dupe(u8, o.acc.extremum) };
             rows[i] = row;
         }
         const rs = RowSet{ .names = spec.names, .rows = rows };

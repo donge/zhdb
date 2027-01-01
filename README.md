@@ -18,6 +18,8 @@ zig build --release=fast
 
 For the PostgreSQL interface, run `./zig-out/bin/zhdb serve --port=5432` on an isolated development machine. The server listens on all interfaces and defaults to trust authentication. Check [compatibility limits](docs/pg-compatibility-gap-and-todo.md) before migrating an application.
 
+For substring filters, zhdb can build an in-memory n-gram index over cached text. It skips blocks that cannot contain the pattern and checks candidate strings against the original predicate.
+
 ## ClickBench
 
 **1.948 seconds** for 43 hot queries on 99,997,497 rows and 105 columns. Measured on AWS c8g.4xlarge with the result cache disabled. All 43 outputs matched DuckDB, including ties.
