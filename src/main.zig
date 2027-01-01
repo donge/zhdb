@@ -1164,6 +1164,35 @@ test "where like and limit" {
     try std.testing.expectEqual(@as(i64, 1), res.rows[0][0].int);
     try std.testing.expectEqual(@as(i64, 3), res.rows[1][0].int);
 }
+test "alter add column keeps columnar rows aligned" {
+    var engine = engine_mod.Engine.init(std.testing.allocator);
+    defer engine.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try runForTest(&engine, a, "create table ac(id bigint, note text)");
+    _ = try runForTest(&engine, a, "insert into ac values (1,'hello'),(2,'world')");
+    _ = try runForTest(&engine, a, "alter table ac add extra text");
+    _ = try runForTest(&engine, a, "alter table ac add extra text");
+    _ = try runForTest(&engine, a, "alter table ac add org varchar(100)");
+    const t = engine.find("ac").?;
+    try std.testing.expectEqual(@as(usize, 4), t.cols.len);
+    try std.testing.expectEqual(@as(usize, 4), t.placeholder.len);
+    // Existing rows keep their old width; trailing cells read as NULL.
+    for (t.rows.items) |row| try std.testing.expectEqual(@as(usize, 2), row.len);
+    const res = try runForTest(&engine, a, "select id, extra from ac order by id");
+    try std.testing.expectEqual(@as(usize, 2), res.rows.len);
+    try std.testing.expect(res.rows[0][1] == .null);
+    engine.beginTxn();
+    _ = try runForTest(&engine, a, "update ac set note = 'changed' where id = 1");
+    try engine.commitTxn(std.testing.io);
+    const res2 = try runForTest(&engine, a, "select id, note, extra from ac order by id");
+    try std.testing.expectEqual(@as(usize, 2), res2.rows.len);
+    try std.testing.expectEqualStrings("changed", res2.rows[0][1].text);
+    try std.testing.expect(res2.rows[0][2] == .null);
+    const cols = try runForTest(&engine, a, "select column_name from information_schema.columns where table_name = 'ac' order by ordinal_position");
+    try std.testing.expectEqual(@as(usize, 4), cols.rows.len);
+}
 fn parseSchemaDefs(a: std.mem.Allocator, line: []const u8) ![]engine_mod.ColumnDef {
     var list = std.ArrayList(engine_mod.ColumnDef).empty;
     var it = std.mem.splitScalar(u8, line, '\t');

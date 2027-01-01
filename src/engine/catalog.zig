@@ -2193,6 +2193,18 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
     return .{};
 }
 pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+    // PostgreSQL rejects a duplicate ADD COLUMN (unless IF NOT EXISTS is
+    // used). The row-store path below already skips existing columns; do the
+    // same before touching the columnar layout so repeated migrations cannot
+    // append duplicate columns and desynchronise rows from the schema.
+    if (self.find(a.table)) |rt0| {
+        if (findCol(rt0, a.col) != null) return .{};
+    }
+    if (self.findColumnar(a.table)) |ct0| {
+        for (ct0.cols) |c2| {
+            if (std.ascii.eqlIgnoreCase(c2.name, a.col)) return .{};
+        }
+    }
     self.schema_version += 1;
     try self.typedTableGuard(a.table, "cannot add column to typed table");
     // Columnar tables keep rows in the columnar store, so the row-store rebuild
@@ -2202,50 +2214,52 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
     if (!a.tree and self.findColumnar(a.table) != null) {
         const ct = self.findColumnar(a.table).?;
         const gpa = self.gpa;
+        const ca = ct.arena.allocator();
         const ncols = ct.cols.len;
-        const kind: columnar.Kind = blk: {
-            var lw: [64]u8 = undefined;
-            const l = std.ascii.lowerString(lw[0..@min(a.type_name.len, lw.len)], a.type_name[0..@min(a.type_name.len, lw.len)]);
-            if (std.mem.indexOf(u8, l, "char") != null or std.mem.indexOf(u8, l, "text") != null) break :blk .str;
-            if (std.mem.indexOf(u8, l, "float") != null or std.mem.indexOf(u8, l, "double") != null or std.mem.indexOf(u8, l, "real") != null or std.mem.indexOf(u8, l, "numeric") != null or std.mem.indexOf(u8, l, "decimal") != null) break :blk .float;
-            break :blk .int;
+        const col_ty = engine_mod.mapType(a.type_name);
+        const kind: columnar.Kind = switch (col_ty) {
+            .int, .boolean => .int,
+            .float => .float,
+            .text, .date, .timestamp => .str,
         };
-        const nm = try gpa.dupe(u8, a.col);
-        const cols = try gpa.alloc(columnar.Column, ncols + 1);
+        var tw: [64]u8 = undefined;
+        const low_type = std.ascii.lowerString(tw[0..@min(a.type_name.len, tw.len)], a.type_name[0..@min(a.type_name.len, tw.len)]);
+        const nm = try ca.dupe(u8, a.col);
+        const cols = try ca.alloc(columnar.Column, ncols + 1);
         @memcpy(cols[0..ncols], ct.cols);
-        cols[ncols] = .{ .name = nm, .kind = kind };
-        const data = try gpa.alloc(columnar.Data, ncols + 1);
+        cols[ncols] = .{ .name = nm, .kind = kind, .numeric = engine_mod.isNumericTypeName(low_type) };
+        const data = try ca.alloc(columnar.Data, ncols + 1);
         @memcpy(data[0..ncols], ct.data);
         switch (kind) {
             .float => {
-                const v = try gpa.alloc(f64, ct.nrows);
+                const v = try ca.alloc(f64, ct.nrows);
                 @memset(v, 0);
                 data[ncols] = .{ .floats = v };
             },
             .str => {
-                const offs = try gpa.alloc(u32, ct.nrows + 1);
+                const offs = try ca.alloc(u32, ct.nrows + 1);
                 @memset(offs, 0);
                 data[ncols] = .{ .strs = .{ .offsets = offs, .bytes = &.{} } };
             },
             else => {
-                const v = try gpa.alloc(i8, ct.nrows);
+                const v = try ca.alloc(i64, ct.nrows);
                 @memset(v, 0);
-                data[ncols] = .{ .ints8 = v };
+                data[ncols] = .{ .ints = v };
             },
         }
-        const enc = try gpa.alloc(?columnar.Encoding, ncols + 1);
+        const enc = try ca.alloc(?columnar.Encoding, ncols + 1);
         @memcpy(enc[0..ncols], ct.enc);
         enc[ncols] = null;
-        const nulls = try gpa.alloc(u8, @max((ct.nrows + 7) / 8, 1));
+        const nulls = try ca.alloc(u8, @max((ct.nrows + 7) / 8, 1));
         // Columnar convention (see putDeltaValue): a cleared bit means NULL.
         @memset(nulls, 0x00);
-        const valid = try gpa.alloc(?[]u8, ncols + 1);
+        const valid = try ca.alloc(?[]u8, ncols + 1);
         if (ct.valid.len >= ncols) @memcpy(valid[0..ncols], ct.valid[0..ncols]) else @memset(valid[0..ncols], null);
         valid[ncols] = nulls;
-        const stats = try gpa.alloc(?[]columnar.BlockStat, ncols + 1);
+        const stats = try ca.alloc(?[]columnar.BlockStat, ncols + 1);
         if (ct.stats.len >= ncols) @memcpy(stats[0..ncols], ct.stats[0..ncols]) else @memset(stats[0..ncols], null);
         stats[ncols] = null;
-        const kx = try gpa.alloc(?*columnar.KeyIndex, ncols + 1);
+        const kx = try ca.alloc(?*columnar.KeyIndex, ncols + 1);
         if (ct.keyidx.len >= ncols) @memcpy(kx[0..ncols], ct.keyidx[0..ncols]) else @memset(kx[0..ncols], null);
         kx[ncols] = null;
         ct.cols = cols;
@@ -2267,7 +2281,24 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
             const rn = rt.cols.len;
             const rc = try gpa.alloc(@TypeOf(rt.cols[0]), rn + 1);
             @memcpy(rc[0..rn], rt.cols);
-            rc[rn] = .{ .name = nm, .ty = switch (kind) { .float => .float, .str => .text, else => .int } };
+            rc[rn] = .{
+                .name = try gpa.dupe(u8, a.col),
+                .ty = col_ty,
+                .source = rt.name,
+                .table_name = rt.name,
+                .type_name = try gpa.dupe(u8, engine_mod.pgTypeNameOf(a.type_name)),
+                .decl_type = try gpa.dupe(u8, a.type_name),
+                .max_len = @intCast(engine_mod.typeCharLen(a.type_name) orelse 0),
+                .int_bits = engine_mod.intTypeBits(low_type),
+                .pad_char = engine_mod.isCharTypeName(low_type),
+                .is_numeric = engine_mod.isNumericTypeName(low_type),
+                .is_money = std.ascii.eqlIgnoreCase(low_type, "money"),
+                .is_uuid = std.ascii.eqlIgnoreCase(low_type, "uuid"),
+                .is_pg_lsn = std.ascii.eqlIgnoreCase(low_type, "pg_lsn"),
+                .is_time = engine_mod.isTimeTypeName(low_type) and !engine_mod.isTimetzTypeName(low_type),
+                .is_timetz = engine_mod.isTimetzTypeName(low_type),
+            };
+            gpa.free(rt.cols);
             rt.cols = rc;
             const rnrows = rt.rows.items.len;
             const rnull = try gpa.alloc(u8, @max((rnrows + 7) / 8, 1));
@@ -2275,8 +2306,30 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
             const rnulls = try gpa.alloc(?[]u8, rn + 1);
             if (rt.nulls.len >= rn) @memcpy(rnulls[0..rn], rt.nulls[0..rn]) else @memset(rnulls[0..rn], null);
             rnulls[rn] = rnull;
+            if (rt.nulls.len > 0) gpa.free(rt.nulls);
             rt.nulls = rnulls;
+            // Existing row-store rows intentionally keep their old width:
+            // missing trailing cells read as NULL through the new all-NULL
+            // bitmap and the row-access helpers. Only the shared placeholder
+            // row is extended so reclaimed slots still match cols.len.
+            const sentinel = engine_mod.defaultValue(col_ty);
+            const old_ph = rt.placeholder;
+            const new_ph = try gpa.alloc(Value, rn + 1);
+            const ncopy = @min(rn, old_ph.len);
+            @memcpy(new_ph[0..ncopy], old_ph[0..ncopy]);
+            var k = ncopy;
+            while (k < rn + 1) : (k += 1) new_ph[k] = sentinel;
+            if (old_ph.len > 0) {
+                if (rt.free_slots.items.len > 0) {
+                    for (rt.rows.items) |*rp| {
+                        if (rp.*.ptr == old_ph.ptr) rp.* = new_ph;
+                    }
+                }
+                gpa.free(old_ph);
+            }
+            rt.placeholder = new_ph;
         }
+        self.invalidateCatalogs();
         return .{};
     }
     if (self.find(a.table) != null and !self.isOwnerRole("table", a.table)) {
@@ -3116,11 +3169,19 @@ pub fn execAlterColumnType(self: *Engine, a: anytype) EngineError!Result {
             for (rt.cols) |*rc| {
                 if (std.ascii.eqlIgnoreCase(rc.name, a.col)) {
                     rc.ty = switch (kind) { .float => .float, .str => .text, else => .int };
+                    var tw2: [64]u8 = undefined;
+                    const low2 = std.ascii.lowerString(tw2[0..@min(a.type_name.len, tw2.len)], a.type_name[0..@min(a.type_name.len, tw2.len)]);
+                    if (rc.type_name.len > 0) self.gpa.free(rc.type_name);
                     rc.type_name = try self.gpa.dupe(u8, a.type_name);
+                    if (rc.decl_type.len > 0) self.gpa.free(rc.decl_type);
+                    rc.decl_type = try self.gpa.dupe(u8, a.type_name);
+                    rc.max_len = @intCast(engine_mod.typeCharLen(low2) orelse 0);
+                    rc.is_numeric = engine_mod.isNumericTypeName(low2);
                 }
             }
         }
         self.schema_version += 1;
+        self.invalidateCatalogs();
         return .{};
     }
     var tb: [256]u8 = undefined;

@@ -166,8 +166,12 @@ pub fn storedSentinel(ty: ColType) Value {
 
 pub fn materializeRow(alloc: std.mem.Allocator, t: *const Table, ri: usize) ![]Value {
     const row = try alloc.alloc(Value, t.cols.len);
-    @memcpy(row, t.rows.items[ri]);
-    var ci: usize = 0;
+    const src = t.rows.items[ri];
+    const ncopy = @min(src.len, t.cols.len);
+    @memcpy(row[0..ncopy], src[0..ncopy]);
+    var ci: usize = ncopy;
+    while (ci < t.cols.len) : (ci += 1) row[ci] = .null;
+    ci = 0;
     while (ci < t.cols.len) : (ci += 1) {
         if (tableIsNull(t, ci, ri)) {
             row[ci] = .null;
@@ -283,7 +287,9 @@ pub fn appendStoredRow(gpa: std.mem.Allocator, t: *Table, vals: []const Value) !
 pub fn cellValueFromRow(t: *Table, ci: usize, ri: usize) Value {
     if (tableIsNull(t, ci, ri)) return .null;
     if (ri < t.rows.items.len) {
-        const v = t.rows.items[ri][ci];
+        const row = t.rows.items[ri];
+        if (ci >= row.len) return .null;
+        const v = row[ci];
         if (v == .null) return .null;
         return v;
     }
