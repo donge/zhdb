@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zhdb · Analytical SQL in Zig</title>
+<meta name="description" content="An open-source, single-node analytical database with columnar storage and PostgreSQL wire support. Explore all 43 ClickBench timings and run your first query.">
+<link rel="icon" href="mark.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><a class="brand" href="./"><img src="mark.svg" width="34" height="34" alt="">zhdb</a><nav><a href="#bench" data-zh="性能">Benchmark</a><a href="#start" data-zh="快速开始">Quick start</a><button id="lang">中文</button><a href="https://github.com/donge/zhdb">GitHub ↗</a></nav></header>
+<main>
+<section class="hero">
+<div><small><i></i> <span data-zh="开源数据库　/　AGPL-3.0">OPEN SOURCE　/　AGPL-3.0</span></small>
+<h1 data-zh="用 Zig 构建的<br><em>分析型数据库</em>">Analytical SQL.<br><em>Built in Zig.</em></h1>
+<p data-zh="在单机上分析大规模数据。zhdb 使用列式存储，可通过命令行或熟悉的 PostgreSQL 客户端执行 SQL。">Explore large datasets on a single machine. Query columnar snapshots from the command line or your PostgreSQL client.</p>
+<div class="actions"><a class="cta" href="#start" data-zh="快速开始　↓">Get started　↓</a><a class="link" href="https://github.com/donge/zhdb/releases" data-zh="查看版本 ↗">Releases ↗</a></div>
+</div>
+<svg id="stack" viewBox="0 0 520 450" aria-hidden="true">
+<defs><pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".9" fill="#587361"/></pattern><linearGradient id="face" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#8bd498"/><stop offset="1" stop-color="#285348"/></linearGradient></defs>
+<rect width="520" height="450" fill="url(#dots)" opacity=".58"/>
+<g stroke="#769282" stroke-dasharray="4 6" fill="none"><path d="M66 80V320M452 80V320M259 202V434M259 22V224"/></g>
+<g id="plates" transform="translate(259 34)"></g>
+<g fill="#bed0c4" font-size="11" font-family="monospace" letter-spacing="1"><text x="369" y="35">01 / SCAN</text><text x="7" y="395">02 / FILTER</text><text x="367" y="414">03 / GROUP</text></g>
+<path d="M356 31h-22l-25 25M48 378v-31l58-34M355 410h-19l-43-33" stroke="#a3b8aa" fill="none"/>
+</svg>
+</section>
+<section id="bench">
+<small>01　/　CLICKBENCH　·　100M</small>
+<h2 data-zh="43 条查询的热跑耗时">43 queries, measured.</h2>
+<div class="stats"><div><strong>1.948<em> s</em></strong><span data-zh="43 条热跑合计">Total hot time</span></div><div><strong>99,997,497</strong><span data-zh="行数据 · 105 列">Rows · 105 columns</span></div><div><strong>43<em>/</em>43</strong><span data-zh="与 DuckDB 结果一致">Matched DuckDB</span></div></div>
+<div class="plot">
+<div class="barhead"><span data-zh="选择柱形查看计时">Select a bar to inspect</span><b id="value"></b></div><div id="bars" role="group" aria-label="ClickBench hot query times in milliseconds"></div>
+<div class="axis"><span>Q01</span><span>Q11</span><span>Q22</span><span>Q33</span><span>Q43</span></div>
+<pre id="sql"></pre>
+</div>
+<p class="note" data-zh="2026-12-31 · AWS c8g.4xlarge · 关闭结果缓存。每条取第二、三遍的较小值后求和。首次执行合计 186.93 秒，另计服务启动。">2026-12-31 · AWS c8g.4xlarge · Result cache off. Total hot time sums the faster of runs two and three per query. First runs totaled 186.93 s before startup.</p>
+<a class="link" href="https://github.com/ClickHouse/ClickBench/pull/4660" data-zh="查看提交记录 ↗">ClickBench submission ↗</a>　<a class="link" href="results.json" data-zh="原始计时 ↗">Raw timings ↗</a>
+</section>
+<section id="start">
+<small data-zh="02　/　快速开始">02　/　QUICK START</small>
+<h2 data-zh="执行第一条查询">Run your first query.</h2>
+<p data-zh="使用 Zig 0.17.0 编译。Ubuntu 需要 libicu-dev、libzstd-dev 和编译工具。macOS 需要 Xcode 命令行工具和 Homebrew 的 zstd。">Build with Zig 0.17.0. Install libicu-dev, libzstd-dev and build-essential on Ubuntu, or Xcode Command Line Tools and Homebrew zstd on macOS.</p>
+<div class="terminal"><div class="barhead">SHELL <button id="copy" data-zh="复制">Copy</button></div>
+<pre id="cmd">git clone --recurse-submodules https://github.com/donge/zhdb.git
+cd zhdb
+zig build --release=fast
+./zig-out/bin/zhdb query 'SELECT 6 * 7 AS answer'</pre><output>42</output></div>
+<a class="link" href="https://github.com/donge/zhdb#readme" data-zh="项目文档 ↗">Read the docs ↗</a></section>
+</main>
+<footer>zhdb　/　AGPL-3.0<a href="https://github.com/donge/zhdb/issues">GitHub Issues ↗</a></footer>
+<script src="app.js"></script>
+</body></html>
