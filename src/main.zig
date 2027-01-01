@@ -1178,10 +1178,18 @@ test "alter add column keeps columnar rows aligned" {
     const t = engine.find("ac").?;
     try std.testing.expectEqual(@as(usize, 4), t.cols.len);
     try std.testing.expectEqual(@as(usize, 4), t.placeholder.len);
-    for (t.rows.items) |row| try std.testing.expectEqual(@as(usize, 4), row.len);
+    // Existing rows keep their old width; trailing cells read as NULL.
+    for (t.rows.items) |row| try std.testing.expectEqual(@as(usize, 2), row.len);
     const res = try runForTest(&engine, a, "select id, extra from ac order by id");
     try std.testing.expectEqual(@as(usize, 2), res.rows.len);
     try std.testing.expect(res.rows[0][1] == .null);
+    engine.beginTxn();
+    _ = try runForTest(&engine, a, "update ac set note = 'changed' where id = 1");
+    try engine.commitTxn(std.testing.io);
+    const res2 = try runForTest(&engine, a, "select id, note, extra from ac order by id");
+    try std.testing.expectEqual(@as(usize, 2), res2.rows.len);
+    try std.testing.expectEqualStrings("changed", res2.rows[0][1].text);
+    try std.testing.expect(res2.rows[0][2] == .null);
     const cols = try runForTest(&engine, a, "select column_name from information_schema.columns where table_name = 'ac' order by ordinal_position");
     try std.testing.expectEqual(@as(usize, 4), cols.rows.len);
 }

@@ -347,11 +347,11 @@ return self_build2(gpa, cols, rows, nulls, false); } fn self_build2( gpa: std.me
 ) !*Table { const t = try gpa.create(Table); errdefer gpa.destroy(t); t.* = .{ .nrows = rows.len, .cols = &.{}, .data = &.{}, .enc = &.{}, .arena = ChunkArena.init(gpa),
 }; const a = t.arena.allocator(); t.cols = try a.alloc(Column, cols.len); t.data = try a.alloc(Data, cols.len); t.enc = try a.alloc(?Encoding, cols.len); @memset(t.enc, null); t.valid = try a.alloc(?[]u8, cols.len);
 @memset(t.valid, null); @memcpy(t.cols, cols); for (cols, 0..) |c, ci| { _ = c; const words = (rows.len + 7) / 8; if (nulls) |nz| { if (ci < nz.len) { if (nz[ci]) |bits| { const flags = try a.alloc(u8, words); @memset(flags, 0xff);
-const n = @min(bits.len, words); @memcpy(flags[0..n], bits[0..n]); t.valid[ci] = flags; continue; } } } var has_null = false; for (rows) |row| { if (row[ci] == .null) { has_null = true; break;
-} } if (!has_null) continue; const flags = try a.alloc(u8, words); @memset(flags, 0); for (rows, 0..) |row, ri| { if (row[ci] != .null) flags[ri / 8] |= @as(u8, 1) << @intCast(ri % 8);
-} t.valid[ci] = flags; } for (cols, 0..) |c, ci| { switch (c.kind) { .int => { const arr = try a.alloc(i64, rows.len); for (rows, 0..) |row, ri| arr[ri] = asInt(row[ci]); t.data[ci] = .{ .ints = arr };
-}, .float => { const arr = try a.alloc(f64, rows.len); for (rows, 0..) |row, ri| arr[ri] = asFloat(row[ci]); t.data[ci] = .{ .floats = arr }; }, .str => { const offsets = try a.alloc(u32, rows.len + 1);
-var bytes = std.ArrayList(u8).empty; offsets[0] = 0; for (rows, 0..) |row, ri| { const s = asText(row[ci]); try bytes.appendSlice(a, s); offsets[ri + 1] = @intCast(bytes.items.len);
+const n = @min(bits.len, words); @memcpy(flags[0..n], bits[0..n]); t.valid[ci] = flags; continue; } } } var has_null = false; for (rows) |row| { if (ci >= row.len or row[ci] == .null) { has_null = true; break;
+} } if (!has_null) continue; const flags = try a.alloc(u8, words); @memset(flags, 0); for (rows, 0..) |row, ri| { if (ci < row.len and row[ci] != .null) flags[ri / 8] |= @as(u8, 1) << @intCast(ri % 8);
+} t.valid[ci] = flags; } for (cols, 0..) |c, ci| { switch (c.kind) { .int => { const arr = try a.alloc(i64, rows.len); for (rows, 0..) |row, ri| arr[ri] = asInt(if (ci < row.len) row[ci] else .null); t.data[ci] = .{ .ints = arr };
+}, .float => { const arr = try a.alloc(f64, rows.len); for (rows, 0..) |row, ri| arr[ri] = asFloat(if (ci < row.len) row[ci] else .null); t.data[ci] = .{ .floats = arr }; }, .str => { const offsets = try a.alloc(u32, rows.len + 1);
+var bytes = std.ArrayList(u8).empty; offsets[0] = 0; for (rows, 0..) |row, ri| { const s = asText(if (ci < row.len) row[ci] else .null); try bytes.appendSlice(a, s); offsets[ri + 1] = @intCast(bytes.items.len);
 } t.data[ci] = .{ .strs = .{ .offsets = offsets, .bytes = bytes.items } }; }, } } t.heap = gpa; t.scratch = &.{}; t.scratch_used = 0; t.stats = try a.alloc(?[]BlockStat, cols.len);
 @memset(t.stats, null); for (cols, 0..) |c, ci| { if (c.kind != .int) continue; try t.computeStats(a, ci); } if (!skip_enc) try t.buildEncodings(a); return t; } pub fn compactStrings(self: *Table) void {
 const a = self.arena.allocator(); for (self.cols, 0..) |c, ci| { if (c.kind != .str) continue; const sd = &self.data[ci].strs; if (sd.row_ref == null) continue; if (sd.dict_ids.len != 0) continue;

@@ -1687,7 +1687,7 @@ pub fn compactTable(self: *Engine, name: []const u8) void {
     }
     for (t.rows.items, 0..) |row, ri| {
         for (0..t.cols.len) |ci| {
-            if (row[ci] == .null) tableSetNull(self.gpa, t, ci, ri, true) catch {};
+            if (ci < row.len and row[ci] == .null) tableSetNull(self.gpa, t, ci, ri, true) catch {};
         }
     }
     self.index_remap = remap.items;

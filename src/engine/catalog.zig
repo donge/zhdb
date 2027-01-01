@@ -2274,8 +2274,6 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
         ct.col_sum = &.{};
         ct.col_sum_ready = &.{};
         ct.grp_len_cache = null;
-        if (col_ty == .boolean) ct.has_bool = true;
-        if (col_ty == .boolean or engine_mod.intTypeBits(low_type) != 0) ct.has_int2 = true;
         // Keep the row-store schema in sync (projections may resolve columns
         // through it). Row-store null bitmaps use the inverted convention:
         // bit 0 means NULL.
@@ -2310,46 +2308,25 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
             rnulls[rn] = rnull;
             if (rt.nulls.len > 0) gpa.free(rt.nulls);
             rt.nulls = rnulls;
-            // Every stored row must carry one cell per schema column. New
-            // cells use the typed NULL sentinel; the null bitmap above marks
-            // them NULL. Update the shared placeholder row too so reclaimed
-            // slots keep matching placeholder.len == cols.len.
+            // Existing row-store rows intentionally keep their old width:
+            // missing trailing cells read as NULL through the new all-NULL
+            // bitmap and the row-access helpers. Only the shared placeholder
+            // row is extended so reclaimed slots still match cols.len.
             const sentinel = engine_mod.defaultValue(col_ty);
             const old_ph = rt.placeholder;
-            const old_ph_match = old_ph.len == rn;
             const new_ph = try gpa.alloc(Value, rn + 1);
-            if (old_ph_match) {
-                @memcpy(new_ph[0..rn], old_ph);
-            } else {
-                for (new_ph) |*v| v.* = sentinel;
-            }
-            new_ph[rn] = sentinel;
-            if (rt.rows_shared_dummy and rnrows > 0) {
-                const old_row = rt.rows.items[0];
-                const nr = try gpa.alloc(Value, rn + 1);
-                const ncopy = @min(rn, old_row.len);
-                @memcpy(nr[0..ncopy], old_row[0..ncopy]);
-                var k = ncopy;
-                while (k < rn + 1) : (k += 1) nr[k] = sentinel;
-                for (rt.rows.items) |*rp| rp.* = nr;
-                if (!old_ph_match or old_row.ptr != old_ph.ptr) gpa.free(old_row);
-            } else {
-                for (rt.rows.items) |*rp| {
-                    const old = rp.*;
-                    if (old_ph_match and old.ptr == old_ph.ptr) {
-                        rp.* = new_ph;
-                        continue;
+            const ncopy = @min(rn, old_ph.len);
+            @memcpy(new_ph[0..ncopy], old_ph[0..ncopy]);
+            var k = ncopy;
+            while (k < rn + 1) : (k += 1) new_ph[k] = sentinel;
+            if (old_ph.len > 0) {
+                if (rt.free_slots.items.len > 0) {
+                    for (rt.rows.items) |*rp| {
+                        if (rp.*.ptr == old_ph.ptr) rp.* = new_ph;
                     }
-                    const nr = try gpa.alloc(Value, rn + 1);
-                    const ncopy = @min(rn, old.len);
-                    @memcpy(nr[0..ncopy], old[0..ncopy]);
-                    var k = ncopy;
-                    while (k < rn + 1) : (k += 1) nr[k] = sentinel;
-                    gpa.free(old);
-                    rp.* = nr;
                 }
+                gpa.free(old_ph);
             }
-            if (old_ph.len > 0) gpa.free(old_ph);
             rt.placeholder = new_ph;
         }
         self.invalidateCatalogs();
