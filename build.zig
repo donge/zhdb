@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("lib/sql/sql.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     sql.addImport("value", support.module("value"));
 
