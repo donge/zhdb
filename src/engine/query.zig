@@ -1,54 +1,11 @@
 const std = @import("std");
-const engine_mod = @import("../engine.zig");
-const Engine = engine_mod.Engine;
-const sql = @import("../sql.zig");
-const columnar = @import("../columnar.zig");
+const api = @import("../engine.zig");
+const Engine = api.Engine;
+const sql = @import("zhdb-sql");
+const columnar = @import("zhdb-columnar");
 const json = @import("json");
-const Table = engine_mod.Table;
-const Column = engine_mod.Column;
-const Value = engine_mod.Value;
-const Result = engine_mod.Result;
-const EngineError = engine_mod.EngineError;
-const ColumnDef = engine_mod.ColumnDef;
-const findCol = engine_mod.findCol;
-const findColSlice = engine_mod.findColSlice;
-const formatValue = engine_mod.formatValue;
-const setDiag = engine_mod.setDiag;
-const oneText = engine_mod.oneText;
-const materializeRow = engine_mod.materializeRow;
-const isRowDeleted = engine_mod.isRowDeleted;
-const stripSchema = Engine.stripSchema;
-const exprName = engine_mod.exprName;
-const exprIntBits = engine_mod.exprIntBits;
-const isMoneyText = engine_mod.isMoneyText;
-const moneyCents = engine_mod.moneyCents;
-const parseTimestampLoose = engine_mod.parseTimestampLoose;
-const formatTimestamp = engine_mod.formatTimestamp;
-const moneyArith = engine_mod.moneyArith;
-const similarMatch = engine_mod.similarMatch;
-const likeMatch = engine_mod.likeMatch;
-const likeMatchCi = engine_mod.likeMatchCi;
-const likeMatchEscape = engine_mod.likeMatchEscape;
-const likeMatchCiEscape = engine_mod.likeMatchCiEscape;
-const exprEqLoose = engine_mod.exprEqLoose;
-const jsonGet = engine_mod.jsonGet;
-const exprIsJsonb = engine_mod.exprIsJsonb;
-const arrayElement = engine_mod.arrayElement;
-const parsePoint = engine_mod.parsePoint;
-const parseBox = engine_mod.parseBox;
-const parseLseg = engine_mod.parseLseg;
-const parsePath = engine_mod.parsePath;
-const parseLine = engine_mod.parseLine;
-const parseCircle = engine_mod.parseCircle;
-const formatPoint = engine_mod.formatPoint;
-const isWholeRowRef = engine_mod.isWholeRowRef;
-const renderRowText = engine_mod.renderRowText;
-const formatCompositeText = engine_mod.formatCompositeText;
-const exprIsNumeric = engine_mod.exprIsNumeric;
-const exprIsMoney = engine_mod.exprIsMoney;
-const castValueMode = engine_mod.castValueMode;
 
-pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, fact: []const u8) EngineError!?Result {
+pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, fact: []const u8) api.EngineError!?api.Result {
     if (sel.join) |j0| {
         if (j0.extra_eqs.len > 0) return null;
         if (j0.left or j0.right) return null;
@@ -101,11 +58,11 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
     }
     if (specs.items.len == 0) return null;
     if (sel.having) |h| {
-        if (!Engine.fusedHavingShape(specs.items, h)) return null;
+        if (!api.join_ops.fusedHavingShape(specs.items, h)) return null;
     }
-    const Rel = struct { table: *Table, name: []const u8 };
+    const Rel = struct { table: *api.Table, name: []const u8 };
     const Dim = struct {
-        table: *Table,
+        table: *api.Table,
         src_rel: usize,
         src_col: usize,
         dcol: usize,
@@ -126,30 +83,30 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
     for (joins.items) |j| {
         if (j.on.* != .binary or j.on.binary.op != .eq) return null;
         const dt = self.find(j.table) orelse return null;
-        self.ensureRowsMaterialized(j.table);
+        api.ddl_ops.ensureRowsMaterialized(self, j.table);
         var found_src: ?usize = null;
         var src_col: usize = 0;
         var dcol: usize = 0;
         for (rels.items, 0..) |r, ri| {
-            if (Engine.keyColFor(r.table, j.on.binary.lhs, r.name)) |c| {
+            if (api.join_ops.keyColFor(r.table, j.on.binary.lhs, r.name)) |c| {
                 src_col = c;
                 found_src = ri;
-                dcol = Engine.keyColFor(dt, j.on.binary.rhs, j.table) orelse continue;
+                dcol = api.join_ops.keyColFor(dt, j.on.binary.rhs, j.table) orelse continue;
                 break;
             }
-            if (Engine.keyColFor(r.table, j.on.binary.rhs, r.name)) |c| {
+            if (api.join_ops.keyColFor(r.table, j.on.binary.rhs, r.name)) |c| {
                 src_col = c;
                 found_src = ri;
-                dcol = Engine.keyColFor(dt, j.on.binary.lhs, j.table) orelse continue;
+                dcol = api.join_ops.keyColFor(dt, j.on.binary.lhs, j.table) orelse continue;
                 break;
             }
         }
         const src_rel = found_src orelse return null;
         var map = std.StringHashMap(std.ArrayList(u32)).init(self.gpa);
         for (dt.rows.items, 0..) |row, ri| {
-            if (isRowDeleted(dt, ri) or !self.visibleRow(dt, ri)) continue;
-            if (engine_mod.tableIsNull(dt, dcol, ri)) continue;
-            const k = try formatValue(alloc, row[dcol]);
+            if (api.core_ops.isRowDeleted(dt, ri) or !api.runtime_ops.visibleRow(self, dt, ri)) continue;
+            if (api.core_ops.tableIsNull(dt, dcol, ri)) continue;
+            const k = try api.formatValue(alloc, row[dcol]);
             const gop = try map.getOrPut(k);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.append(self.gpa, @intCast(ri));
@@ -159,15 +116,15 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
     }
     var cols_total: usize = ft.cols.len;
     for (dims.items) |d| cols_total += d.table.cols.len;
-    const cols = try alloc.alloc(Column, cols_total);
+    const cols = try alloc.alloc(api.Column, cols_total);
     @memcpy(cols[0..ft.cols.len], ft.cols);
     var off: usize = ft.cols.len;
     for (dims.items) |d| {
         @memcpy(cols[off .. off + d.table.cols.len], d.table.cols);
         off += d.table.cols.len;
     }
-    const joined = try alloc.alloc(Value, cols_total);
-    const G = struct { key: []Value, counts: []i64, sums: []i128, mins: []i64, maxs: []i64 };
+    const joined = try alloc.alloc(api.Value, cols_total);
+    const G = struct { key: []api.Value, counts: []i64, sums: []i128, mins: []i64, maxs: []i64 };
     var groups = std.ArrayList(G).empty;
     defer groups.deinit(self.gpa);
     var gmap = std.StringHashMap(u32).init(self.gpa);
@@ -176,16 +133,16 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
     defer keybuf.deinit(alloc);
     var key_cols = try alloc.alloc(usize, key_names.items.len);
     defer alloc.free(key_cols);
-    for (key_names.items, 0..) |kn, i| key_cols[i] = findColSlice(cols, kn) orelse return null;
+    for (key_names.items, 0..) |kn, i| key_cols[i] = api.core_ops.findColSlice(cols, kn) orelse return null;
     if (sel.group_by.len != 0 and sel.group_by.len != key_names.items.len) return null;
     const pick = try alloc.alloc(u32, dims.items.len);
     defer alloc.free(pick);
     const Ctx = struct {
         pick: []u32,
         dims: []Dim,
-        ft: *Table,
-        joined: []Value,
-        cols: []Column,
+        ft: *api.Table,
+        joined: []api.Value,
+        cols: []api.Column,
         key_cols: []usize,
         keybuf: *std.ArrayList(u8),
         groups: *std.ArrayList(G),
@@ -194,15 +151,15 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
         engine: *Engine,
         alloc: std.mem.Allocator,
         where: ?*sql.Expr,
-        fn rec(c: *@This(), depth: usize, frow: []Value) EngineError!void {
+        fn rec(c: *@This(), depth: usize, frow: []api.Value) api.EngineError!void {
             const d = c.dims[depth];
-            const src_row: []Value = if (d.src_rel == 0)
+            const src_row: []api.Value = if (d.src_rel == 0)
                 frow
             else
                 c.dims[d.src_rel - 1].table.rows.items[c.pick[d.src_rel - 1]];
             const fv = src_row[d.src_col];
             if (fv == .null) return;
-            const k = try formatValue(c.alloc, fv);
+            const k = try api.formatValue(c.alloc, fv);
             const list = d.map.get(k) orelse return;
             for (list.items) |rid| {
                 c.pick[depth] = rid;
@@ -213,26 +170,26 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
                 }
             }
         }
-        fn emit(c: *@This(), frow: []Value) EngineError!void {
+        fn emit(c: *@This(), frow: []api.Value) api.EngineError!void {
             @memcpy(c.joined[0..c.ft.cols.len], frow);
             var o3: usize = c.ft.cols.len;
             for (c.dims, 0..) |d2, di| {
-                for (0..d2.table.cols.len) |ci| c.joined[o3 + ci] = engine_mod.cellValueFromRow(d2.table, ci, c.pick[di]);
+                for (0..d2.table.cols.len) |ci| c.joined[o3 + ci] = api.core_ops.cellValueFromRow(d2.table, ci, c.pick[di]);
                 o3 += d2.table.cols.len;
             }
             if (c.where) |w| {
                 const keep = try c.engine.eval(c.alloc, w, c.joined, c.cols, null);
-                if (!engine_mod.truthy(keep)) return;
+                if (!api.core_ops.truthy(keep)) return;
             }
             c.keybuf.clearRetainingCapacity();
             for (c.key_cols, 0..) |kc, i| {
                 if (i > 0) try c.keybuf.append(c.alloc, 0x1f);
-                try c.keybuf.appendSlice(c.alloc, try formatValue(c.alloc, c.joined[kc]));
+                try c.keybuf.appendSlice(c.alloc, try api.formatValue(c.alloc, c.joined[kc]));
             }
             var gi: u32 = undefined;
             const gop = try c.gmap.getOrPut(c.keybuf.items);
             if (!gop.found_existing) {
-                const kv = try c.alloc.alloc(Value, c.key_cols.len);
+                const kv = try c.alloc.alloc(api.Value, c.key_cols.len);
                 for (c.key_cols, 0..) |kc, i| kv[i] = c.joined[kc];
                 gi = @intCast(c.groups.items.len);
                 gop.value_ptr.* = gi;
@@ -249,7 +206,7 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
             } else gi = gop.value_ptr.*;
             const g = &c.groups.items[gi];
             for (c.specs, 0..) |sp, si| {
-                const v: Value = if (sp.expr) |e| try c.engine.eval(c.alloc, e, c.joined, c.cols, null) else Value{ .int = 1 };
+                const v: api.Value = if (sp.expr) |e| try c.engine.eval(c.alloc, e, c.joined, c.cols, null) else api.Value{ .int = 1 };
                 if (v == .null) continue;
                 const iv: i64 = switch (v) {
                     .int => |x| x,
@@ -286,16 +243,16 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
     };
     var ctx = ctx0;
     for (ft.rows.items, 0..) |_, fri| {
-        if (isRowDeleted(ft, fri) or !self.visibleRow(ft, fri)) continue;
-        const frow = try materializeRow(alloc, ft, fri);
+        if (api.core_ops.isRowDeleted(ft, fri) or !api.runtime_ops.visibleRow(self, ft, fri)) continue;
+        const frow = try api.core_ops.materializeRow(alloc, ft, fri);
         defer alloc.free(frow);
         try ctx.rec(0, frow);
     }
     if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] fused-stream-aggregate dims={d} groups={d}\n", .{ dims.items.len, groups.items.len });
     var out_cols = std.ArrayList([]const u8).empty;
-    var out_rows = std.ArrayList([]Value).empty;
+    var out_rows = std.ArrayList([]api.Value).empty;
     if (groups.items.len == 0 and key_names.items.len == 0) {
-        const row = try alloc.alloc(Value, specs.items.len);
+        const row = try alloc.alloc(api.Value, specs.items.len);
         for (specs.items, 0..) |sp, si| {
             row[si] = if (sp.kind == 1) .{ .int = 0 } else .null;
         }
@@ -382,7 +339,7 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
                         av = specValue(c.groups[a], c.specs[si], si);
                         bv = specValue(c.groups[b], c.specs[si], si);
                     } else if (k.group) |g2| {
-                        const ord = Value.order(c.groups[a].key[g2], c.groups[b].key[g2]);
+                        const ord = api.Value.order(c.groups[a].key[g2], c.groups[b].key[g2]);
                         av = switch (ord) {
                             .lt => -1,
                             .eq => 0,
@@ -408,9 +365,9 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
         emitted += 1;
         const g = groups.items[gi];
         if (sel.having) |h| {
-            if (!(Engine.fusedHavingOk(specs.items, g, h) orelse true)) continue;
+            if (!(api.join_ops.fusedHavingOk(specs.items, g, h) orelse true)) continue;
         }
-        const row = try alloc.alloc(Value, key_names.items.len + specs.items.len);
+        const row = try alloc.alloc(api.Value, key_names.items.len + specs.items.len);
         for (g.key, 0..) |kv, i| row[i] = kv;
         for (specs.items, 0..) |sp, si| {
             row[key_names.items.len + si] = switch (sp.kind) {
@@ -432,33 +389,33 @@ pub fn starJoinAggregate(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
     }
     return .{ .columns = try out_cols.toOwnedSlice(alloc), .rows = try out_rows.toOwnedSlice(alloc) };
 }
-pub fn materializeJoinSubqueries(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, names: *std.ArrayList([]const u8)) EngineError!void {
-    if (sel.join) |*j| try self.materializeJoinSubquery(alloc, j, names);
-    for (sel.more_joins) |*j| try self.materializeJoinSubquery(alloc, j, names);
+pub fn materializeJoinSubqueries(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, names: *std.ArrayList([]const u8)) api.EngineError!void {
+    if (sel.join) |*j| try materializeJoinSubquery(self, alloc, j, names);
+    for (sel.more_joins) |*j| try materializeJoinSubquery(self, alloc, j, names);
 }
-pub fn materializeJoinSubquery(self: *Engine, alloc: std.mem.Allocator, j: *sql.Join, names: *std.ArrayList([]const u8)) EngineError!void {
+pub fn materializeJoinSubquery(self: *Engine, alloc: std.mem.Allocator, j: *sql.Join, names: *std.ArrayList([]const u8)) api.EngineError!void {
     const sub = j.subquery orelse return;
-    const res = try self.execSelect(alloc, sub, true);
+    const res = try api.exec_ops.execSelect(self, alloc, sub, true);
     const defs = try alloc.alloc(sql.ColumnDef, res.columns.len);
     for (res.columns, 0..) |c, i| {
         var tn: []const u8 = "text";
         for (res.rows) |r| if (i < r.len and r[i] != .null) {
-            tn = Engine.valueTypeName(r[i]);
+            tn = api.ddl_ops.valueTypeName(r[i]);
             break;
         };
         defs[i] = .{ .name = if (i < j.alias_cols.len) j.alias_cols[i] else c, .type_name = tn };
     }
-    const name = try std.fmt.allocPrint(alloc, "__derived_{d}", .{engine_mod.tls_join_seq});
-    engine_mod.tls_join_seq += 1;
-    const t = try Table.create(self.gpa, name, defs);
-    for (res.rows) |row| _ = try engine_mod.appendStoredRow(self.gpa, t, row);
-    try self.tempTables().put(t.name, t);
+    const name = try std.fmt.allocPrint(alloc, "__derived_{d}", .{api.tls_join_seq});
+    api.tls_join_seq += 1;
+    const t = try api.Table.create(self.gpa, name, defs);
+    for (res.rows) |row| _ = try api.core_ops.appendStoredRow(self.gpa, t, row);
+    try api.runtime_ops.tempTables(self).put(t.name, t);
     try names.append(alloc, t.name);
     j.table = t.name;
     j.subquery = null;
 }
 
-pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, first: sql.Join) EngineError!Result {
+pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, first: sql.Join) api.EngineError!api.Result {
     if (std.c.getenv("ZHDB_DBG_JOIN2") != null) std.debug.print("[chain] start first={s} more={d}\n", .{ first.table, sel.more_joins.len });
     const lname = switch (sel.from.?) {
         .table => |n| self.resolveTableName(n),
@@ -473,18 +430,18 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     // column qualifiers of later steps no longer match.
     for (pending.items) |*j| j.table = self.resolveTableName(j.table);
     if (std.c.getenv("ZHDB_NO_FUSE") == null) {
-        if (try self.starJoinAggregate(alloc, sel, lname)) |res| return res;
+        if (try starJoinAggregate(self, alloc, sel, lname)) |res| return res;
     }
-    self.calibrateCostsFor(self.findColumnar(lname));
+    api.runtime_ops.calibrateCostsFor(self, self.findColumnar(lname));
     var filter_names = std.ArrayList([]const u8).empty;
     defer filter_names.deinit(self.gpa);
     try filter_names.append(self.gpa, lname);
     for (pending.items) |j| try filter_names.append(self.gpa, j.table);
     if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] buildJoinFilters...\n", .{});
-    const join_filters = try self.buildJoinFilters(alloc, sel, filter_names.items);
+    const join_filters = try buildJoinFilters(self, alloc, sel, filter_names.items);
     if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] buildJoinFilters ok\n", .{});
-    self.ensureStats(lname);
-    for (pending.items) |j| self.ensureStats(j.table);
+    api.plan_ops.ensureStats(self, lname);
+    for (pending.items) |j| api.plan_ops.ensureStats(self, j.table);
     if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] stats ok tables={d}\n", .{pending.items.len});
     const m = @min(pending.items.len, 8);
     const nmask: usize = @as(usize, 1) << @intCast(m);
@@ -496,9 +453,9 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     var added: [256]u8 = @splat(255);
     var key_rng: [256]?[2]i64 = undefined;
     for (&key_rng) |*r| r.* = null;
-    var kd: [256]engine_mod.KeyDist = undefined;
+    var kd: [256]api.KeyDist = undefined;
     for (&kd) |*x| x.* = .{};
-    const start_rows: f64 = @as(f64, @floatFromInt((self.find(lname) orelse return error.TableNotFound).rows.items.len)) * self.whereSelectivity(lname, sel.where);
+    const start_rows: f64 = @as(f64, @floatFromInt((self.find(lname) orelse return error.TableNotFound).rows.items.len)) * whereSelectivity(self, lname, sel.where);
     cost[0] = 0;
     rows[0] = start_rows;
     var mask: usize = 0;
@@ -511,12 +468,12 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
             const j = pending.items[i];
             const earlier = (@as(usize, 1) << @intCast(i)) - 1;
             if ((j.left or j.right) and (mask & earlier) != earlier) continue;
-            var connected = self.joinConnects(lname, sel.alias, j);
+            var connected = joinConnects(self, lname, sel.alias, j);
             if (!connected) {
                 var k: usize = 0;
                 while (k < m) : (k += 1) {
                     if (mask & (@as(usize, 1) << @intCast(k)) == 0) continue;
-                    if (self.joinConnects(pending.items[k].table, pending.items[k].alias, j)) {
+                    if (joinConnects(self, pending.items[k].table, pending.items[k].alias, j)) {
                         connected = true;
                         break;
                     }
@@ -524,9 +481,9 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
             }
             if (!connected) continue;
             const rn: f64 = @floatFromInt((self.find(j.table) orelse continue).rows.items.len);
-            const ndv = self.joinNdv(j, lname, sel.where, key_rng[mask]);
+            const ndv = joinNdv(self, j, lname, sel.where, key_rng[mask]);
             const base_sel: f64 = if (ndv > 0) 1.0 / ndv else 0.1;
-            const jsel: f64 = base_sel * self.selCorrection(j.table);
+            const jsel: f64 = base_sel * api.runtime_ops.selCorrection(self, j.table);
             if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[dp] mask={d} +{s} ndv={d:.1} rng={any} jsel={d:.6}\n", .{ mask, j.table, ndv, key_rng[mask], jsel });
             const nxt = mask | bit;
             var mask_has_extra = false;
@@ -538,7 +495,7 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                     break;
                 }
             }
-            var cand_kd = engine_mod.KeyDist{};
+            var cand_kd = api.KeyDist{};
             var new_rows: f64 = 0;
             var dup_ok = false;
             var dp_rows_set = false;
@@ -547,12 +504,12 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
             if (j.on.* == .binary) {
                 var ct_name: []const u8 = lname;
                 var ct_alias: ?[]const u8 = sel.alias;
-                var ct_ok = self.joinConnects(lname, sel.alias, j);
+                var ct_ok = joinConnects(self, lname, sel.alias, j);
                 if (!ct_ok) {
                     var kk: usize = 0;
                     while (kk < m) : (kk += 1) {
                         if (mask & (@as(usize, 1) << @intCast(kk)) == 0) continue;
-                        if (self.joinConnects(pending.items[kk].table, pending.items[kk].alias, j)) {
+                        if (joinConnects(self, pending.items[kk].table, pending.items[kk].alias, j)) {
                             ct_name = pending.items[kk].table;
                             ct_alias = pending.items[kk].alias;
                             ct_ok = true;
@@ -565,19 +522,19 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                     ct_alias_o = ct_alias;
                     if (self.find(ct_name)) |ctt| {
                         if (self.find(j.table)) |jtt| {
-                            if (engine_mod.keyColOfJoin(ctt, ct_name, ct_alias, j.on)) |ck| {
-                                if (engine_mod.keyColOfJoin(jtt, j.table, j.alias, j.on)) |jk| {
-                                    const jd = self.baseKeyDist(j.table, jk, self.whereSelectivity(j.table, sel.where));
-                                    var ld = engine_mod.KeyDist{};
+                            if (api.keyColOfJoin(ctt, ct_name, ct_alias, j.on)) |ck| {
+                                if (api.keyColOfJoin(jtt, j.table, j.alias, j.on)) |jk| {
+                                    const jd = api.join_ops.baseKeyDist(self, j.table, jk, whereSelectivity(self, j.table, sel.where));
+                                    var ld = api.KeyDist{};
                                     var scaled_from = false;
-                                    var exact_pair: ?engine_mod.KeyDist = null;
+                                    var exact_pair: ?api.KeyDist = null;
                                     if (mask == 0) {
                                         if (self.find(lname)) |ltx| {
-                                            if (self.exactJoinedDist(ltx, ck, jtt, jk)) |ed| exact_pair = ed;
+                                            if (api.join_ops.exactJoinedDist(self, ltx, ck, jtt, jk)) |ed| exact_pair = ed;
                                         }
-                                        ld = if (exact_pair) |ed| ed else self.baseKeyDist(lname, ck, self.whereSelectivity(lname, sel.where));
-                                    } else if (!mask_has_extra and kd[mask].valid and engine_mod.keyDistKnows(kd[mask], ct_name, ck)) {
-                                        if (self.classJoinPairs(kd[mask].members[0..kd[mask].nm], jtt, jk)) |jn| {
+                                        ld = if (exact_pair) |ed| ed else api.join_ops.baseKeyDist(self, lname, ck, whereSelectivity(self, lname, sel.where));
+                                    } else if (!mask_has_extra and kd[mask].valid and api.keyDistKnows(kd[mask], ct_name, ck)) {
+                                        if (api.join_ops.classJoinPairs(self, kd[mask].members[0..kd[mask].nm], jtt, jk)) |jn| {
                                             cand_kd = jn.kd;
                                             new_rows = jn.pairs;
                                             dup_ok = true;
@@ -590,14 +547,14 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                                         var got = false;
                                         const allow_scan = std.c.getenv("ZHDB_NO_FANOUT") == null;
                                         if (allow_scan and mask_has_extra) {
-                                            if (self.multiKeyStarFanout(ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
+                                            if (api.join_ops.multiKeyStarFanout(self, ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
                                                 cand_kd = jn.kd;
                                                 new_rows = jn.pairs;
                                                 dup_ok = true;
                                                 dp_rows_set = true;
                                                 scaled_from = true;
                                                 got = true;
-                                            } else if (self.multiKeyTreeFanout(ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
+                                            } else if (api.join_ops.multiKeyTreeFanout(self, ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
                                                 cand_kd = jn.kd;
                                                 new_rows = jn.pairs;
                                                 dup_ok = true;
@@ -606,21 +563,21 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                                                 got = true;
                                             }
                                         } else if (allow_scan) {
-                                            if (self.treeFanoutJoin(ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
+                                            if (api.join_ops.treeFanoutJoin(self, ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
                                                 cand_kd = jn.kd;
                                                 new_rows = jn.pairs;
                                                 dup_ok = true;
                                                 dp_rows_set = true;
                                                 scaled_from = true;
                                                 got = true;
-                                            } else if (self.maskFanoutJoin(ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
+                                            } else if (api.join_ops.maskFanoutJoin(self, ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
                                                 cand_kd = jn.kd;
                                                 new_rows = jn.pairs;
                                                 dup_ok = true;
                                                 dp_rows_set = true;
                                                 scaled_from = true;
                                                 got = true;
-                                            } else if (self.hubFanoutJoin(ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
+                                            } else if (api.join_ops.hubFanoutJoin(self, ct_name, ct_alias, lname, sel.alias, pending.items, mask, m, ck, jtt, jk)) |jn| {
                                                 cand_kd = jn.kd;
                                                 new_rows = jn.pairs;
                                                 dup_ok = true;
@@ -634,7 +591,7 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                                             if (!allow_scan or mask_has_extra) break;
                                             if (!std.ascii.eqlIgnoreCase(mem.t, ct_name)) continue;
                                             if (mem.c == ck) continue;
-                                            if (self.switchedJoinPairs(ctt, kd[mask].members[0..kd[mask].nm], mem.c, ck, jtt, jk)) |jn| {
+                                            if (api.join_ops.switchedJoinPairs(self, ctt, kd[mask].members[0..kd[mask].nm], mem.c, ck, jtt, jk)) |jn| {
                                                 cand_kd = jn.kd;
                                                 new_rows = jn.pairs;
                                                 dup_ok = true;
@@ -643,17 +600,17 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                                                 got = true;
                                                 break;
                                             }
-                                            if (self.switchedKeyDist(ctt, kd[mask], mem.c, ck)) |sd| {
+                                            if (api.join_ops.switchedKeyDist(self, ctt, kd[mask], mem.c, ck)) |sd| {
                                                 ld = sd;
                                                 got = true;
                                                 break;
                                             }
                                         }
                                         if (!got) {
-                                            const bd = self.baseKeyDist(ct_name, ck, 1.0);
+                                            const bd = api.join_ops.baseKeyDist(self, ct_name, ck, 1.0);
                                             const ct_rows: f64 = @floatFromInt(ctt.rows.items.len);
                                             if (bd.valid and ct_rows > 0 and rows[mask] > 0) {
-                                                ld = engine_mod.scaleKeyDist(bd, rows[mask] / ct_rows);
+                                                ld = api.scaleKeyDist(bd, rows[mask] / ct_rows);
                                                 scaled_from = true;
                                             }
                                         } else {
@@ -666,7 +623,7 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                                         dup_ok = true;
                                         dp_rows_set = true;
                                     } else if (!dup_ok and !dp_rows_set and !mask_has_extra and ld.valid and mask != 0 and scaled_from) {
-                                        if (self.joinDistWithBase(ld, jtt, jk)) |jn| {
+                                        if (api.join_ops.joinDistWithBase(self, ld, jtt, jk)) |jn| {
                                             cand_kd = jn.kd;
                                             new_rows = jn.pairs;
                                             dup_ok = true;
@@ -674,12 +631,12 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                                         }
                                     }
                                     if (!dup_ok and !dp_rows_set and ld.valid and jd.valid) {
-                                        cand_kd = engine_mod.joinKeyDist(ld, jd);
+                                        cand_kd = api.joinKeyDist(ld, jd);
                                         if (cand_kd.valid) {
                                             new_rows = cand_kd.rows;
                                             dup_ok = true;
                                             if (!cand_kd.scaled and !scaled_from) {
-                                                if (self.exactKeyProduct(cand_kd.members[0..cand_kd.nm], sel.where)) |prod| {
+                                                if (api.join_ops.exactKeyProduct(self, cand_kd.members[0..cand_kd.nm], sel.where)) |prod| {
                                                     new_rows = prod;
                                                     if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[dp] exact-product members={d} -> {d:.0}\n", .{ cand_kd.nm, prod });
                                                 } else if (std.c.getenv("ZHDB_DBG_DP") != null) {
@@ -699,10 +656,10 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                                         }
                                     }
                                     if (!dup_ok) {
-                                        if (self.estimateJoinPairs(ctt, ck, jtt, jk)) |pe| {
+                                        if (api.join_ops.estimateJoinPairs(self, ctt, ck, jtt, jk)) |pe| {
                                             const ct_rows: f64 = @floatFromInt(ctt.rows.items.len);
                                             if (ct_rows > 0) {
-                                                new_rows = pe * rows[mask] / ct_rows * self.whereSelectivity(j.table, sel.where);
+                                                new_rows = pe * rows[mask] / ct_rows * whereSelectivity(self, j.table, sel.where);
                                                 dp_rows_set = true;
                                                 if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[dp] pair-scaled +{s} pairs={d:.0} rows={d:.0}\n", .{ j.table, pe, new_rows });
                                             }
@@ -714,12 +671,12 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                     }
                 }
             }
-            if (!dup_ok and !dp_rows_set) new_rows = rows[mask] * rn * self.whereSelectivity(j.table, sel.where) * jsel;
+            if (!dup_ok and !dp_rows_set) new_rows = rows[mask] * rn * whereSelectivity(self, j.table, sel.where) * jsel;
             if (j.extra_eqs.len > 0) {
                 if (ct_name_o) |ctn| {
                     if (self.find(ctn)) |ctt2| {
                         if (self.find(j.table)) |jtt2| {
-                            new_rows *= self.extraEstimate(
+                            new_rows *= api.join_ops.extraEstimate(self,
                                 alloc,
                                 j,
                                 ctt2,
@@ -747,14 +704,14 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                 var rng: ?[2]i64 = key_rng[mask];
                 if (rng == null) {
                     if (self.find(lname)) |lt3| {
-                        const lk = engine_mod.keyCol(lt3, j.on.binary.lhs) orelse engine_mod.keyCol(lt3, j.on.binary.rhs);
+                        const lk = api.core_ops.keyCol(lt3, j.on.binary.lhs) orelse api.core_ops.keyCol(lt3, j.on.binary.rhs);
                         if (lk) |k3| {
                             if (k3 < lt3.stats.len and lt3.stats[k3].ndv > 0) rng = .{ lt3.stats[k3].min, lt3.stats[k3].max };
                         }
                     }
                 }
                 if (self.find(j.table)) |jt| {
-                    const rk = engine_mod.keyCol(jt, j.on.binary.lhs) orelse engine_mod.keyCol(jt, j.on.binary.rhs);
+                    const rk = api.core_ops.keyCol(jt, j.on.binary.lhs) orelse api.core_ops.keyCol(jt, j.on.binary.rhs);
                     if (rk) |k4| {
                         if (k4 < jt.stats.len and jt.stats[k4].ndv > 0) {
                             const rmin = jt.stats[k4].min;
@@ -799,7 +756,7 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     var cur: []const u8 = lname;
     var cur_tmp = false;
     var cur_range: ?[2]i64 = null;
-    var cur_quals = std.ArrayList(engine_mod.ChainQual).empty;
+    var cur_quals = std.ArrayList(api.ChainQual).empty;
     defer cur_quals.deinit(self.gpa);
     if (self.find(lname)) |lt0| {
         for (lt0.cols, 0..) |_, ci0| {
@@ -818,8 +775,8 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         var j2 = j;
         if (j.on.* == .binary and j.on.binary.op == .eq) {
             if (self.find(cur)) |cur_t0| {
-                const lci = engine_mod.chainQualCol(cur_t0, cur_quals.items, j.on.binary.lhs);
-                const rci = engine_mod.chainQualCol(cur_t0, cur_quals.items, j.on.binary.rhs);
+                const lci = api.chainQualCol(cur_t0, cur_quals.items, j.on.binary.lhs);
+                const rci = api.chainQualCol(cur_t0, cur_quals.items, j.on.binary.rhs);
                 const which_left = (lci != null and rci == null);
                 const pick: ?usize = if (which_left) lci else if (rci != null and lci == null) rci else null;
                 if (pick) |idx| {
@@ -846,18 +803,18 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
             }
         }
         const is_last = step_idx + 1 == seq.items.len;
-        if (is_last and !j.left and !j.right and std.c.getenv("ZHDB_NO_CHAIN_STREAM") == null and sel.where == null and sel.having == null and !sel.distinct and engine_mod.selWantsView(sel)) {
+        if (is_last and !j.left and !j.right and std.c.getenv("ZHDB_NO_CHAIN_STREAM") == null and sel.where == null and sel.having == null and !sel.distinct and api.selWantsView(sel)) {
             var agg_sel = sel.*;
             agg_sel.from = .{ .table = cur };
             agg_sel.join = j2;
             agg_sel.more_joins = &.{};
             if (self.find(cur)) |lt2| {
                 if (self.find(j.table)) |rt2| {
-                    if (try self.joinAggregate(alloc, &agg_sel, j2, cur, lt2, rt2)) |res| {
+                    if (try joinAggregate(self, alloc, &agg_sel, j2, cur, lt2, rt2)) |res| {
                         const needs_empty_row = res.rows.len == 0 and sel.group_by.len == 0 and sel.having == null;
                         if (!needs_empty_row) {
                             if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] join stream-aggregate tail rows={d}\n", .{res.rows.len});
-                            if (cur_tmp) self.dropJoinTemp(cur);
+                            if (cur_tmp) dropJoinTemp(self, cur);
                             return res;
                         }
                     }
@@ -878,22 +835,22 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         const next_t = self.find(j.table) orelse return error.TableNotFound;
         const cur_rows: f64 = @floatFromInt(cur_t.rows.items.len);
         const rn2: f64 = @floatFromInt(next_t.rows.items.len);
-        const ndv2 = self.joinNdvAlias(j, lname, sel.where, cur_range, if (std.ascii.eqlIgnoreCase(cur, lname)) sel.alias else null, j.alias);
+        const ndv2 = joinNdvAlias(self, j, lname, sel.where, cur_range, if (std.ascii.eqlIgnoreCase(cur, lname)) sel.alias else null, j.alias);
         const base2: f64 = if (ndv2 > 0) 1.0 / ndv2 else 0.1;
-        const cur_sel = self.whereSelectivity(cur, sel.where);
-        const next_sel = self.whereSelectivity(j.table, sel.where);
+        const cur_sel = whereSelectivity(self, cur, sel.where);
+        const next_sel = whereSelectivity(self, j.table, sel.where);
         var pair_est: ?f64 = null;
         if (j.on.* == .binary) {
-            const lk = engine_mod.chainQualCol(cur_t, cur_quals.items, j.on.binary.lhs) orelse engine_mod.chainQualCol(cur_t, cur_quals.items, j.on.binary.rhs);
-            const rl = engine_mod.colOfSide(next_t, j.table, j.alias, j.on.binary.lhs);
-            const rr = engine_mod.colOfSide(next_t, j.table, j.alias, j.on.binary.rhs);
+            const lk = api.chainQualCol(cur_t, cur_quals.items, j.on.binary.lhs) orelse api.chainQualCol(cur_t, cur_quals.items, j.on.binary.rhs);
+            const rl = api.colOfSide(next_t, j.table, j.alias, j.on.binary.lhs);
+            const rr = api.colOfSide(next_t, j.table, j.alias, j.on.binary.rhs);
             const rk = rl orelse rr;
-            if (lk != null and rk != null) pair_est = self.estimateJoinPairs(cur_t, lk.?, next_t, rk.?);
+            if (lk != null and rk != null) pair_est = api.join_ops.estimateJoinPairs(self, cur_t, lk.?, next_t, rk.?);
         }
-        var step_est = if (pair_est) |pe| pe * cur_sel * next_sel else cur_rows * cur_sel * rn2 * next_sel * base2 * self.selCorrection(j.table);
+        var step_est = if (pair_est) |pe| pe * cur_sel * next_sel else cur_rows * cur_sel * rn2 * next_sel * base2 * api.runtime_ops.selCorrection(self, j.table);
         if (j.extra_eqs.len > 0) {
             const lalias2: ?[]const u8 = if (std.ascii.eqlIgnoreCase(cur, lname)) sel.alias else null;
-            step_est *= self.extraEstimate(
+            step_est *= api.join_ops.extraEstimate(self,
                 alloc,
                 j,
                 cur_t,
@@ -925,22 +882,22 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
             next_filt = null;
         }
         if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[chain] step -> {s}\n", .{j2.table});
-        _ = try self.execJoinImpl(alloc, &step, j2, false, cur_filt, next_filt, cur_quals.items);
-        const next = engine_mod.tls_kept_join orelse return error.UnsupportedJoin;
-        const step_actual: usize = if (self.tempTables().get(next)) |tp| tp.rows.items.len else 0;
-        self.recordJoinFeedback(j.table, step_est, step_actual);
+        _ = try api.join_ops.execJoinImpl(self, alloc, &step, j2, false, cur_filt, next_filt, cur_quals.items);
+        const next = api.tls_kept_join orelse return error.UnsupportedJoin;
+        const step_actual: usize = if (api.runtime_ops.tempTables(self).get(next)) |tp| tp.rows.items.len else 0;
+        api.runtime_ops.recordJoinFeedback(self, j.table, step_est, step_actual);
         if (std.c.getenv("ZHDB_EXPLAIN") != null) {
             std.debug.print("[plan] join step {s} est={d:.0} actual={d} sel_corr={d:.3}\n", .{
-                j.table, step_est, step_actual, self.selCorrection(j.table),
+                j.table, step_est, step_actual, api.runtime_ops.selCorrection(self, j.table),
             });
         }
         if (self.find(j.table)) |jt| {
-            const rk = engine_mod.keyCol(jt, j.on.binary.lhs) orelse engine_mod.keyCol(jt, j.on.binary.rhs);
+            const rk = api.core_ops.keyCol(jt, j.on.binary.lhs) orelse api.core_ops.keyCol(jt, j.on.binary.rhs);
             if (rk) |k4| {
                 if (k4 < jt.stats.len and jt.stats[k4].ndv > 0) {
                     if (cur_range == null) {
                         if (self.find(cur)) |lt3| {
-                            const lk = engine_mod.keyCol(lt3, j.on.binary.lhs) orelse engine_mod.keyCol(lt3, j.on.binary.rhs);
+                            const lk = api.core_ops.keyCol(lt3, j.on.binary.lhs) orelse api.core_ops.keyCol(lt3, j.on.binary.rhs);
                             if (lk) |k3| {
                                 if (k3 < lt3.stats.len and lt3.stats[k3].ndv > 0) cur_range = .{ lt3.stats[k3].min, lt3.stats[k3].max };
                             }
@@ -963,13 +920,13 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                 cur_quals.append(self.gpa, .{ .qual = j.table, .col = base_len + ci1 }) catch {};
             }
         }
-        if (cur_tmp) self.dropJoinTemp(cur);
+        if (cur_tmp) dropJoinTemp(self, cur);
         cur = next;
         cur_tmp = true;
         try order.append(self.gpa, j.table);
     }
     if (std.c.getenv("ZHDB_EXPLAIN") != null) {
-        const actual = if (self.tempTables().get(cur)) |tp| tp.rows.items.len else 0;
+        const actual = if (api.runtime_ops.tempTables(self).get(cur)) |tp| tp.rows.items.len else 0;
         std.debug.print("[plan] join rows est={d:.0} actual={d} (dp est {d:.0})\n", .{ exec_est, actual, rows[full] });
     }
     if (std.c.getenv("ZHDB_EXPLAIN") != null) {
@@ -977,14 +934,14 @@ pub fn execJoinChain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         for (order.items) |nm2| std.debug.print(" {s}", .{nm2});
         std.debug.print("\n", .{});
     }
-    defer if (cur_tmp) self.dropJoinTemp(cur);
+    defer if (cur_tmp) dropJoinTemp(self, cur);
     var final = sel.*;
     final.from = .{ .table = cur };
     final.join = null;
     final.more_joins = &.{};
     final.alias = null;
     final.alias_cols = &.{};
-    return self.execSelect(alloc, &final, true);
+    return api.exec_ops.execSelect(self, alloc, &final, true);
 }
 pub fn joinConnects(self: *Engine, cur: []const u8, cur_alias: ?[]const u8, j: sql.Join) bool {
     if (joinEqConnects(self, cur, cur_alias, j.table, j.alias, j.on)) return true;
@@ -999,15 +956,15 @@ fn joinEqConnects(self: *Engine, cur: []const u8, cur_alias: ?[]const u8, jtable
     if (e.* != .binary or e.binary.op != .eq) return false;
     const lt = self.find(cur) orelse return false;
     const rt = self.find(jtable) orelse return false;
-    const a_in_cur = engine_mod.colOfSide(lt, cur, cur_alias, e.binary.lhs) != null;
-    const b_in_cur = engine_mod.colOfSide(lt, cur, cur_alias, e.binary.rhs) != null;
-    const a_in_new = engine_mod.colOfSide(rt, jtable, jalias, e.binary.lhs) != null;
-    const b_in_new = engine_mod.colOfSide(rt, jtable, jalias, e.binary.rhs) != null;
+    const a_in_cur = api.colOfSide(lt, cur, cur_alias, e.binary.lhs) != null;
+    const b_in_cur = api.colOfSide(lt, cur, cur_alias, e.binary.rhs) != null;
+    const a_in_new = api.colOfSide(rt, jtable, jalias, e.binary.lhs) != null;
+    const b_in_new = api.colOfSide(rt, jtable, jalias, e.binary.rhs) != null;
     if (std.c.getenv("ZHDB_DBG_DP") != null) std.debug.print("[connect] cur={s}/{?s} new={s}/{?s} a={}{} b={}{}\n", .{ cur, cur_alias, jtable, jalias, a_in_cur, a_in_new, b_in_cur, b_in_new });
     return (a_in_cur and b_in_new) or (b_in_cur and a_in_new);
 }
 pub fn tableColOf(self: *Engine, table: []const u8, e: *sql.Expr) ?usize {
-    return self.tableColOfAlias(table, e, null);
+    return tableColOfAlias(self, table, e, null);
 }
 pub fn tableColOfAlias(self: *Engine, table: []const u8, e: *sql.Expr, alias: ?[]const u8) ?usize {
     const t = self.find(table) orelse return null;
@@ -1015,14 +972,14 @@ pub fn tableColOfAlias(self: *Engine, table: []const u8, e: *sql.Expr, alias: ?[
         .column => |name| blk: {
             if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
                 const q = name[0..dot];
-                const qb = stripSchema(q);
+                const qb = api.catalog_ops.stripSchema(q);
                 const ok = std.ascii.eqlIgnoreCase(q, table) or std.ascii.eqlIgnoreCase(qb, table) or
-                    std.ascii.eqlIgnoreCase(q, stripSchema(table)) or std.ascii.eqlIgnoreCase(qb, stripSchema(table)) or
+                    std.ascii.eqlIgnoreCase(q, api.catalog_ops.stripSchema(table)) or std.ascii.eqlIgnoreCase(qb, api.catalog_ops.stripSchema(table)) or
                     (alias != null and (std.ascii.eqlIgnoreCase(q, alias.?) or std.ascii.eqlIgnoreCase(qb, alias.?)));
                 if (!ok) break :blk null;
-                break :blk findCol(t, name[dot + 1 ..]);
+                break :blk api.core_ops.findCol(t, name[dot + 1 ..]);
             }
-            break :blk findCol(t, name);
+            break :blk api.core_ops.findCol(t, name);
         },
         .column_idx => |c| c.idx,
         else => null,
@@ -1035,12 +992,12 @@ pub fn filterEqColAlias(self: *Engine, where: ?*sql.Expr, table: []const u8, ali
     const e = where orelse return null;
     switch (e.*) {
         .binary => |b| {
-            if (b.op == .and_op) return self.filterEqColAlias(b.lhs, table, alias) orelse self.filterEqColAlias(b.rhs, table, alias);
+            if (b.op == .and_op) return filterEqColAlias(self, b.lhs, table, alias) orelse filterEqColAlias(self, b.rhs, table, alias);
             if (b.op != .eq) return null;
-            if (self.tableColOfAlias(table, b.lhs, alias)) |ci| {
+            if (tableColOfAlias(self, table, b.lhs, alias)) |ci| {
                 if (isLiteral(b.rhs)) return ci;
             }
-            if (self.tableColOfAlias(table, b.rhs, alias)) |ci| {
+            if (tableColOfAlias(self, table, b.rhs, alias)) |ci| {
                 if (isLiteral(b.lhs)) return ci;
             }
             return null;
@@ -1065,7 +1022,7 @@ pub fn exprTables(self: *Engine, e: *sql.Expr, names: []const []const u8, owner:
                     return;
                 }
                 if (self.find(names[idx.?])) |t| {
-                    if (findCol(t, name[dot + 1 ..]) == null) {
+                    if (api.core_ops.findCol(t, name[dot + 1 ..]) == null) {
                         ok.* = false;
                         return;
                     }
@@ -1074,7 +1031,7 @@ pub fn exprTables(self: *Engine, e: *sql.Expr, names: []const []const u8, owner:
                 var count: usize = 0;
                 for (names, 0..) |nm, i| {
                     if (self.find(nm)) |t| {
-                        if (findCol(t, name) != null) {
+                        if (api.core_ops.findCol(t, name) != null) {
                             count += 1;
                             idx = i;
                         }
@@ -1091,26 +1048,26 @@ pub fn exprTables(self: *Engine, e: *sql.Expr, names: []const []const u8, owner:
         },
         .column_idx => ok.* = false,
         .binary => |b| {
-            self.exprTables(b.lhs, names, owner, ok);
-            self.exprTables(b.rhs, names, owner, ok);
+            exprTables(self, b.lhs, names, owner, ok);
+            exprTables(self, b.rhs, names, owner, ok);
         },
-        .negate => |x| self.exprTables(x, names, owner, ok),
-        .not => |x| self.exprTables(x, names, owner, ok),
-        .is_null => |x| self.exprTables(x.operand, names, owner, ok),
+        .negate => |x| exprTables(self, x, names, owner, ok),
+        .not => |x| exprTables(self, x, names, owner, ok),
+        .is_null => |x| exprTables(self, x.operand, names, owner, ok),
         .like => |x| {
-            self.exprTables(x.operand, names, owner, ok);
-            self.exprTables(x.pattern, names, owner, ok);
+            exprTables(self, x.operand, names, owner, ok);
+            exprTables(self, x.pattern, names, owner, ok);
         },
         .in_list => |x| {
-            self.exprTables(x.operand, names, owner, ok);
-            for (x.items) |it| self.exprTables(it, names, owner, ok);
+            exprTables(self, x.operand, names, owner, ok);
+            for (x.items) |it| exprTables(self, it, names, owner, ok);
         },
         .between => |x| {
-            self.exprTables(x.operand, names, owner, ok);
-            self.exprTables(x.low, names, owner, ok);
-            self.exprTables(x.high, names, owner, ok);
+            exprTables(self, x.operand, names, owner, ok);
+            exprTables(self, x.low, names, owner, ok);
+            exprTables(self, x.high, names, owner, ok);
         },
-        .call => |c| for (c.args) |a| self.exprTables(a, names, owner, ok),
+        .call => |c| for (c.args) |a| exprTables(self, a, names, owner, ok),
         .in_subquery, .exists, .star, .star_table => ok.* = false,
         else => {},
     }
@@ -1119,8 +1076,8 @@ pub fn assignConjuncts(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, na
     switch (e.*) {
         .binary => |b| {
             if (b.op == .and_op) {
-                try self.assignConjuncts(alloc, b.lhs, names, out);
-                try self.assignConjuncts(alloc, b.rhs, names, out);
+                try assignConjuncts(self, alloc, b.lhs, names, out);
+                try assignConjuncts(self, alloc, b.rhs, names, out);
                 return;
             }
         },
@@ -1128,7 +1085,7 @@ pub fn assignConjuncts(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, na
     }
     var owner: ?usize = null;
     var ok = true;
-    self.exprTables(e, names, &owner, &ok);
+    exprTables(self, e, names, &owner, &ok);
     if (!ok or owner == null) return;
     const i = owner.?;
     if (out[i]) |prev| {
@@ -1140,7 +1097,7 @@ pub fn assignConjuncts(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, na
 pub fn buildJoinFilters(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, names: []const []const u8) ![]?*sql.Expr {
     const out = try alloc.alloc(?*sql.Expr, names.len);
     @memset(out, null);
-    if (sel.where) |w| try self.assignConjuncts(alloc, w, names, out);
+    if (sel.where) |w| try assignConjuncts(self, alloc, w, names, out);
     if (std.c.getenv("ZHDB_NO_JOIN_BIND") == null) {
         for (out, 0..) |maybe, i| {
             const tree = maybe orelse continue;
@@ -1152,7 +1109,7 @@ pub fn buildJoinFilters(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Selec
                 out[i] = null;
                 continue;
             };
-            engine_mod.bindExpr(copy, t.cols) catch {
+            api.bindExpr(copy, t.cols) catch {
                 out[i] = null;
                 continue;
             };
@@ -1161,45 +1118,45 @@ pub fn buildJoinFilters(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Selec
     }
     return out;
 }
-pub fn statEqSel(st: engine_mod.ColStat, k: i64) f64 {
+pub fn statEqSel(st: api.ColStat, k: i64) f64 {
     for (st.mcv) |m| {
         if (m.v == k) return m.freq;
     }
     const rest = @as(f64, @floatFromInt(@max(st.ndv - st.mcv.len, 1)));
     return @max(1.0 - st.mcv_mass, 1e-9) / rest;
 }
-pub fn statLtFrac(st: engine_mod.ColStat, k: i64) f64 {
+pub fn statLtFrac(st: api.ColStat, k: i64) f64 {
     if (st.hist.len < 2) return 0.5;
     var lo: usize = 0;
     while (lo < st.hist.len and st.hist[lo] < k) : (lo += 1) {}
     const denom: f64 = @floatFromInt(st.hist.len - 1);
     return std.math.clamp(@as(f64, @floatFromInt(lo)) / denom, 0.0, 1.0);
 }
-pub fn statStrEqSel(st: engine_mod.ColStat, s: []const u8) f64 {
+pub fn statStrEqSel(st: api.ColStat, s: []const u8) f64 {
     for (st.mcv_str) |m| {
         if (std.mem.eql(u8, m.s, s)) return m.freq;
     }
     const rest = @as(f64, @floatFromInt(@max(st.ndv - st.mcv_str.len, 1)));
     return @max(1.0 - st.mcv_str_mass, 1e-9) / rest;
 }
-pub fn statStrLtFrac(st: engine_mod.ColStat, s: []const u8) f64 {
+pub fn statStrLtFrac(st: api.ColStat, s: []const u8) f64 {
     if (st.hist_str.len < 2) return 0.5;
     var lo: usize = 0;
     while (lo < st.hist_str.len and std.mem.order(u8, st.hist_str[lo], s) == .lt) : (lo += 1) {}
     const denom: f64 = @floatFromInt(st.hist_str.len - 1);
     return std.math.clamp(@as(f64, @floatFromInt(lo)) / denom, 0.0, 1.0);
 }
-pub fn filterEqLitAlias(self: *Engine, where: ?*sql.Expr, table: []const u8, alias: ?[]const u8) ?struct { ci: usize, lit: Value } {
+pub fn filterEqLitAlias(self: *Engine, where: ?*sql.Expr, table: []const u8, alias: ?[]const u8) ?struct { ci: usize, lit: api.Value } {
     const e = where orelse return null;
     switch (e.*) {
         .binary => |b| {
-            if (b.op == .and_op) return self.filterEqLitAlias(b.lhs, table, alias) orelse self.filterEqLitAlias(b.rhs, table, alias);
+            if (b.op == .and_op) return filterEqLitAlias(self, b.lhs, table, alias) orelse filterEqLitAlias(self, b.rhs, table, alias);
             if (b.op != .eq) return null;
-            if (self.tableColOfAlias(table, b.lhs, alias)) |ci| {
+            if (tableColOfAlias(self, table, b.lhs, alias)) |ci| {
                 if (b.rhs.* == .int) return .{ .ci = ci, .lit = .{ .int = b.rhs.int } };
                 if (b.rhs.* == .string) return .{ .ci = ci, .lit = .{ .text = b.rhs.string } };
             }
-            if (self.tableColOfAlias(table, b.rhs, alias)) |ci| {
+            if (tableColOfAlias(self, table, b.rhs, alias)) |ci| {
                 if (b.lhs.* == .int) return .{ .ci = ci, .lit = .{ .int = b.lhs.int } };
                 if (b.lhs.* == .string) return .{ .ci = ci, .lit = .{ .text = b.lhs.string } };
             }
@@ -1208,13 +1165,13 @@ pub fn filterEqLitAlias(self: *Engine, where: ?*sql.Expr, table: []const u8, ali
         else => return null,
     }
 }
-pub fn ngramFreq(st: engine_mod.ColStat, a: u8, b: u8, c: u8) ?f64 {
+pub fn ngramFreq(st: api.ColStat, a: u8, b: u8, c: u8) ?f64 {
     for (st.ngram) |n| {
         if (n.g[0] == a and n.g[1] == b and n.g[2] == c) return n.freq;
     }
     return null;
 }
-pub fn suffixFreq(st: engine_mod.ColStat, s: []const u8) ?f64 {
+pub fn suffixFreq(st: api.ColStat, s: []const u8) ?f64 {
     if (s.len == 0 or s.len > 3) return null;
     for (st.suf) |e| {
         if (e.len != s.len) continue;
@@ -1229,7 +1186,7 @@ pub fn suffixFreq(st: engine_mod.ColStat, s: []const u8) ?f64 {
     }
     return null;
 }
-pub fn runSel(st: engine_mod.ColStat, run: []const u8) f64 {
+pub fn runSel(st: api.ColStat, run: []const u8) f64 {
     if (run.len >= 3) {
         var sel: f64 = 1.0;
         var found: usize = 0;
@@ -1247,7 +1204,7 @@ pub fn runSel(st: engine_mod.ColStat, run: []const u8) f64 {
     if (suffixFreq(st, run)) |f| return f;
     return 0.05;
 }
-pub fn statInfixLikeSel(st: engine_mod.ColStat, pat: []const u8) f64 {
+pub fn statInfixLikeSel(st: api.ColStat, pat: []const u8) f64 {
     var best: []const u8 = "";
     var last: []const u8 = "";
     var start: usize = 0;
@@ -1267,7 +1224,7 @@ pub fn statInfixLikeSel(st: engine_mod.ColStat, pat: []const u8) f64 {
     }
     return std.math.clamp(sel, 1e-4, 1.0);
 }
-pub fn statLikeSel(st: engine_mod.ColStat, pat: []const u8) f64 {
+pub fn statLikeSel(st: api.ColStat, pat: []const u8) f64 {
     var star: ?usize = null;
     for (pat, 0..) |ch, i| {
         if (ch == '%' or ch == '_') {
@@ -1303,13 +1260,13 @@ pub fn statLikeSel(st: engine_mod.ColStat, pat: []const u8) f64 {
     sel = @max(sel, m);
     return std.math.clamp(sel, 1e-6, 1.0);
 }
-pub fn ensureColStatQuick(self: *Engine, t: *Table, ci: usize) bool {
+pub fn ensureColStatQuick(self: *Engine, t: *api.Table, ci: usize) bool {
     if (ci >= t.cols.len) return false;
     if (ci < t.stats.len and (t.stats[ci].ndv > 0 or t.stats[ci].min != t.stats[ci].max)) return true;
     const ct = self.findColumnar(t.name) orelse return false;
     if (ci >= ct.cols.len) return false;
     if (t.stats.len != t.cols.len) {
-        const grown = self.gpa.alloc(engine_mod.ColStat, t.cols.len) catch return false;
+        const grown = self.gpa.alloc(api.ColStat, t.cols.len) catch return false;
         @memset(grown, .{});
         const n = @min(t.stats.len, grown.len);
         @memcpy(grown[0..n], t.stats[0..n]);
@@ -1334,7 +1291,7 @@ pub fn ensureColStatQuick(self: *Engine, t: *Table, ci: usize) bool {
             var have = false;
             for (v) |x| {
                 if (std.math.isNan(x)) continue;
-                const k = engine_mod.f64Key(x);
+                const k = api.f64Key(x);
                 if (!have) {
                     st.min = k;
                     st.max = k;
@@ -1445,11 +1402,11 @@ pub fn crossAliasOr(e: *sql.Expr, al: ?[]const u8, ar: ?[]const u8, table: []con
         else => false,
     };
 }
-pub fn orUnionOnTable(self: *Engine, t: *Table, where: *sql.Expr) ?f64 {
+pub fn orUnionOnTable(self: *Engine, t: *api.Table, where: *sql.Expr) ?f64 {
     var tmp = std.heap.ArenaAllocator.init(self.gpa);
     defer tmp.deinit();
     const bound = sql.cloneExpr(tmp.allocator(), where) catch return null;
-    engine_mod.bindExpr(bound, t.cols) catch return null;
+    api.bindExpr(bound, t.cols) catch return null;
     const ct = self.findColumnar(t.name);
     var n: usize = t.rows.items.len;
     if (n == 0) {
@@ -1464,12 +1421,12 @@ pub fn orUnionOnTable(self: *Engine, t: *Table, where: *sql.Expr) ?f64 {
     if (t.rows.items.len > 0) {
         while (i < n) : (i += step) {
             samp += 1;
-            if (engine_mod.evalPredRow(bound, t.rows.items[i])) hits += 1;
+            if (api.evalPredRow(bound, t.rows.items[i])) hits += 1;
         }
     } else if (ct) |c| {
         while (i < n) : (i += step) {
             samp += 1;
-            if (engine_mod.evalPredCtx(.{ .col = c }, bound, i)) hits += 1;
+            if (api.evalPredCtx(.{ .col = c }, bound, i)) hits += 1;
         }
     }
     if (samp == 0) return null;
@@ -1477,7 +1434,7 @@ pub fn orUnionOnTable(self: *Engine, t: *Table, where: *sql.Expr) ?f64 {
     if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[stats] {s}: cross-alias or union hits={d}/{d} = {d:.4}\n", .{ t.name, hits, samp, frac });
     return frac;
 }
-pub fn selfJoinUnionPairs(self: *Engine, t: *Table, where: *sql.Expr, key_col: usize) ?f64 {
+pub fn selfJoinUnionPairs(self: *Engine, t: *api.Table, where: *sql.Expr, key_col: usize) ?f64 {
     const ct = self.findColumnar(t.name) orelse return null;
     if (key_col >= ct.cols.len or key_col >= ct.data.len) return null;
     const n = ct.nrows;
@@ -1485,7 +1442,7 @@ pub fn selfJoinUnionPairs(self: *Engine, t: *Table, where: *sql.Expr, key_col: u
     var tmp = std.heap.ArenaAllocator.init(self.gpa);
     defer tmp.deinit();
     const bound = sql.cloneExpr(tmp.allocator(), where) catch return null;
-    engine_mod.bindExpr(bound, t.cols) catch return null;
+    api.bindExpr(bound, t.cols) catch return null;
     const Agg = struct { f: u32 = 0, u: u32 = 0 };
     const cap: usize = 500_000;
     var pairs: f64 = 0;
@@ -1502,7 +1459,7 @@ pub fn selfJoinUnionPairs(self: *Engine, t: *Table, where: *sql.Expr, key_col: u
                     gop.value_ptr.* = .{};
                 }
                 gop.value_ptr.f += 1;
-                if (engine_mod.evalPredCtx(.{ .col = ct }, bound, ri)) gop.value_ptr.u += 1;
+                if (api.evalPredCtx(.{ .col = ct }, bound, ri)) gop.value_ptr.u += 1;
             }
             var it = m.valueIterator();
             while (it.next()) |a| pairs += @as(f64, @floatFromInt(a.u)) * @as(f64, @floatFromInt(a.f));
@@ -1513,13 +1470,13 @@ pub fn selfJoinUnionPairs(self: *Engine, t: *Table, where: *sql.Expr, key_col: u
             var ri: usize = 0;
             while (ri < n) : (ri += 1) {
                 if (ct.isDeleted(ri) or ct.isNull(key_col, ri)) continue;
-                const gop = m.getOrPut(engine_mod.f64Key(v[ri])) catch return null;
+                const gop = m.getOrPut(api.f64Key(v[ri])) catch return null;
                 if (!gop.found_existing) {
                     if (m.count() > cap) return null;
                     gop.value_ptr.* = .{};
                 }
                 gop.value_ptr.f += 1;
-                if (engine_mod.evalPredCtx(.{ .col = ct }, bound, ri)) gop.value_ptr.u += 1;
+                if (api.evalPredCtx(.{ .col = ct }, bound, ri)) gop.value_ptr.u += 1;
             }
             var it = m.valueIterator();
             while (it.next()) |a| pairs += @as(f64, @floatFromInt(a.u)) * @as(f64, @floatFromInt(a.f));
@@ -1536,7 +1493,7 @@ pub fn selfJoinUnionPairs(self: *Engine, t: *Table, where: *sql.Expr, key_col: u
                     gop.value_ptr.* = .{};
                 }
                 gop.value_ptr.f += 1;
-                if (engine_mod.evalPredCtx(.{ .col = ct }, bound, ri)) gop.value_ptr.u += 1;
+                if (api.evalPredCtx(.{ .col = ct }, bound, ri)) gop.value_ptr.u += 1;
             }
             var it = m.valueIterator();
             while (it.next()) |a| pairs += @as(f64, @floatFromInt(a.u)) * @as(f64, @floatFromInt(a.f));
@@ -1614,7 +1571,7 @@ pub fn collectInSubqueries(e: *sql.Expr, out: *std.ArrayList(*sql.Expr), alloc: 
         else => {},
     }
 }
-pub fn destroyOrReqSubs(self: *Engine, r: *engine_mod.OrReq) void {
+pub fn destroyOrReqSubs(self: *Engine, r: *api.OrReq) void {
     if (r.pred_arena) |ar| {
         ar.deinit();
         self.gpa.destroy(ar);
@@ -1637,14 +1594,14 @@ pub fn destroyOrReqSubs(self: *Engine, r: *engine_mod.OrReq) void {
 }
 pub fn materializeRangeMap(
     self: *Engine,
-    acc: *engine_mod.RangeAcc,
+    acc: *api.RangeAcc,
     key_arena: std.mem.Allocator,
-) ?*std.StringHashMap(engine_mod.RangeBound) {
-    const map = self.gpa.create(std.StringHashMap(engine_mod.RangeBound)) catch return null;
-    map.* = std.StringHashMap(engine_mod.RangeBound).init(self.gpa);
+) ?*std.StringHashMap(api.RangeBound) {
+    const map = self.gpa.create(std.StringHashMap(api.RangeBound)) catch return null;
+    map.* = std.StringHashMap(api.RangeBound).init(self.gpa);
     const no_keys = std.c.getenv("ZHDB_NO_IVL_KEYS") != null;
-    var budget: usize = engine_mod.RANGE_KEY_BUDGET;
-    var str_budget: usize = engine_mod.RANGE_STR_BUDGET;
+    var budget: usize = api.RANGE_KEY_BUDGET;
+    var str_budget: usize = api.RANGE_STR_BUDGET;
     var stored: usize = 0;
     var stored_str: usize = 0;
     var it = acc.nums.iterator();
@@ -1732,17 +1689,17 @@ pub fn materializeRangeMap(
         std.debug.print("[stats] ivl keys values={d} stored={d}/{d} str_bytes={d}/{d}\n", .{
             acc.nums.count() + acc.strs.count(),
             stored,
-            engine_mod.RANGE_KEY_BUDGET,
+            api.RANGE_KEY_BUDGET,
             stored_str,
-            engine_mod.RANGE_STR_BUDGET,
+            api.RANGE_STR_BUDGET,
         });
     }
     return map;
 }
 pub fn buildRangeOrSubSet(
     self: *Engine,
-    t: *Table,
-    ss: *engine_mod.OrSubSet,
+    t: *api.Table,
+    ss: *api.OrSubSet,
     x: anytype,
     ta: std.mem.Allocator,
     key_arena: std.mem.Allocator,
@@ -1757,18 +1714,18 @@ pub fn buildRangeOrSubSet(
     sub2.items = ta.alloc(sql.SelectItem, 2) catch return false;
     sub2.items[0] = .{ .expr = sub.items[0].expr, .alias = null };
     sub2.items[1] = .{ .expr = inner_key, .alias = null };
-    sub2.where = engine_mod.andAll(ta, preds) catch return false;
+    sub2.where = api.andAll(ta, preds) catch return false;
     sub2.order_by = &.{};
     sub2.limit = null;
     sub2.offset = null;
     sub2.distinct = false;
-    const res = self.execSelect(ta, &sub2, false) catch return false;
+    const res = api.exec_ops.execSelect(self, ta, &sub2, false) catch return false;
     if (res.columns.len < 2) return false;
     if (ss.range_map) |old_map| {
         old_map.deinit();
         self.gpa.destroy(old_map);
     }
-    var acc = engine_mod.RangeAcc.init(ta);
+    var acc = api.RangeAcc.init(ta);
     defer acc.deinit(ta);
     for (res.rows) |row| {
         if (row[0] == .null) {
@@ -1778,7 +1735,7 @@ pub fn buildRangeOrSubSet(
         if (row[1] == .null) continue;
         var key = std.ArrayList(u8).empty;
         defer key.deinit(ta);
-        const ok = engine_mod.appendKeyPart(&key, row[0], ta) catch false;
+        const ok = api.appendKeyPart(&key, row[0], ta) catch false;
         if (!ok) continue;
         switch (row[1]) {
             .int => |i| acc.addNum(ta, key.items, @floatFromInt(i)),
@@ -1789,13 +1746,13 @@ pub fn buildRangeOrSubSet(
             .null => {},
         }
     }
-    const map = self.materializeRangeMap(&acc, key_arena) orelse return false;
+    const map = materializeRangeMap(self, &acc, key_arena) orelse return false;
     const kc = sql.cloneExprDeep(key_arena, outer_key) catch {
         map.deinit();
         self.gpa.destroy(map);
         return false;
     };
-    engine_mod.bindExpr(kc, t.cols) catch {
+    api.bindExpr(kc, t.cols) catch {
         map.deinit();
         self.gpa.destroy(map);
         return false;
@@ -1810,8 +1767,8 @@ pub fn buildRangeOrSubSet(
 }
 pub fn buildOrSubSet(
     self: *Engine,
-    t: *Table,
-    ss: *engine_mod.OrSubSet,
+    t: *api.Table,
+    ss: *api.OrSubSet,
     key_arena: std.mem.Allocator,
     persist: std.mem.Allocator,
 ) bool {
@@ -1832,8 +1789,8 @@ pub fn buildOrSubSet(
     var tmp = std.heap.ArenaAllocator.init(self.gpa);
     defer tmp.deinit();
     const ta = tmp.allocator();
-    if (engine_mod.checkSubqueryScope(x.sub)) |_| {
-        const res = self.execSelect(ta, x.sub, false) catch return false;
+    if (api.checkSubqueryScope(x.sub)) |_| {
+        const res = api.exec_ops.execSelect(self, ta, x.sub, false) catch return false;
         if (res.columns.len == 0) return false;
         for (res.rows) |row| {
             if (row[0] == .null) {
@@ -1842,7 +1799,7 @@ pub fn buildOrSubSet(
             }
             var key = std.ArrayList(u8).empty;
             defer key.deinit(ta);
-            const ok = engine_mod.appendKeyPart(&key, row[0], ta) catch false;
+            const ok = api.appendKeyPart(&key, row[0], ta) catch false;
             if (!ok) continue;
             const dup = key_arena.dupe(u8, key.items) catch continue;
             ss.set.put(dup, {}) catch {};
@@ -1851,24 +1808,24 @@ pub fn buildOrSubSet(
     } else |_| {}
     const sub = x.sub;
     if (sub.join != null or sub.group_by.len != 0 or sub.having != null or sub.union_all != null) return false;
-    const allowed = engine_mod.scopeNames(ta, sub) catch return false;
-    if (sub.items.len != 1 or engine_mod.refsOuter(sub.items[0].expr, allowed)) return false;
+    const allowed = api.scopeNames(ta, sub) catch return false;
+    if (sub.items.len != 1 or api.refsOuter(sub.items[0].expr, allowed)) return false;
     var outer_keys = std.ArrayList(*sql.Expr).empty;
     var inner_items = std.ArrayList(*sql.Expr).empty;
     var preds = std.ArrayList(*sql.Expr).empty;
     outer_keys.append(ta, x.operand) catch return false;
     inner_items.append(ta, sub.items[0].expr) catch return false;
-    var range_cs: [2]?engine_mod.RangeCorr = @splat(null);
+    var range_cs: [2]?api.RangeCorr = @splat(null);
     var range_n: u8 = 0;
     if (sub.where) |w| {
-        const ok = engine_mod.splitCorrelated(ta, w, allowed, &outer_keys, &inner_items, &preds, &range_cs, &range_n) catch false;
+        const ok = api.splitCorrelated(ta, w, allowed, &outer_keys, &inner_items, &preds, &range_cs, &range_n) catch false;
         if (!ok) {
             var inner_r: ?*sql.Expr = null;
             var outer_r: ?*sql.Expr = null;
             var rop: ?sql.BinOp = null;
             var rpreds = std.ArrayList(*sql.Expr).empty;
-            const ok2 = engine_mod.splitRangeCorrelated(ta, w, allowed, &inner_r, &outer_r, &rop, &rpreds) catch false;
-            if (ok2 and inner_r != null and outer_r != null and rop != null) return self.buildRangeOrSubSet(t, ss, x, ta, key_arena, inner_r.?, outer_r.?, rop.?, rpreds.items);
+            const ok2 = api.splitRangeCorrelated(ta, w, allowed, &inner_r, &outer_r, &rop, &rpreds) catch false;
+            if (ok2 and inner_r != null and outer_r != null and rop != null) return buildRangeOrSubSet(self, t, ss, x, ta, key_arena, inner_r.?, outer_r.?, rop.?, rpreds.items);
             return false;
         }
     }
@@ -1876,7 +1833,7 @@ pub fn buildOrSubSet(
     if (range_n == 2) {
         const a = range_cs[0].?.inner;
         const b = range_cs[1].?.inner;
-        if (engine_mod.exprHash(a) != engine_mod.exprHash(b)) return false;
+        if (api.exprHash(a) != api.exprHash(b)) return false;
     }
     const nkeys = inner_items.items.len;
     const nproj = nkeys + (if (range_n > 0) @as(usize, 1) else 0);
@@ -1884,15 +1841,15 @@ pub fn buildOrSubSet(
     sub2.items = ta.alloc(sql.SelectItem, nproj) catch return false;
     for (inner_items.items, 0..) |it, i| sub2.items[i] = .{ .expr = it, .alias = null };
     if (range_n > 0) sub2.items[nkeys] = .{ .expr = range_cs[0].?.inner, .alias = null };
-    sub2.where = engine_mod.andAll(ta, preds.items) catch return false;
+    sub2.where = api.andAll(ta, preds.items) catch return false;
     sub2.order_by = &.{};
     sub2.limit = null;
     sub2.offset = null;
     sub2.distinct = false;
-    const res = self.execSelect(ta, &sub2, false) catch return false;
+    const res = api.exec_ops.execSelect(self, ta, &sub2, false) catch return false;
     if (res.columns.len < nproj) return false;
     if (range_n > 0) {
-        var acc = engine_mod.RangeAcc.init(ta);
+        var acc = api.RangeAcc.init(ta);
         defer acc.deinit(ta);
         for (res.rows) |row| {
             var any_null = false;
@@ -1911,7 +1868,7 @@ pub fn buildOrSubSet(
                     key_ok = false;
                     break;
                 };
-                const okk = engine_mod.appendKeyPart(&key, v, ta) catch false;
+                const okk = api.appendKeyPart(&key, v, ta) catch false;
                 if (!okk) {
                     key_ok = false;
                     break;
@@ -1927,7 +1884,7 @@ pub fn buildOrSubSet(
                 .null => {},
             }
         }
-        const map = self.materializeRangeMap(&acc, key_arena) orelse return false;
+        const map = materializeRangeMap(self, &acc, key_arena) orelse return false;
         var ok_all = true;
         var i: usize = 0;
         while (i < range_n) : (i += 1) {
@@ -1936,7 +1893,7 @@ pub fn buildOrSubSet(
                 ok_all = false;
                 break;
             };
-            engine_mod.bindExpr(rkc, t.cols) catch {
+            api.bindExpr(rkc, t.cols) catch {
                 ok_all = false;
                 break;
             };
@@ -1964,7 +1921,7 @@ pub fn buildOrSubSet(
             defer key.deinit(ta);
             for (row, 0..) |v, i| {
                 if (i > 0) key.append(ta, 0x1f) catch return false;
-                const ok = engine_mod.appendKeyPart(&key, v, ta) catch false;
+                const ok = api.appendKeyPart(&key, v, ta) catch false;
                 if (!ok) {
                     any_null = true;
                     break;
@@ -1978,14 +1935,14 @@ pub fn buildOrSubSet(
     const keys = key_arena.alloc(*sql.Expr, outer_keys.items.len) catch return false;
     for (outer_keys.items, 0..) |k, i| {
         const kc = sql.cloneExprDeep(key_arena, k) catch return false;
-        engine_mod.bindExpr(kc, t.cols) catch return false;
+        api.bindExpr(kc, t.cols) catch return false;
         keys[i] = kc;
     }
     ss.keys = keys;
     _ = persist;
     return true;
 }
-pub fn refreshOrReq(self: *Engine, t: *Table, r: *engine_mod.OrReq) void {
+pub fn refreshOrReq(self: *Engine, t: *api.Table, r: *api.OrReq) void {
     r.done = false;
     r.sampled = 0;
     r.a_cnt = 0;
@@ -1996,13 +1953,13 @@ pub fn refreshOrReq(self: *Engine, t: *Table, r: *engine_mod.OrReq) void {
             _ = ar.reset(.retain_capacity);
             const ka = ar.allocator();
             for (r.subs.items) |*ss| {
-                _ = self.buildOrSubSet(t, ss, ka, ka);
+                _ = buildOrSubSet(self, t, ss, ka, ka);
             }
         }
     }
-    r.ver = self.orReqVers(r);
+    r.ver = orReqVers(self, r);
     {
-        const nb = self.orReqBytes(r);
+        const nb = orReqBytes(self, r);
         t.or_bytes = t.or_bytes -| r.bytes;
         t.or_bytes += nb;
         r.bytes = nb;
@@ -2015,13 +1972,13 @@ pub fn refreshOrReq(self: *Engine, t: *Table, r: *engine_mod.OrReq) void {
             r.bytes,
         });
     }
-    self.measureOrReq(t, r);
+    measureOrReq(self, t, r);
 }
-pub fn measureOrReq(self: *Engine, t: *Table, r: *engine_mod.OrReq) void {
+pub fn measureOrReq(self: *Engine, t: *api.Table, r: *api.OrReq) void {
     if (r.done) return;
-    const prev_subq = engine_mod.or_subq;
-    defer engine_mod.or_subq = prev_subq;
-    var matches = std.ArrayList(engine_mod.OrSubq).empty;
+    const prev_subq = api.or_subq;
+    defer api.or_subq = prev_subq;
+    var matches = std.ArrayList(api.OrSubq).empty;
     defer matches.deinit(self.gpa);
     for (r.subs.items) |*ss| {
         matches.append(self.gpa, .{
@@ -2035,7 +1992,7 @@ pub fn measureOrReq(self: *Engine, t: *Table, r: *engine_mod.OrReq) void {
             .range_n = ss.range_n,
         }) catch {};
     }
-    if (matches.items.len > 0) engine_mod.or_subq = matches.items;
+    if (matches.items.len > 0) api.or_subq = matches.items;
     const ct = self.findColumnar(t.name);
     var n: usize = t.rows.items.len;
     if (n == 0) {
@@ -2052,8 +2009,8 @@ pub fn measureOrReq(self: *Engine, t: *Table, r: *engine_mod.OrReq) void {
     if (t.rows.items.len > 0) {
         while (i < n) : (i += step) {
             const row = t.rows.items[i];
-            const av = engine_mod.evalPredRow(r.a, row);
-            const bv = engine_mod.evalPredRow(r.b, row);
+            const av = api.evalPredRow(r.a, row);
+            const bv = api.evalPredRow(r.b, row);
             samp += 1;
             if (av) {
                 ac += 1;
@@ -2063,8 +2020,8 @@ pub fn measureOrReq(self: *Engine, t: *Table, r: *engine_mod.OrReq) void {
         }
     } else if (ct) |c| {
         while (i < n) : (i += step) {
-            const av = engine_mod.evalPredCtx(.{ .col = c }, r.a, i);
-            const bv = engine_mod.evalPredCtx(.{ .col = c }, r.b, i);
+            const av = api.evalPredCtx(.{ .col = c }, r.a, i);
+            const bv = api.evalPredCtx(.{ .col = c }, r.b, i);
             samp += 1;
             if (av) {
                 ac += 1;
@@ -2101,28 +2058,28 @@ pub fn bumpTableVer(self: *Engine, name: []const u8) void {
         gop.value_ptr.* +%= 1;
     }
 }
-pub fn orReqVers(self: *Engine, r: *const engine_mod.OrReq) u64 {
+pub fn orReqVers(self: *Engine, r: *const api.OrReq) u64 {
     var h: u64 = 0xcbf29ce484222325;
     for (r.tables) |n| {
-        h = engine_mod.mixStr(h, n);
-        h = engine_mod.mixHash(h, self.table_ver.get(n) orelse 0);
+        h = api.mixStr(h, n);
+        h = api.mixHash(h, self.table_ver.get(n) orelse 0);
     }
     return h;
 }
 pub fn orMemBudget(self: *Engine) usize {
     _ = self;
     if (std.c.getenv("ZHDB_OR_MEM")) |v| {
-        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch engine_mod.OR_MEM_BUDGET;
+        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch api.OR_MEM_BUDGET;
     }
-    return engine_mod.OR_MEM_BUDGET;
+    return api.OR_MEM_BUDGET;
 }
 pub fn nextOrStamp(self: *Engine) u64 {
     self.or_tick +%= 1;
     return self.or_tick;
 }
-pub fn orReqBytes(self: *Engine, r: *const engine_mod.OrReq) usize {
+pub fn orReqBytes(self: *Engine, r: *const api.OrReq) usize {
     _ = self;
-    var n: usize = 128 + engine_mod.exprBytesOf(r.a) + engine_mod.exprBytesOf(r.b);
+    var n: usize = 128 + api.exprBytesOf(r.a) + api.exprBytesOf(r.b);
     for (r.subs.items) |ss| {
         n += 96;
         var it = ss.set.keyIterator();
@@ -2139,8 +2096,8 @@ pub fn orReqBytes(self: *Engine, r: *const engine_mod.OrReq) usize {
     }
     return n;
 }
-pub fn evictOrReq(self: *Engine, t: *Table, need: usize) void {
-    const budget = self.orMemBudget();
+pub fn evictOrReq(self: *Engine, t: *api.Table, need: usize) void {
+    const budget = orMemBudget(self);
     var evicted: usize = 0;
     while (t.or_req.items.len > 0 and t.or_bytes + need > budget) {
         var bi: usize = 0;
@@ -2153,7 +2110,7 @@ pub fn evictOrReq(self: *Engine, t: *Table, need: usize) void {
         }
         var ev = t.or_req.swapRemove(bi);
         t.or_bytes -= @min(t.or_bytes, ev.bytes);
-        self.destroyOrReqSubs(&ev);
+        destroyOrReqSubs(self, &ev);
         evicted += 1;
     }
     if (std.c.getenv("ZHDB_EXPLAIN") != null and evicted > 0) {
@@ -2166,16 +2123,16 @@ pub fn evictOrReq(self: *Engine, t: *Table, need: usize) void {
         });
     }
 }
-pub fn orJointFrac(self: *Engine, t: *Table, lhs: *sql.Expr, rhs: *sql.Expr) ?f64 {
+pub fn orJointFrac(self: *Engine, t: *api.Table, lhs: *sql.Expr, rhs: *sql.Expr) ?f64 {
     if (std.c.getenv("ZHDB_NO_OR_STATS") != null) return null;
     if (!orExprSupported(lhs) or !orExprSupported(rhs)) return null;
-    const ha = engine_mod.exprHash(lhs);
-    const hb = engine_mod.exprHash(rhs);
+    const ha = api.exprHash(lhs);
+    const hb = api.exprHash(rhs);
     for (t.or_req.items) |*r| {
         if (!((r.ha == ha and r.hb == hb) or (r.ha == hb and r.hb == ha))) continue;
-        r.stamp = self.nextOrStamp();
-        if (self.orReqVers(r) != r.ver) self.refreshOrReq(t, r);
-        if (!r.done) self.measureOrReq(t, r);
+        r.stamp = nextOrStamp(self);
+        if (orReqVers(self, r) != r.ver) refreshOrReq(self, t, r);
+        if (!r.done) measureOrReq(self, t, r);
         if (!r.done or r.sampled == 0) return null;
         const smp: f64 = @floatFromInt(r.sampled);
         const a: f64 = @floatFromInt(r.a_cnt);
@@ -2192,7 +2149,7 @@ pub fn orJointFrac(self: *Engine, t: *Table, lhs: *sql.Expr, rhs: *sql.Expr) ?f6
         return null;
     };
     dupeStringLits(arena, ra);
-    engine_mod.bindExpr(ra, t.cols) catch {
+    api.bindExpr(ra, t.cols) catch {
         pred_arena.deinit();
         self.gpa.destroy(pred_arena);
         return null;
@@ -2203,12 +2160,12 @@ pub fn orJointFrac(self: *Engine, t: *Table, lhs: *sql.Expr, rhs: *sql.Expr) ?f6
         return null;
     };
     dupeStringLits(arena, rb);
-    engine_mod.bindExpr(rb, t.cols) catch {
+    api.bindExpr(rb, t.cols) catch {
         pred_arena.deinit();
         self.gpa.destroy(pred_arena);
         return null;
     };
-    var req = engine_mod.OrReq{ .a = ra, .b = rb, .ha = ha, .hb = hb, .pred_arena = pred_arena };
+    var req = api.OrReq{ .a = ra, .b = rb, .ha = ha, .hb = hb, .pred_arena = pred_arena };
     var nodes = std.ArrayList(*sql.Expr).empty;
     defer nodes.deinit(self.gpa);
     collectInSubqueries(ra, &nodes, self.gpa);
@@ -2223,44 +2180,44 @@ pub fn orJointFrac(self: *Engine, t: *Table, lhs: *sql.Expr, rhs: *sql.Expr) ?f6
         switch (se.*) {
             .in_subquery => |*x| {
                 const deep = sql.cloneSelectDeep(arena, x.sub) catch {
-                    self.destroyOrReqSubs(&req);
+                    destroyOrReqSubs(self, &req);
                     return null;
                 };
                 x.sub = deep;
-                engine_mod.collectSelectTables(deep, &tbl_names, self.gpa);
+                api.collectSelectTables(deep, &tbl_names, self.gpa);
             },
             else => continue,
         }
-        var ss = engine_mod.OrSubSet{
+        var ss = api.OrSubSet{
             .node = se,
             .set = std.StringHashMap(void).init(self.gpa),
             .has_null = false,
         };
-        if (!self.buildOrSubSet(t, &ss, key_arena.allocator(), arena)) {
+        if (!buildOrSubSet(self, t, &ss, key_arena.allocator(), arena)) {
             ss.set.deinit();
-            self.destroyOrReqSubs(&req);
+            destroyOrReqSubs(self, &req);
             return null;
         }
         req.subs.append(self.gpa, ss) catch {
             ss.set.deinit();
-            self.destroyOrReqSubs(&req);
+            destroyOrReqSubs(self, &req);
             return null;
         };
     }
     {
         const names = arena.alloc([]const u8, tbl_names.items.len) catch {
-            self.destroyOrReqSubs(&req);
+            destroyOrReqSubs(self, &req);
             return null;
         };
         @memcpy(names, tbl_names.items);
         req.tables = names;
-        req.ver = self.orReqVers(&req);
+        req.ver = orReqVers(self, &req);
     }
-    req.bytes = self.orReqBytes(&req);
-    req.stamp = self.nextOrStamp();
-    self.evictOrReq(t, req.bytes);
+    req.bytes = orReqBytes(self, &req);
+    req.stamp = nextOrStamp(self);
+    evictOrReq(self, t, req.bytes);
     t.or_req.append(self.gpa, req) catch {
-        self.destroyOrReqSubs(&req);
+        destroyOrReqSubs(self, &req);
         return null;
     };
     t.or_bytes += req.bytes;
@@ -2268,11 +2225,11 @@ pub fn orJointFrac(self: *Engine, t: *Table, lhs: *sql.Expr, rhs: *sql.Expr) ?f6
         std.debug.print("[stats] or request recorded (resident={d} bytes={d} budget={d})\n", .{
             t.or_req.items.len,
             t.or_bytes,
-            self.orMemBudget(),
+            orMemBudget(self),
         });
     }
     const back = &t.or_req.items[t.or_req.items.len - 1];
-    self.measureOrReq(t, back);
+    measureOrReq(self, t, back);
     if (back.done and back.sampled > 0) {
         const smp: f64 = @floatFromInt(back.sampled);
         const a: f64 = @floatFromInt(back.a_cnt);
@@ -2283,7 +2240,7 @@ pub fn orJointFrac(self: *Engine, t: *Table, lhs: *sql.Expr, rhs: *sql.Expr) ?f6
     return null;
 }
 pub fn whereSelectivity(self: *Engine, table: []const u8, where: ?*sql.Expr) f64 {
-    return self.whereSelectivityAlias(table, where, null);
+    return whereSelectivityAlias(self, table, where, null);
 }
 pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr, alias: ?[]const u8) f64 {
     const e = where orelse return 1.0;
@@ -2291,7 +2248,7 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
     switch (e.*) {
         .like => |l| {
             if (l.pattern.* == .string) {
-                if (self.tableColOfAlias(table, l.operand, alias)) |ci| {
+                if (tableColOfAlias(self, table, l.operand, alias)) |ci| {
                     if (ci < t.stats.len) {
                         const sel = statLikeSel(t.stats[ci], l.pattern.string);
                         if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] like col={d} pat={s} sel={d:.3} mcv={d} hist={d}\n", .{ ci, l.pattern.string, sel, t.stats[ci].mcv_str.len, t.stats[ci].hist_str.len });
@@ -2302,8 +2259,8 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
             return 1.0;
         },
         .in_list => |l| {
-            const ci = self.tableColOfAlias(table, l.operand, alias) orelse return 1.0;
-            _ = self.ensureColStatQuick(t, ci);
+            const ci = tableColOfAlias(self, table, l.operand, alias) orelse return 1.0;
+            _ = ensureColStatQuick(self, t, ci);
             if (ci >= t.stats.len) return 1.0;
             const st = t.stats[ci];
             var sel: f64 = 0;
@@ -2318,8 +2275,8 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
             return if (l.negated) @max(1.0 - sel, 1e-6) else sel;
         },
         .between => |bt| {
-            const ci = self.tableColOfAlias(table, bt.operand, alias) orelse return 1.0;
-            _ = self.ensureColStatQuick(t, ci);
+            const ci = tableColOfAlias(self, table, bt.operand, alias) orelse return 1.0;
+            _ = ensureColStatQuick(self, t, ci);
             if (ci >= t.stats.len) return 1.0;
             const st = t.stats[ci];
             var sel: f64 = 0.3;
@@ -2340,28 +2297,28 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
                 const a_here = exprBelongsTo(b.lhs, table, alias);
                 const b_here = exprBelongsTo(b.rhs, table, alias);
                 if (!a_here and !b_here) return 1.0;
-                if (!b_here) return self.whereSelectivityAlias(table, b.lhs, alias);
-                if (!a_here) return self.whereSelectivityAlias(table, b.rhs, alias);
-                if (self.orJointFrac(t, b.lhs, b.rhs)) |union_frac| {
+                if (!b_here) return whereSelectivityAlias(self, table, b.lhs, alias);
+                if (!a_here) return whereSelectivityAlias(self, table, b.rhs, alias);
+                if (orJointFrac(self, t, b.lhs, b.rhs)) |union_frac| {
                     return std.math.clamp(union_frac, 0.0, 1.0);
                 }
-                const sa = self.whereSelectivityAlias(table, b.lhs, alias);
-                const sb = self.whereSelectivityAlias(table, b.rhs, alias);
+                const sa = whereSelectivityAlias(self, table, b.lhs, alias);
+                const sb = whereSelectivityAlias(self, table, b.rhs, alias);
                 return std.math.clamp(sa + sb - sa * sb, 0.0, 1.0);
             }
-            if (b.op == .and_op) return self.whereSelectivityAlias(table, b.lhs, alias) * self.whereSelectivityAlias(table, b.rhs, alias);
-            const col = self.tableColOfAlias(table, b.lhs, alias) orelse self.tableColOfAlias(table, b.rhs, alias) orelse return 1.0;
-            _ = self.ensureColStatQuick(t, col);
+            if (b.op == .and_op) return whereSelectivityAlias(self, table, b.lhs, alias) * whereSelectivityAlias(self, table, b.rhs, alias);
+            const col = tableColOfAlias(self, table, b.lhs, alias) orelse tableColOfAlias(self, table, b.rhs, alias) orelse return 1.0;
+            _ = ensureColStatQuick(self, t, col);
             const has_stats = col < t.stats.len and t.stats[col].ndv > 0;
             const ndv: f64 = if (has_stats) @floatFromInt(t.stats[col].ndv) else @floatFromInt(@max(t.rows.items.len / 100, 1));
             const slit: ?[]const u8 = blk: {
-                if (b.rhs.* == .string and self.tableColOfAlias(table, b.lhs, alias) != null) break :blk b.rhs.string;
-                if (b.lhs.* == .string and self.tableColOfAlias(table, b.rhs, alias) != null) break :blk b.lhs.string;
+                if (b.rhs.* == .string and tableColOfAlias(self, table, b.lhs, alias) != null) break :blk b.rhs.string;
+                if (b.lhs.* == .string and tableColOfAlias(self, table, b.rhs, alias) != null) break :blk b.lhs.string;
                 break :blk null;
             };
             if (has_stats and slit != null) {
                 const sst = t.stats[col];
-                const col_left_s = self.tableColOfAlias(table, b.lhs, alias) != null;
+                const col_left_s = tableColOfAlias(self, table, b.lhs, alias) != null;
                 if (sst.dict.len > 0 and !sst.dict_sampled) {
                     const pred = Engine.KeyPred{ .op = if (col_left_s) b.op else flipCmp(b.op), .lit = .{ .text = slit.? } };
                     var pass: f64 = 0;
@@ -2375,7 +2332,7 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
                 }
                 if (sst.dict.len > 0) {
                     const pred = Engine.KeyPred{ .op = if (col_left_s) b.op else flipCmp(b.op), .lit = .{ .text = slit.? } };
-                    const fs = self.filterSelFor(t, col, pred);
+                    const fs = filterSelFor(self, t, col, pred);
                     return std.math.clamp(fs.sel, 1e-6, 1.0);
                 }
                 if (b.op == .eq) return statStrEqSel(sst, slit.?);
@@ -2407,11 +2364,11 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
                     _ = tb;
                     _ = al;
                     return switch (x.*) {
-                        .int => |v| if (isf) engine_mod.f64Key(@floatFromInt(v)) else v,
-                        .float => |v| if (isf) engine_mod.f64Key(v) else null,
+                        .int => |v| if (isf) api.f64Key(@floatFromInt(v)) else v,
+                        .float => |v| if (isf) api.f64Key(v) else null,
                         .negate => |nx| switch (nx.*) {
-                            .int => |v| if (isf) engine_mod.f64Key(@floatFromInt(-v)) else -v,
-                            .float => |v| if (isf) engine_mod.f64Key(-v) else null,
+                            .int => |v| if (isf) api.f64Key(@floatFromInt(-v)) else -v,
+                            .float => |v| if (isf) api.f64Key(-v) else null,
                             else => null,
                         },
                         else => null,
@@ -2420,10 +2377,10 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
             }.get;
             if (b.op == .eq) {
                 const lit0: ?i64 = blk: {
-                    if (self.tableColOfAlias(table, b.lhs, alias) != null) {
+                    if (tableColOfAlias(self, table, b.lhs, alias) != null) {
                         if (litKey(self, table, alias, b.rhs, col_is_float)) |k| break :blk k;
                     }
-                    if (self.tableColOfAlias(table, b.rhs, alias) != null) {
+                    if (tableColOfAlias(self, table, b.rhs, alias) != null) {
                         if (litKey(self, table, alias, b.lhs, col_is_float)) |k| break :blk k;
                     }
                     break :blk null;
@@ -2433,15 +2390,15 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
             }
             if (has_stats) {
                 const st = t.stats[col];
-                const col_left = self.tableColOfAlias(table, b.lhs, alias) != null;
+                const col_left = tableColOfAlias(self, table, b.lhs, alias) != null;
                 const lit: ?i64 = blk: {
                     const x = if (col_left) b.rhs else b.lhs;
                     switch (x.*) {
-                        .int => |v| break :blk if (col_is_float) engine_mod.f64Key(@floatFromInt(v)) else v,
-                        .float => |v| if (col_is_float) break :blk engine_mod.f64Key(v),
+                        .int => |v| break :blk if (col_is_float) api.f64Key(@floatFromInt(v)) else v,
+                        .float => |v| if (col_is_float) break :blk api.f64Key(v),
                         .negate => |nx| switch (nx.*) {
-                            .int => |v| break :blk if (col_is_float) engine_mod.f64Key(@floatFromInt(-v)) else -v,
-                            .float => |v| if (col_is_float) break :blk engine_mod.f64Key(-v),
+                            .int => |v| break :blk if (col_is_float) api.f64Key(@floatFromInt(-v)) else -v,
+                            .float => |v| if (col_is_float) break :blk api.f64Key(-v),
                             else => {},
                         },
                         else => {},
@@ -2465,10 +2422,10 @@ pub fn whereSelectivityAlias(self: *Engine, table: []const u8, where: ?*sql.Expr
                     const hist_ok = stx.hist.len >= 2;
                     const eq_k = statEqSel(stx, k);
                     if (col_is_float) {
-                        const vmin = engine_mod.f64FromKey(stx.min);
-                        const vmax = engine_mod.f64FromKey(stx.max);
+                        const vmin = api.f64FromKey(stx.min);
+                        const vmax = api.f64FromKey(stx.max);
                         const rngv = @max(vmax - vmin, 1e-12);
-                        const kv = engine_mod.f64FromKey(k);
+                        const kv = api.f64FromKey(k);
                         const lt_f = std.math.clamp((kv - vmin) / rngv, 0.0, 1.0);
                         const frac_f: f64 = switch (op) {
                             .lt => lt_f,
@@ -2523,7 +2480,7 @@ pub fn filteredKeyNdv(self: *Engine, table: []const u8, k: usize, f: usize) usiz
     }
     return if (filtered > 0) filtered else base;
 }
-pub fn predBoundsStr(st: engine_mod.ColStat, p: ?Engine.KeyPred, out: *[2][]const u8) void {
+pub fn predBoundsStr(st: api.ColStat, p: ?Engine.KeyPred, out: *[2][]const u8) void {
     out[0] = st.min_str;
     out[1] = st.max_str;
     if (p) |q| {
@@ -2558,19 +2515,19 @@ pub fn keyPredAlias(self: *Engine, where: ?*sql.Expr, table: []const u8, key: us
     const e = where orelse return null;
     switch (e.*) {
         .binary => |b| {
-            if (b.op == .and_op) return self.keyPredAlias(b.lhs, table, key, alias) orelse self.keyPredAlias(b.rhs, table, key, alias);
+            if (b.op == .and_op) return keyPredAlias(self, b.lhs, table, key, alias) orelse keyPredAlias(self, b.rhs, table, key, alias);
             const col_is_float = if (self.find(table)) |t|
                 (key < t.cols.len and t.cols[key].ty == .float)
             else
                 false;
-            var lit: ?Value = null;
+            var lit: ?api.Value = null;
             var col_left = false;
-            if (self.tableColOfAlias(table, b.lhs, alias)) |ci| {
+            if (tableColOfAlias(self, table, b.lhs, alias)) |ci| {
                 if (ci == key) {
                     switch (b.rhs.*) {
-                        .int => |x| lit = .{ .int = if (col_is_float) engine_mod.f64Key(@floatFromInt(x)) else x },
+                        .int => |x| lit = .{ .int = if (col_is_float) api.f64Key(@floatFromInt(x)) else x },
                         .float => |x| {
-                            if (col_is_float) lit = .{ .int = engine_mod.f64Key(x) };
+                            if (col_is_float) lit = .{ .int = api.f64Key(x) };
                         },
                         .string => |x| lit = .{ .text = x },
                         else => {},
@@ -2579,12 +2536,12 @@ pub fn keyPredAlias(self: *Engine, where: ?*sql.Expr, table: []const u8, key: us
                 }
             }
             if (lit == null) {
-                if (self.tableColOfAlias(table, b.rhs, alias)) |ci| {
+                if (tableColOfAlias(self, table, b.rhs, alias)) |ci| {
                     if (ci == key) {
                         switch (b.lhs.*) {
-                            .int => |x| lit = .{ .int = if (col_is_float) engine_mod.f64Key(@floatFromInt(x)) else x },
+                            .int => |x| lit = .{ .int = if (col_is_float) api.f64Key(@floatFromInt(x)) else x },
                             .float => |x| {
-                                if (col_is_float) lit = .{ .int = engine_mod.f64Key(x) };
+                                if (col_is_float) lit = .{ .int = api.f64Key(x) };
                             },
                             .string => |x| lit = .{ .text = x },
                             else => {},
@@ -2598,7 +2555,7 @@ pub fn keyPredAlias(self: *Engine, where: ?*sql.Expr, table: []const u8, key: us
         else => return null,
     }
 }
-pub fn predSelInt(st: engine_mod.ColStat, p: Engine.KeyPred) f64 {
+pub fn predSelInt(st: api.ColStat, p: Engine.KeyPred) f64 {
     const v = switch (p.lit) {
         .int => |x| x,
         else => return 1.0,
@@ -2629,7 +2586,7 @@ pub fn predPassInt(p: ?Engine.KeyPred, x: i64) bool {
         else => true,
     };
 }
-pub fn predSelStr(st: engine_mod.ColStat, p: Engine.KeyPred) f64 {
+pub fn predSelStr(st: api.ColStat, p: Engine.KeyPred) f64 {
     const v = switch (p.lit) {
         .text => |x| x,
         else => return 1.0,
@@ -2663,12 +2620,12 @@ pub fn predPassStr(p: ?Engine.KeyPred, s: []const u8) bool {
         else => true,
     };
 }
-pub fn histPosLt(st: engine_mod.ColStat, x: i64) f64 {
+pub fn histPosLt(st: api.ColStat, x: i64) f64 {
     var lo: usize = 0;
     while (lo < st.hist.len and st.hist[lo] < x) : (lo += 1) {}
     return @floatFromInt(lo);
 }
-pub fn histNdvInRange(st: engine_mod.ColStat, p: Engine.KeyPred) f64 {
+pub fn histNdvInRange(st: api.ColStat, p: Engine.KeyPred) f64 {
     const nb = st.hist_ndv.len;
     if (nb == 0) return 0;
     const v = switch (p.lit) {
@@ -2722,12 +2679,12 @@ pub fn histNdvInRange(st: engine_mod.ColStat, p: Engine.KeyPred) f64 {
     }
     return @max(sum, 1.0);
 }
-pub fn histStrPosLt(st: engine_mod.ColStat, s: []const u8) f64 {
+pub fn histStrPosLt(st: api.ColStat, s: []const u8) f64 {
     var lo: usize = 0;
     while (lo < st.hist_str.len and std.mem.order(u8, st.hist_str[lo], s) == .lt) : (lo += 1) {}
     return @floatFromInt(lo);
 }
-pub fn histStrPosLe(st: engine_mod.ColStat, s: []const u8) f64 {
+pub fn histStrPosLe(st: api.ColStat, s: []const u8) f64 {
     var lo: usize = 0;
     while (lo < st.hist_str.len and std.mem.order(u8, st.hist_str[lo], s) != .gt) : (lo += 1) {}
     return @floatFromInt(lo);
@@ -2741,7 +2698,7 @@ pub fn strKey(s: []const u8) u64 {
     }
     return h;
 }
-pub fn histStrNdvInRange(st: engine_mod.ColStat, p: Engine.KeyPred) f64 {
+pub fn histStrNdvInRange(st: api.ColStat, p: Engine.KeyPred) f64 {
     const nb = st.hist_str_ndv.len;
     if (nb == 0) return 0;
     const v = switch (p.lit) {
@@ -2769,7 +2726,7 @@ pub fn histStrNdvInRange(st: engine_mod.ColStat, p: Engine.KeyPred) f64 {
     }
     return @max(sum, 1.0);
 }
-pub fn filterSelFor(self: *Engine, t: *Table, ci: usize, p: ?Engine.KeyPred) Engine.FilterSel {
+pub fn filterSelFor(self: *Engine, t: *api.Table, ci: usize, p: ?Engine.KeyPred) Engine.FilterSel {
     _ = self;
     if (ci >= t.stats.len or ci >= t.cols.len) return .{ .sel = 1.0, .map_pass = 0.0, .res_frac = 0.0 };
     const st = t.stats[ci];
@@ -2828,7 +2785,7 @@ pub fn filterSelFor(self: *Engine, t: *Table, ci: usize, p: ?Engine.KeyPred) Eng
     const sel = @max(if (p) |q| (if (is_str) predSelStr(st, q) else predSelInt(st, q)) else 1.0, 1e-6);
     return .{ .sel = sel, .map_pass = 0.0, .res_frac = 1.0 };
 }
-pub fn resNdvInRange(st: engine_mod.ColStat, p: ?Engine.KeyPred) f64 {
+pub fn resNdvInRange(st: api.ColStat, p: ?Engine.KeyPred) f64 {
     const nb = st.res_hist_ndv.len;
     if (nb == 0 or st.res_hist.len != nb + 1) return 0;
     var flo: u64 = 0;
@@ -2876,20 +2833,20 @@ pub fn resNdvInRange(st: engine_mod.ColStat, p: ?Engine.KeyPred) f64 {
     }
     return @max(sum, 1.0);
 }
-pub fn use_sub_possible(st: engine_mod.ColStat, nb: usize) bool {
+pub fn use_sub_possible(st: api.ColStat, nb: usize) bool {
     if (nb == 0 or st.res_sub.len == 0) return false;
     if (st.res_sub.len % nb != 0) return false;
     const per = st.res_sub.len / nb;
     if (per < 2) return false;
     return st.res_sub_mass.len == nb * (per - 1);
 }
-pub fn resSubKey(st: engine_mod.ColStat, g: usize, per: usize) []const u8 {
+pub fn resSubKey(st: api.ColStat, g: usize, per: usize) []const u8 {
     return st.res_sub[(g / per) * (per + 1) + (g % per)];
 }
-pub fn resSubEndKey(st: engine_mod.ColStat, g: usize, per: usize) []const u8 {
+pub fn resSubEndKey(st: api.ColStat, g: usize, per: usize) []const u8 {
     return st.res_sub[(g / per) * (per + 1) + (g % per) + 1];
 }
-pub fn resExactFrac(st: engine_mod.ColStat, op: sql.BinOp, v: []const u8) ?f64 {
+pub fn resExactFrac(st: api.ColStat, op: sql.BinOp, v: []const u8) ?f64 {
     const n = st.res_cdf_vals.len;
     if (n == 0 or st.res_cdf_cum.len != n) return null;
     var lo: usize = 0;
@@ -2912,7 +2869,7 @@ pub fn resExactFrac(st: engine_mod.ColStat, op: sql.BinOp, v: []const u8) ?f64 {
         else => null,
     };
 }
-pub fn resSubCdf(st: engine_mod.ColStat, v: []const u8, per: usize) f64 {
+pub fn resSubCdf(st: api.ColStat, v: []const u8, per: usize) f64 {
     const nsub = st.res_sub_mass.len;
     if (nsub == 0 or st.res_sub_cum.len != nsub or per == 0) return 0.5;
     var g: usize = 0;
@@ -2947,7 +2904,7 @@ pub fn resSubCdf(st: engine_mod.ColStat, v: []const u8, per: usize) f64 {
     }
     return std.math.clamp(mass / total, 0.0, 1.0);
 }
-pub fn resMassFrac(st: engine_mod.ColStat, p: ?Engine.KeyPred) f64 {
+pub fn resMassFrac(st: api.ColStat, p: ?Engine.KeyPred) f64 {
     const nb = st.res_hist_ndv.len;
     if (nb == 0 or st.res_hist.len != nb + 1) return 1.0;
     if (p == null or p.?.lit != .text) return 1.0;
@@ -3035,10 +2992,10 @@ pub fn resMassFrac(st: engine_mod.ColStat, p: ?Engine.KeyPred) f64 {
     if (total <= 0) return 1.0;
     return std.math.clamp(hit / total, 0.0, 1.0);
 }
-pub fn colStatFullScan(st: engine_mod.ColStat, t: *Table) bool {
+pub fn colStatFullScan(st: api.ColStat, t: *api.Table) bool {
     return st.dict_sample_rows > 0 and st.dict_sample_rows >= t.rows.items.len;
 }
-pub fn statScale(st: engine_mod.ColStat, t: *Table) f64 {
+pub fn statScale(st: api.ColStat, t: *api.Table) f64 {
     if (st.dict_sample_rows > 0 and st.dict_sample_rows < t.rows.items.len) return @as(f64, @floatFromInt(t.rows.items.len)) / @as(f64, @floatFromInt(st.dict_sample_rows));
     return 1.0;
 }
@@ -3051,7 +3008,7 @@ pub fn pairCount(ca: f64, cb: f64, sa: f64, sb: f64) f64 {
     if (b_known) return ca * (cb * sb);
     return ca * cb;
 }
-pub fn mapPairsScaled(a: engine_mod.ColStat, b: engine_mod.ColStat, ap: ?Engine.KeyPred, bp: ?Engine.KeyPred, sa: f64, sb: f64) f64 {
+pub fn mapPairsScaled(a: api.ColStat, b: api.ColStat, ap: ?Engine.KeyPred, bp: ?Engine.KeyPred, sa: f64, sb: f64) f64 {
     var pairs: f64 = 0;
     for (a.dict) |x| {
         if (!predPassStr(ap, x.s)) continue;
@@ -3062,7 +3019,7 @@ pub fn mapPairsScaled(a: engine_mod.ColStat, b: engine_mod.ColStat, ap: ?Engine.
     }
     return pairs;
 }
-pub fn cdfPairs(self: *Engine, a: engine_mod.ColStat, b: engine_mod.ColStat, ap: ?Engine.KeyPred, bp: ?Engine.KeyPred, sa: f64, sb: f64) ?f64 {
+pub fn cdfPairs(self: *Engine, a: api.ColStat, b: api.ColStat, ap: ?Engine.KeyPred, bp: ?Engine.KeyPred, sa: f64, sb: f64) ?f64 {
     if (a.res_cdf_vals.len == 0 or b.res_cdf_vals.len == 0) return null;
     if (a.res_cdf_cum.len != a.res_cdf_vals.len or b.res_cdf_cum.len != b.res_cdf_vals.len) return null;
     var pairs: f64 = 0;
@@ -3123,9 +3080,9 @@ pub fn cdfPairs(self: *Engine, a: engine_mod.ColStat, b: engine_mod.ColStat, ap:
 }
 pub fn joinSelFiltered(
     self: *Engine,
-    lt: ?*Table,
+    lt: ?*api.Table,
     cj2: ?usize,
-    rt: *Table,
+    rt: *api.Table,
     ci: usize,
     where: ?*sql.Expr,
     ndv_l0: usize,
@@ -3144,18 +3101,18 @@ pub fn joinSelFiltered(
     const l_is_str = ltab.cols[lk].ty == .text or ltab.cols[lk].ty == .date or ltab.cols[lk].ty == .timestamp;
     const r_is_str = rt.cols[ci].ty == .text or rt.cols[ci].ty == .date or rt.cols[ci].ty == .timestamp;
     if (l_is_str != r_is_str) return 1.0 / @as(f64, @floatFromInt(@max(ndv_l, ndv_r)));
-    const lst = if (lk < ltab.stats.len) ltab.stats[lk] else engine_mod.ColStat{};
-    const rst = if (ci < rt.stats.len) rt.stats[ci] else engine_mod.ColStat{};
-    const lp = self.keyPredAlias(where, ltab.name, lk, lalias);
-    const rp = self.keyPredAlias(where, rt.name, ci, ralias);
-    const fl = self.filterSelFor(ltab, lk, lp);
-    const fr = self.filterSelFor(rt, ci, rp);
+    const lst = if (lk < ltab.stats.len) ltab.stats[lk] else api.ColStat{};
+    const rst = if (ci < rt.stats.len) rt.stats[ci] else api.ColStat{};
+    const lp = keyPredAlias(self, where, ltab.name, lk, lalias);
+    const rp = keyPredAlias(self, where, rt.name, ci, ralias);
+    const fl = filterSelFor(self, ltab, lk, lp);
+    const fr = filterSelFor(self, rt, ci, rp);
     const lsel = fl.sel;
     const rsel = fr.sel;
     if (l_is_str and r_is_str and lst.dict_sampled and rst.dict_sampled and colStatFullScan(lst, ltab) and colStatFullScan(rst, rt)) {
         const sa = statScale(lst, ltab);
         const sb = statScale(rst, rt);
-        if (self.cdfPairs(lst, rst, lp, rp, sa, sb)) |pairs| {
+        if (cdfPairs(self, lst, rst, lp, rp, sa, sb)) |pairs| {
             const denom = @as(f64, @floatFromInt(ltab.rows.items.len)) * lsel * @as(f64, @floatFromInt(rt.rows.items.len)) * rsel;
             if (denom > 0) {
                 const sel = pairs / denom;
@@ -3307,10 +3264,10 @@ pub fn joinSelFiltered(
             const b_min = rt.stats[ci].min;
             const b_max = rt.stats[ci].max;
             const is_float_key = ltab.cols[lk].ty == .float or rt.cols[ci].ty == .float;
-            const alo: f64 = if (is_float_key) engine_mod.f64FromKey(a_min) else @floatFromInt(a_min);
-            const ahi: f64 = if (is_float_key) engine_mod.f64FromKey(a_max) else @floatFromInt(a_max);
-            const blo: f64 = if (is_float_key) engine_mod.f64FromKey(b_min) else @floatFromInt(b_min);
-            const bhi: f64 = if (is_float_key) engine_mod.f64FromKey(b_max) else @floatFromInt(b_max);
+            const alo: f64 = if (is_float_key) api.f64FromKey(a_min) else @floatFromInt(a_min);
+            const ahi: f64 = if (is_float_key) api.f64FromKey(a_max) else @floatFromInt(a_max);
+            const blo: f64 = if (is_float_key) api.f64FromKey(b_min) else @floatFromInt(b_min);
+            const bhi: f64 = if (is_float_key) api.f64FromKey(b_max) else @floatFromInt(b_max);
             const lo2 = @max(alo, blo);
             const hi2 = @min(ahi, bhi);
             const rl2 = @max(ahi - alo + 1.0, 1.0);
@@ -3493,7 +3450,7 @@ pub fn joinSelFiltered(
     return @max(sel, 1e-9);
 }
 pub fn joinNdv(self: *Engine, j: sql.Join, other: ?[]const u8, where: ?*sql.Expr, lrange: ?[2]i64) f64 {
-    return self.joinNdvAlias(j, other, where, lrange, null, null);
+    return joinNdvAlias(self, j, other, where, lrange, null, null);
 }
 pub fn joinNdvAlias(
     self: *Engine,
@@ -3505,26 +3462,26 @@ pub fn joinNdvAlias(
     ralias: ?[]const u8,
 ) f64 {
     const rt = self.find(j.table) orelse return 0;
-    const ci = engine_mod.keyCol(rt, j.on.binary.lhs) orelse engine_mod.keyCol(rt, j.on.binary.rhs) orelse return 0;
-    _ = self.ensureColStatQuick(rt, ci);
+    const ci = api.core_ops.keyCol(rt, j.on.binary.lhs) orelse api.core_ops.keyCol(rt, j.on.binary.rhs) orelse return 0;
+    _ = ensureColStatQuick(self, rt, ci);
     var ndv_r: usize = 0;
     if (ci < rt.stats.len and rt.stats[ci].ndv > 0) ndv_r = rt.stats[ci].ndv;
-    if (self.filterEqColAlias(where, j.table, ralias)) |fc| {
+    if (filterEqColAlias(self, where, j.table, ralias)) |fc| {
         if (fc != ci) {
-            const f = self.filteredKeyNdv(j.table, ci, fc);
+            const f = filteredKeyNdv(self, j.table, ci, fc);
             if (f > 0) ndv_r = f;
         }
     }
     var ndv_l: usize = 0;
     if (other) |on| {
         if (self.find(on)) |lt| {
-            const cj = engine_mod.keyCol(lt, j.on.binary.lhs) orelse engine_mod.keyCol(lt, j.on.binary.rhs) orelse null;
+            const cj = api.core_ops.keyCol(lt, j.on.binary.lhs) orelse api.core_ops.keyCol(lt, j.on.binary.rhs) orelse null;
             if (cj) |c2| {
-                _ = self.ensureColStatQuick(lt, c2);
+                _ = ensureColStatQuick(self, lt, c2);
                 if (c2 < lt.stats.len and lt.stats[c2].ndv > 0) ndv_l = lt.stats[c2].ndv;
-                if (self.filterEqColAlias(where, on, lalias)) |fc| {
+                if (filterEqColAlias(self, where, on, lalias)) |fc| {
                     if (fc != c2) {
-                        const f = self.filteredKeyNdv(on, c2, fc);
+                        const f = filteredKeyNdv(self, on, c2, fc);
                         if (f > 0) ndv_l = f;
                     }
                 }
@@ -3532,62 +3489,44 @@ pub fn joinNdvAlias(
         }
     }
     if (ndv_l > 0 and ndv_r > 0) {
-        var ltab: ?*Table = null;
+        var ltab: ?*api.Table = null;
         var lkey_col: ?usize = null;
         if (other) |on| {
             if (self.find(on)) |lt| {
                 ltab = lt;
-                lkey_col = engine_mod.keyCol(lt, j.on.binary.lhs) orelse engine_mod.keyCol(lt, j.on.binary.rhs);
+                lkey_col = api.core_ops.keyCol(lt, j.on.binary.lhs) orelse api.core_ops.keyCol(lt, j.on.binary.rhs);
             }
         }
-        const sel = self.joinSelFiltered(ltab, lkey_col, rt, ci, where, ndv_l, ndv_r, lrange, lalias, ralias);
+        const sel = joinSelFiltered(self, ltab, lkey_col, rt, ci, where, ndv_l, ndv_r, lrange, lalias, ralias);
         if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] join sel={d:.6} ndv_l={d} ndv_r={d} lkey={?d}\n", .{ sel, ndv_l, ndv_r, lkey_col });
         return @max(@min(1.0 / @max(sel, 1e-9), 1e9), 1.0);
     }
     return if (ndv_l > 0) @floatFromInt(ndv_l) else @floatFromInt(ndv_r);
 }
 pub fn dropJoinTemp(self: *Engine, name: []const u8) void {
-    const tmp = self.tempTables().get(name) orelse return;
-    _ = self.tempTables().remove(name);
-    const tc = self.tempColumnar();
+    const tmp = api.runtime_ops.tempTables(self).get(name) orelse return;
+    _ = api.runtime_ops.tempTables(self).remove(name);
+    const tc = api.runtime_ops.tempColumnar(self);
     if (tc.fetchRemove(name)) |kv| kv.value.destroy(self.gpa);
     for (tmp.rows.items) |row| self.gpa.free(row);
     tmp.rows.deinit(self.gpa);
     self.gpa.free(tmp.name);
 }
-pub fn emitOuterNulls(
-    gpa: std.mem.Allocator,
-    out: *std.ArrayList([]Value),
-    lt: *Table,
-    rt: *Table,
-    lrow: ?[]Value,
-    rrow: ?[]Value,
-) !void {
-    const row = try gpa.alloc(Value, lt.cols.len + rt.cols.len);
-    if (lrow) |l| {
-        @memcpy(row[0..lt.cols.len], l);
-        for (lt.cols.len..row.len) |i| row[i] = .null;
-    } else {
-        for (0..lt.cols.len) |i| row[i] = .null;
-        if (rrow) |r| @memcpy(row[lt.cols.len..], r);
-    }
-    try out.append(gpa, row);
-}
-pub fn prepareSubqueries(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, cols: []Column) EngineError!void {
+pub fn prepareSubqueries(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, cols: []api.Column) api.EngineError!void {
     switch (e.*) {
         .binary => |b| {
-            try self.prepareSubqueries(alloc, b.lhs, cols);
-            try self.prepareSubqueries(alloc, b.rhs, cols);
+            try prepareSubqueries(self, alloc, b.lhs, cols);
+            try prepareSubqueries(self, alloc, b.rhs, cols);
         },
-        .not => |x| try self.prepareSubqueries(alloc, x, cols),
+        .not => |x| try prepareSubqueries(self, alloc, x, cols),
         .in_subquery => |x| {
-            try self.prepareSubqueries(alloc, x.operand, cols);
-            if (engine_mod.checkSubqueryScope(x.sub)) |_| {} else |_| {
-                if (try self.prepareCorrelated(alloc, e, x.sub, x.operand, cols, x.negated, true)) return;
+            try prepareSubqueries(self, alloc, x.operand, cols);
+            if (api.checkSubqueryScope(x.sub)) |_| {} else |_| {
+                if (try prepareCorrelated(self, alloc, e, x.sub, x.operand, cols, x.negated, true)) return;
                 return error.CorrelatedSubquery;
             }
-            if (try self.inSubqueryFromIndex(alloc, e, x.sub, x.negated)) return;
-            const res = try self.execSelect(alloc, x.sub, false);
+            if (try inSubqueryFromIndex(self, alloc, e, x.sub, x.negated)) return;
+            const res = try api.exec_ops.execSelect(self, alloc, x.sub, false);
             var set = std.StringHashMap(void).init(self.gpa);
             var has_null = false;
             if (res.columns.len > 0) {
@@ -3596,12 +3535,12 @@ pub fn prepareSubqueries(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, 
                         has_null = true;
                         continue;
                     }
-                    const k = try formatValue(alloc, r[0]);
+                    const k = try api.formatValue(alloc, r[0]);
                     const gop = try set.getOrPut(k);
                     if (!gop.found_existing) gop.key_ptr.* = try self.gpa.dupe(u8, k);
                 }
             }
-            try self.sqs().append(std.heap.page_allocator, .{
+            try api.runtime_ops.sqs(self).append(std.heap.page_allocator, .{
                 .expr = e,
                 .set = set,
                 .has_null = has_null,
@@ -3609,41 +3548,41 @@ pub fn prepareSubqueries(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, 
             });
         },
         .exists => |x| {
-            if (engine_mod.checkSubqueryScope(x.sub)) |_| {} else |_| {
-                if (try self.prepareCorrelated(alloc, e, x.sub, null, cols, x.negated, false)) return;
+            if (api.checkSubqueryScope(x.sub)) |_| {} else |_| {
+                if (try prepareCorrelated(self, alloc, e, x.sub, null, cols, x.negated, false)) return;
                 return;
             }
-            const res = try self.execSelect(alloc, x.sub, false);
-            try self.sqe().append(std.heap.page_allocator, .{ .expr = e, .val = res.rows.len > 0 });
+            const res = try api.exec_ops.execSelect(self, alloc, x.sub, false);
+            try api.runtime_ops.sqe(self).append(std.heap.page_allocator, .{ .expr = e, .val = res.rows.len > 0 });
         },
-        .negate => |x| try self.prepareSubqueries(alloc, x, cols),
-        .is_null => |x| try self.prepareSubqueries(alloc, x.operand, cols),
+        .negate => |x| try prepareSubqueries(self, alloc, x, cols),
+        .is_null => |x| try prepareSubqueries(self, alloc, x.operand, cols),
         .like => |x| {
-            try self.prepareSubqueries(alloc, x.operand, cols);
-            try self.prepareSubqueries(alloc, x.pattern, cols);
+            try prepareSubqueries(self, alloc, x.operand, cols);
+            try prepareSubqueries(self, alloc, x.pattern, cols);
         },
         .in_list => |x| {
-            try self.prepareSubqueries(alloc, x.operand, cols);
-            for (x.items) |it| try self.prepareSubqueries(alloc, it, cols);
+            try prepareSubqueries(self, alloc, x.operand, cols);
+            for (x.items) |it| try prepareSubqueries(self, alloc, it, cols);
         },
         .between => |x| {
-            try self.prepareSubqueries(alloc, x.operand, cols);
-            try self.prepareSubqueries(alloc, x.low, cols);
-            try self.prepareSubqueries(alloc, x.high, cols);
+            try prepareSubqueries(self, alloc, x.operand, cols);
+            try prepareSubqueries(self, alloc, x.low, cols);
+            try prepareSubqueries(self, alloc, x.high, cols);
         },
-        .cast => |x| try self.prepareSubqueries(alloc, x.operand, cols),
-        .call => |c| for (c.args) |a| try self.prepareSubqueries(alloc, a, cols),
+        .cast => |x| try prepareSubqueries(self, alloc, x.operand, cols),
+        .call => |c| for (c.args) |a| try prepareSubqueries(self, alloc, a, cols),
         .case_expr => |c| {
             for (c.whens) |w| {
-                try self.prepareSubqueries(alloc, w.cond, cols);
-                try self.prepareSubqueries(alloc, w.then, cols);
+                try prepareSubqueries(self, alloc, w.cond, cols);
+                try prepareSubqueries(self, alloc, w.then, cols);
             }
-            if (c.else_expr) |el| try self.prepareSubqueries(alloc, el, cols);
+            if (c.else_expr) |el| try prepareSubqueries(self, alloc, el, cols);
         },
         else => {},
     }
 }
-pub fn inSubqueryFromIndex(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, sub: *sql.Select, negated: bool) EngineError!bool {
+pub fn inSubqueryFromIndex(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, sub: *sql.Select, negated: bool) api.EngineError!bool {
     if (sub.join != null or sub.group_by.len != 0 or sub.having != null or sub.order_by.len != 0 or
         sub.limit != null or sub.offset != null or sub.union_all != null or sub.where != null) return false;
     if (sub.items.len != 1) return false;
@@ -3664,7 +3603,7 @@ pub fn inSubqueryFromIndex(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr
         const gop = try set.getOrPut(ks);
         if (!gop.found_existing) gop.key_ptr.* = try self.gpa.dupe(u8, ks);
     }
-    try self.sqs().append(std.heap.page_allocator, .{
+    try api.runtime_ops.sqs(self).append(std.heap.page_allocator, .{
         .expr = e,
         .set = set,
         .has_null = false,
@@ -3678,9 +3617,9 @@ pub fn joinAggregate(
     sel: *sql.Select,
     j: sql.Join,
     lname: []const u8,
-    lt: *Table,
-    rt: *Table,
-) EngineError!?Result {
+    lt: *api.Table,
+    rt: *api.Table,
+) api.EngineError!?api.Result {
     if (sel.where != null or sel.having != null or sel.distinct or j.extra_eqs.len > 0) return null;
     const Spec = struct { kind: sql.BinOp, expr: ?*sql.Expr, name: []const u8 };
     var specs = std.ArrayList(Spec).empty;
@@ -3722,10 +3661,10 @@ pub fn joinAggregate(
     const rhs = j.on.binary.rhs;
     var lcol: usize = undefined;
     var rcol: usize = undefined;
-    const lhs_l = engine_mod.colOfSide(lt, lname, sel.alias, lhs);
-    const lhs_r = engine_mod.colOfSide(rt, j.table, j.alias, lhs);
-    const rhs_l = engine_mod.colOfSide(lt, lname, sel.alias, rhs);
-    const rhs_r = engine_mod.colOfSide(rt, j.table, j.alias, rhs);
+    const lhs_l = api.colOfSide(lt, lname, sel.alias, lhs);
+    const lhs_r = api.colOfSide(rt, j.table, j.alias, lhs);
+    const rhs_l = api.colOfSide(lt, lname, sel.alias, rhs);
+    const rhs_r = api.colOfSide(rt, j.table, j.alias, rhs);
     if (lhs_l != null and rhs_r != null) {
         lcol = lhs_l.?;
         rcol = rhs_r.?;
@@ -3740,20 +3679,20 @@ pub fn joinAggregate(
         map.deinit();
     }
     for (rt.rows.items, 0..) |row, ri| {
-        if (isRowDeleted(rt, ri)) continue;
-        if (!self.visibleRow(rt, ri)) continue;
-        if (engine_mod.tableIsNull(rt, rcol, ri)) continue;
-        const k = try formatValue(alloc, row[rcol]);
+        if (api.core_ops.isRowDeleted(rt, ri)) continue;
+        if (!api.runtime_ops.visibleRow(self, rt, ri)) continue;
+        if (api.core_ops.tableIsNull(rt, rcol, ri)) continue;
+        const k = try api.formatValue(alloc, row[rcol]);
         const gop = try map.getOrPut(k);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(self.gpa, @intCast(ri));
     }
-    const cols = try alloc.alloc(Column, lt.cols.len + rt.cols.len);
+    const cols = try alloc.alloc(api.Column, lt.cols.len + rt.cols.len);
     for (lt.cols, 0..) |c, i| cols[i] = c;
     for (rt.cols, 0..) |c, i| cols[lt.cols.len + i] = c;
-    const joined = try alloc.alloc(Value, cols.len);
+    const joined = try alloc.alloc(api.Value, cols.len);
     const G = struct {
-        key: []Value,
+        key: []api.Value,
         counts: []i64,
         sums: []i128,
         mins: []i64,
@@ -3764,30 +3703,30 @@ pub fn joinAggregate(
     defer gmap.deinit();
     var keybuf = std.ArrayList(u8).empty;
     defer keybuf.deinit(alloc);
-    var out_rows = std.ArrayList([]Value).empty;
+    var out_rows = std.ArrayList([]api.Value).empty;
     var out_cols = std.ArrayList([]const u8).empty;
     var key_cols = try alloc.alloc(usize, key_names.items.len);
     for (key_names.items, 0..) |kn, i| {
-        key_cols[i] = findColSlice(cols, kn) orelse return null;
+        key_cols[i] = api.core_ops.findColSlice(cols, kn) orelse return null;
     }
     for (lt.rows.items, 0..) |lrow, lri| {
-        if (isRowDeleted(lt, lri)) continue;
-        if (!self.visibleRow(lt, lri)) continue;
-        if (engine_mod.tableIsNull(lt, lcol, lri)) continue;
-        const k = try formatValue(alloc, lrow[lcol]);
+        if (api.core_ops.isRowDeleted(lt, lri)) continue;
+        if (!api.runtime_ops.visibleRow(self, lt, lri)) continue;
+        if (api.core_ops.tableIsNull(lt, lcol, lri)) continue;
+        const k = try api.formatValue(alloc, lrow[lcol]);
         const list = map.get(k) orelse continue;
         for (list.items) |ri| {
-            for (0..lt.cols.len) |ci| joined[ci] = engine_mod.cellValueFromRow(lt, ci, lri);
-            for (0..rt.cols.len) |ci| joined[lt.cols.len + ci] = engine_mod.cellValueFromRow(rt, ci, ri);
+            for (0..lt.cols.len) |ci| joined[ci] = api.core_ops.cellValueFromRow(lt, ci, lri);
+            for (0..rt.cols.len) |ci| joined[lt.cols.len + ci] = api.core_ops.cellValueFromRow(rt, ci, ri);
             keybuf.clearRetainingCapacity();
             for (key_cols, 0..) |kc, i| {
                 if (i > 0) try keybuf.append(alloc, 0x1f);
-                try keybuf.appendSlice(alloc, try formatValue(alloc, joined[kc]));
+                try keybuf.appendSlice(alloc, try api.formatValue(alloc, joined[kc]));
             }
             var gi: u32 = undefined;
             const gop = try gmap.getOrPut(keybuf.items);
             if (!gop.found_existing) {
-                const key_vals = try alloc.alloc(Value, key_cols.len);
+                const key_vals = try alloc.alloc(api.Value, key_cols.len);
                 for (key_cols, 0..) |kc, i| key_vals[i] = joined[kc];
                 gi = @intCast(groups.items.len);
                 gop.value_ptr.* = gi;
@@ -3806,7 +3745,7 @@ pub fn joinAggregate(
             }
             const g = &groups.items[gi];
             for (specs.items, 0..) |sp, si| {
-                const v: Value = if (sp.expr) |e| try self.eval(alloc, e, joined, cols, null) else Value{ .int = 1 };
+                const v: api.Value = if (sp.expr) |e| try self.eval(alloc, e, joined, cols, null) else api.Value{ .int = 1 };
                 if (v == .null) continue;
                 const iv: i64 = switch (v) {
                     .int => |x| x,
@@ -3860,7 +3799,7 @@ pub fn joinAggregate(
                 if (av != bv) return if (ctx.desc) av > bv else av < bv;
                 var i: usize = 0;
                 while (i < a.key.len and i < b.key.len) : (i += 1) {
-                    const ord = Value.order(a.key[i], b.key[i]);
+                    const ord = api.Value.order(a.key[i], b.key[i]);
                     if (ord == .eq) continue;
                     return if (ctx.desc) ord == .gt else ord == .lt;
                 }
@@ -3884,7 +3823,7 @@ pub fn joinAggregate(
     for (groups.items) |g| {
         if (produced >= limit) break;
         produced += 1;
-        const row = try alloc.alloc(Value, key_names.items.len + specs.items.len);
+        const row = try alloc.alloc(api.Value, key_names.items.len + specs.items.len);
         for (g.key, 0..) |kv, i| row[i] = kv;
         for (specs.items, 0..) |sp, si| {
             row[key_names.items.len + si] = if (std.ascii.eqlIgnoreCase(sp.name, "count")) .{ .int = g.counts[si] } else if (std.ascii.eqlIgnoreCase(sp.name, "sum")) .{ .int = @intCast(g.sums[si]) } else if (std.ascii.eqlIgnoreCase(sp.name, "min")) .{ .int = g.mins[si] } else if (std.ascii.eqlIgnoreCase(sp.name, "max")) .{ .int = g.maxs[si] } else .{ .float = if (g.counts[si] > 0) @as(f64, @floatFromInt(g.sums[si])) / @as(f64, @floatFromInt(g.counts[si])) else 0 };
@@ -3896,31 +3835,31 @@ pub fn joinAggregate(
         .rows = try out_rows.toOwnedSlice(alloc),
     };
 }
-pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) EngineError!Result {
+pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) api.EngineError!api.Result {
     const lname = switch (sel.from.?) {
         .table => |n| n,
         else => return error.UnsupportedJoin,
     };
     const lt = self.find(lname) orelse return error.TableNotFound;
     const rt = self.find(j.table) orelse return error.TableNotFound;
-    self.ensureRowsMaterialized(lname);
-    self.ensureRowsMaterialized(j.table);
+    api.ddl_ops.ensureRowsMaterialized(self, lname);
+    api.ddl_ops.ensureRowsMaterialized(self, j.table);
     const b = j.on.binary;
     const lhs = b.lhs;
     const rhs = b.rhs;
-    const lhs_left = engine_mod.keyCol(lt, lhs) != null;
-    const lhs_right = engine_mod.keyCol(rt, lhs) != null;
-    const rhs_left = engine_mod.keyCol(lt, rhs) != null;
-    const rhs_right = engine_mod.keyCol(rt, rhs) != null;
+    const lhs_left = api.core_ops.keyCol(lt, lhs) != null;
+    const lhs_right = api.core_ops.keyCol(rt, lhs) != null;
+    const rhs_left = api.core_ops.keyCol(lt, rhs) != null;
+    const rhs_right = api.core_ops.keyCol(rt, rhs) != null;
     var lcol: usize = undefined;
     var rcol: usize = undefined;
     var op = b.op;
     if (lhs_left and rhs_right) {
-        lcol = engine_mod.keyCol(lt, lhs) orelse return error.UnknownColumn;
-        rcol = engine_mod.keyCol(rt, rhs) orelse return error.UnknownColumn;
+        lcol = api.core_ops.keyCol(lt, lhs) orelse return error.UnknownColumn;
+        rcol = api.core_ops.keyCol(rt, rhs) orelse return error.UnknownColumn;
     } else if (lhs_right and rhs_left) {
-        lcol = engine_mod.keyCol(lt, rhs) orelse return error.UnknownColumn;
-        rcol = engine_mod.keyCol(rt, lhs) orelse return error.UnknownColumn;
+        lcol = api.core_ops.keyCol(lt, rhs) orelse return error.UnknownColumn;
+        rcol = api.core_ops.keyCol(rt, lhs) orelse return error.UnknownColumn;
         op = switch (op) {
             .lt => .gt,
             .gt => .lt,
@@ -3935,12 +3874,12 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     if (self.findColumnar(j.table)) |ct| {
         if (ct.keyidx.len > rcol) ridx = ct.keyidx[rcol];
     }
-    var out_rows = std.ArrayList([]Value).empty;
+    var out_rows = std.ArrayList([]api.Value).empty;
     var rids = std.ArrayList(u32).empty;
     defer rids.deinit(self.gpa);
     for (lt.rows.items, 0..) |lrow, lri| {
-        if (!self.visibleRow(lt, lri)) continue;
-        const lv = if (engine_mod.tableIsNull(lt, lcol, lri)) Value.null else lrow[lcol];
+        if (!api.runtime_ops.visibleRow(self, lt, lri)) continue;
+        const lv = if (api.core_ops.tableIsNull(lt, lcol, lri)) api.Value.null else lrow[lcol];
         var matched = false;
         if (lv == .int and ridx != null) {
             const k = lv.int;
@@ -3966,17 +3905,17 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                 for (rids.items) |ri| {
                     if (ri >= rt.rows.items.len or rt.rows.items[ri].len != rt.cols.len) continue;
                     matched = true;
-                    try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, ri));
+                    try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri, rt, ri));
                 }
             }
         } else {
             if (lt.rows.items.len * rt.rows.items.len > 100_000_000) return error.UnsupportedJoin;
             for (rt.rows.items, 0..) |rrow, rri| {
-                if (isRowDeleted(rt, rri)) continue;
-                if (!self.visibleRow(rt, rri)) continue;
-                const rv = if (engine_mod.tableIsNull(rt, rcol, rri)) Value.null else rrow[rcol];
+                if (api.core_ops.isRowDeleted(rt, rri)) continue;
+                if (!api.runtime_ops.visibleRow(self, rt, rri)) continue;
+                const rv = if (api.core_ops.tableIsNull(rt, rcol, rri)) api.Value.null else rrow[rcol];
                 if (lv == .null or rv == .null) continue;
-                const ord = Value.order(lv, rv);
+                const ord = api.Value.order(lv, rv);
                 const keep = switch (op) {
                     .lt => ord == .lt,
                     .gt => ord == .gt,
@@ -3986,18 +3925,18 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
                 };
                 if (!keep) continue;
                 matched = true;
-                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, rri));
+                try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri, rt, rri));
             }
         }
-        if (!matched and j.left) try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, null));
+        if (!matched and j.left) try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri, rt, null));
     }
-    const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{engine_mod.tls_join_seq});
-    engine_mod.tls_join_seq += 1;
+    const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{api.tls_join_seq});
+    api.tls_join_seq += 1;
     const defs = try self.gpa.alloc(sql.ColumnDef, lt.cols.len + rt.cols.len);
     defer self.gpa.free(defs);
-    for (0..lt.cols.len) |i| defs[i] = .{ .name = lt.cols[i].name, .type_name = engine_mod.typeName(lt.cols[i].ty) };
-    for (0..rt.cols.len) |i| defs[lt.cols.len + i] = .{ .name = rt.cols[i].name, .type_name = engine_mod.typeName(rt.cols[i].ty) };
-    const tmp = try Table.create(self.gpa, name, defs);
+    for (0..lt.cols.len) |i| defs[i] = .{ .name = lt.cols[i].name, .type_name = api.core_ops.typeName(lt.cols[i].ty) };
+    for (0..rt.cols.len) |i| defs[lt.cols.len + i] = .{ .name = rt.cols[i].name, .type_name = api.core_ops.typeName(rt.cols[i].ty) };
+    const tmp = try api.Table.create(self.gpa, name, defs);
     for (0..lt.cols.len) |i| {
         tmp.cols[i].source = if (std.mem.startsWith(u8, lname, "__join_")) lt.cols[i].source else (sel.alias orelse lname);
         tmp.cols[i].table_name = if (lt.cols[i].table_name.len > 0) lt.cols[i].table_name else lname;
@@ -4007,11 +3946,11 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         tmp.cols[lt.cols.len + i].table_name = if (rt.cols[i].table_name.len > 0) rt.cols[i].table_name else j.table;
     }
     tmp.rows = out_rows;
-    engine_mod.syncNullsFromRows(self.gpa, tmp);
-    try self.tempTables().put(name, tmp);
+    api.core_ops.syncNullsFromRows(self.gpa, tmp);
+    try api.runtime_ops.tempTables(self).put(name, tmp);
     defer {
-        _ = self.tempTables().remove(name);
-        const tc = self.tempColumnar();
+        _ = api.runtime_ops.tempTables(self).remove(name);
+        const tc = api.runtime_ops.tempColumnar(self);
         if (tc.fetchRemove(name)) |kv| kv.value.destroy(self.gpa);
         for (tmp.rows.items) |row| self.gpa.free(row);
         tmp.rows.deinit(self.gpa);
@@ -4023,7 +3962,7 @@ pub fn execRangeJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
     sel2.join = null;
     sel2.alias = null;
     sel2.alias_cols = &.{};
-    return self.execSelect(alloc, &sel2, true);
+    return api.exec_ops.execSelect(self, alloc, &sel2, true);
 }
 pub fn prepareCorrelated(
     self: *Engine,
@@ -4031,26 +3970,26 @@ pub fn prepareCorrelated(
     e: *sql.Expr,
     sub: *sql.Select,
     in_operand: ?*sql.Expr,
-    cols: []Column,
+    cols: []api.Column,
     negated: bool,
     for_in: bool,
-) EngineError!bool {
+) api.EngineError!bool {
     if (sub.join != null or sub.group_by.len != 0 or sub.having != null or sub.union_all != null) return false;
-    const allowed = try engine_mod.scopeNames(alloc, sub);
+    const allowed = try api.scopeNames(alloc, sub);
     defer alloc.free(allowed);
     var outer_keys = std.ArrayList(*sql.Expr).empty;
     var inner_items = std.ArrayList(*sql.Expr).empty;
     if (in_operand) |op| {
-        if (sub.items.len != 1 or engine_mod.refsOuter(sub.items[0].expr, allowed)) return false;
+        if (sub.items.len != 1 or api.refsOuter(sub.items[0].expr, allowed)) return false;
         try outer_keys.append(alloc, op);
         try inner_items.append(alloc, sub.items[0].expr);
     }
     var preds = std.ArrayList(*sql.Expr).empty;
     var eq_ok = true;
-    var range_cs: [2]?engine_mod.RangeCorr = @splat(null);
+    var range_cs: [2]?api.RangeCorr = @splat(null);
     var range_n: u8 = 0;
     if (sub.where) |w| {
-        eq_ok = engine_mod.splitCorrelated(alloc, w, allowed, &outer_keys, &inner_items, &preds, &range_cs, &range_n) catch false;
+        eq_ok = api.splitCorrelated(alloc, w, allowed, &outer_keys, &inner_items, &preds, &range_cs, &range_n) catch false;
     }
     if (!eq_ok) {
         if (in_operand == null or sub.items.len != 1) return false;
@@ -4059,7 +3998,7 @@ pub fn prepareCorrelated(
         var rop: ?sql.BinOp = null;
         var rpreds = std.ArrayList(*sql.Expr).empty;
         if (sub.where) |w| {
-            const ok2 = engine_mod.splitRangeCorrelated(alloc, w, allowed, &inner_r, &outer_r, &rop, &rpreds) catch false;
+            const ok2 = api.splitRangeCorrelated(alloc, w, allowed, &inner_r, &outer_r, &rop, &rpreds) catch false;
             if (!ok2) return false;
         }
         if (inner_r == null or outer_r == null or rop == null) return false;
@@ -4067,13 +4006,13 @@ pub fn prepareCorrelated(
         sub2.items = try alloc.alloc(sql.SelectItem, 2);
         sub2.items[0] = .{ .expr = sub.items[0].expr, .alias = null };
         sub2.items[1] = .{ .expr = inner_r.?, .alias = null };
-        sub2.where = try engine_mod.andAll(alloc, rpreds.items);
+        sub2.where = try api.andAll(alloc, rpreds.items);
         sub2.order_by = &.{};
         sub2.limit = null;
         sub2.offset = null;
         sub2.distinct = false;
-        const res = try self.execSelect(alloc, &sub2, false);
-        var acc = engine_mod.RangeAcc.init(alloc);
+        const res = try api.exec_ops.execSelect(self, alloc, &sub2, false);
+        var acc = api.RangeAcc.init(alloc);
         defer acc.deinit(alloc);
         var has_null = false;
         for (res.rows) |r| {
@@ -4082,7 +4021,7 @@ pub fn prepareCorrelated(
                 continue;
             }
             if (r[1] == .null) continue;
-            const kstr = try engine_mod.fmtKey(alloc, r[0]);
+            const kstr = try api.core_ops.fmtKey(alloc, r[0]);
             switch (r[1]) {
                 .int => |i| acc.addNum(alloc, kstr, @floatFromInt(i)),
                 .uint => |i| acc.addNum(alloc, kstr, @floatFromInt(i)),
@@ -4092,9 +4031,9 @@ pub fn prepareCorrelated(
                 .null => {},
             }
         }
-        try engine_mod.bindExpr(outer_r.?, cols);
-        const mp = self.materializeRangeMap(&acc, self.gpa) orelse return false;
-        try self.corrList().append(std.heap.page_allocator, .{
+        try api.bindExpr(outer_r.?, cols);
+        const mp = materializeRangeMap(self, &acc, self.gpa) orelse return false;
+        try api.runtime_ops.corrList(self).append(std.heap.page_allocator, .{
             .expr = e,
             .keys = &.{},
             .set = std.StringHashMap(void).init(self.gpa),
@@ -4110,24 +4049,24 @@ pub fn prepareCorrelated(
         return true;
     }
     if (outer_keys.items.len == 0) return false;
-    if (range_n == 2 and engine_mod.exprHash(range_cs[0].?.inner) != engine_mod.exprHash(range_cs[1].?.inner)) return false;
+    if (range_n == 2 and api.exprHash(range_cs[0].?.inner) != api.exprHash(range_cs[1].?.inner)) return false;
     const nkeys = inner_items.items.len;
     const nproj = nkeys + (if (range_n > 0) @as(usize, 1) else 0);
     var sub2 = sub.*;
     sub2.items = try alloc.alloc(sql.SelectItem, nproj);
     for (inner_items.items, 0..) |it, i| sub2.items[i] = .{ .expr = it, .alias = null };
     if (range_n > 0) sub2.items[nkeys] = .{ .expr = range_cs[0].?.inner, .alias = null };
-    sub2.where = try engine_mod.andAll(alloc, preds.items);
+    sub2.where = try api.andAll(alloc, preds.items);
     sub2.order_by = &.{};
     sub2.limit = null;
     sub2.offset = null;
     sub2.distinct = false;
-    const res = try self.execSelect(alloc, &sub2, false);
+    const res = try api.exec_ops.execSelect(self, alloc, &sub2, false);
     var set = std.StringHashMap(void).init(self.gpa);
     var has_null = false;
-    var acc = engine_mod.RangeAcc.init(alloc);
+    var acc = api.RangeAcc.init(alloc);
     defer acc.deinit(alloc);
-    var rmap: ?*std.StringHashMap(engine_mod.RangeBound) = null;
+    var rmap: ?*std.StringHashMap(api.RangeBound) = null;
     for (res.rows) |r| {
         var key = std.ArrayList(u8).empty;
         defer key.deinit(alloc);
@@ -4141,7 +4080,7 @@ pub fn prepareCorrelated(
         }
         for (r[0..nkeys], 0..) |v, i| {
             if (i > 0) try key.append(alloc, 0x1f);
-            try key.appendSlice(alloc, try engine_mod.fmtKey(alloc, v));
+            try key.appendSlice(alloc, try api.core_ops.fmtKey(alloc, v));
         }
         if (range_n > 0) {
             switch (r[nkeys]) {
@@ -4157,13 +4096,13 @@ pub fn prepareCorrelated(
             if (!gop.found_existing) gop.key_ptr.* = try self.gpa.dupe(u8, key.items);
         }
     }
-    if (range_n > 0) rmap = self.materializeRangeMap(&acc, self.gpa) orelse return false;
-    for (outer_keys.items) |k| try engine_mod.bindExpr(k, cols);
+    if (range_n > 0) rmap = materializeRangeMap(self, &acc, self.gpa) orelse return false;
+    for (outer_keys.items) |k| try api.bindExpr(k, cols);
     {
         var ri: usize = 0;
-        while (ri < range_n) : (ri += 1) try engine_mod.bindExpr(range_cs[ri].?.outer, cols);
+        while (ri < range_n) : (ri += 1) try api.bindExpr(range_cs[ri].?.outer, cols);
     }
-    try self.corrList().append(std.heap.page_allocator, .{
+    try api.runtime_ops.corrList(self).append(std.heap.page_allocator, .{
         .expr = e,
         .keys = try outer_keys.toOwnedSlice(alloc),
         .set = set,
@@ -4178,7 +4117,7 @@ pub fn prepareCorrelated(
     });
     return true;
 }
-pub fn corrMatch(self: *Engine, alloc: std.mem.Allocator, cp: *const engine_mod.CorrPlan, row: ?[]Value, cols: []Column, group: ?[]const []Value) EngineError!bool {
+pub fn corrMatch(self: *Engine, alloc: std.mem.Allocator, cp: *const api.CorrPlan, row: ?[]api.Value, cols: []api.Column, group: ?[]const []api.Value) api.EngineError!bool {
     if (cp.range_map) |rm| {
         var kbuf = std.ArrayList(u8).empty;
         defer kbuf.deinit(alloc);
@@ -4187,107 +4126,23 @@ pub fn corrMatch(self: *Engine, alloc: std.mem.Allocator, cp: *const engine_mod.
                 const v = try self.eval(alloc, k, row, cols, group);
                 if (v == .null) return false;
                 if (i > 0) try kbuf.append(alloc, 0x1f);
-                try kbuf.appendSlice(alloc, try engine_mod.fmtKey(alloc, v));
+                try kbuf.appendSlice(alloc, try api.core_ops.fmtKey(alloc, v));
             }
         } else {
             const v = try self.eval(alloc, cp.operand.?, row, cols, group);
             if (v == .null) return false;
-            try kbuf.appendSlice(alloc, try engine_mod.fmtKey(alloc, v));
+            try kbuf.appendSlice(alloc, try api.core_ops.fmtKey(alloc, v));
         }
         const bound = rm.get(kbuf.items) orelse {
             if (cp.for_in and cp.negated and cp.has_null) return false;
             return cp.negated;
         };
-        if (bound.is_str) {
-            var has_lo = false;
-            var lo_s: []const u8 = &.{};
-            var lo_strict = false;
-            var has_hi = false;
-            var hi_s: []const u8 = &.{};
-            var hi_strict = false;
-            var ri: usize = 0;
-            while (ri < cp.range_n) : (ri += 1) {
-                const rk = cp.range_keys[ri] orelse return false;
-                const ko = try self.eval(alloc, rk, row, cols, group);
-                if (ko == .null) return false;
-                if (ko != .text) return false;
-                const sv = ko.text;
-                switch (cp.range_ops[ri]) {
-                    .ge, .gt => {
-                        const strict = cp.range_ops[ri] == .gt;
-                        if (!has_lo) {
-                            has_lo = true;
-                            lo_s = sv;
-                            lo_strict = strict;
-                        } else switch (std.mem.order(u8, sv, lo_s)) {
-                            .gt => {
-                                lo_s = sv;
-                                lo_strict = strict;
-                            },
-                            .eq => lo_strict = lo_strict or strict,
-                            .lt => {},
-                        }
-                    },
-                    .le, .lt => {
-                        const strict = cp.range_ops[ri] == .lt;
-                        if (!has_hi) {
-                            has_hi = true;
-                            hi_s = sv;
-                            hi_strict = strict;
-                        } else switch (std.mem.order(u8, sv, hi_s)) {
-                            .lt => {
-                                hi_s = sv;
-                                hi_strict = strict;
-                            },
-                            .eq => hi_strict = hi_strict or strict,
-                            .gt => {},
-                        }
-                    },
-                    else => return false,
-                }
-            }
-            const sh_hit = bound.hitsStrRange(has_lo, lo_s, lo_strict, has_hi, hi_s, hi_strict);
-            if (cp.for_in and cp.negated and cp.has_null and !sh_hit) return false;
-            return if (cp.negated) !sh_hit else sh_hit;
-        }
-        var lower: f64 = -std.math.inf(f64);
-        var lower_strict = false;
-        var upper: f64 = std.math.inf(f64);
-        var upper_strict = false;
-        var ri: usize = 0;
-        while (ri < cp.range_n) : (ri += 1) {
+        var probe = api.RangeProbe{};
+        for (0..cp.range_n) |ri| {
             const rk = cp.range_keys[ri] orelse return false;
-            const ko = try self.eval(alloc, rk, row, cols, group);
-            if (ko == .null) return false;
-            const kv: f64 = switch (ko) {
-                .int => |i| @floatFromInt(i),
-                .float => |f| f,
-                .boolean => |b| @floatFromInt(@intFromBool(b)),
-                else => return false,
-            };
-            switch (cp.range_ops[ri]) {
-                .ge, .gt => {
-                    const strict = cp.range_ops[ri] == .gt;
-                    if (kv > lower) {
-                        lower = kv;
-                        lower_strict = strict;
-                    } else if (kv == lower) {
-                        lower_strict = lower_strict or strict;
-                    }
-                },
-                .le, .lt => {
-                    const strict = cp.range_ops[ri] == .lt;
-                    if (kv < upper) {
-                        upper = kv;
-                        upper_strict = strict;
-                    } else if (kv == upper) {
-                        upper_strict = upper_strict or strict;
-                    }
-                },
-                else => return false,
-            }
+            if (!probe.add(bound.is_str, cp.range_ops[ri], try self.eval(alloc, rk, row, cols, group))) return false;
         }
-        const hit = bound.hits(lower, lower_strict, upper, upper_strict);
+        const hit = probe.matches(bound);
         if (cp.for_in and cp.negated and cp.has_null and !hit) return false;
         return if (cp.negated) !hit else hit;
     }
@@ -4298,7 +4153,7 @@ pub fn corrMatch(self: *Engine, alloc: std.mem.Allocator, cp: *const engine_mod.
         const v = try self.eval(alloc, k, row, cols, group);
         if (v == .null) any_null = true;
         if (i > 0) try key.append(alloc, 0x1f);
-        if (v != .null) try key.appendSlice(alloc, try formatValue(alloc, v));
+        if (v != .null) try key.appendSlice(alloc, try api.formatValue(alloc, v));
     }
     if (any_null) return if (cp.for_in) false else !cp.negated;
     const has = cp.set.contains(key.items);
@@ -4306,15 +4161,15 @@ pub fn corrMatch(self: *Engine, alloc: std.mem.Allocator, cp: *const engine_mod.
     return if (cp.negated) !has else has;
 }
 pub fn clearSubqueries(self: *Engine, sets_base: usize, exists_base: usize) void {
-    while (self.sqs().items.len > sets_base) {
-        var si = self.sqs().pop().?;
+    while (api.runtime_ops.sqs(self).items.len > sets_base) {
+        var si = api.runtime_ops.sqs(self).pop().?;
         var it = si.set.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         si.set.deinit();
     }
-    while (self.sqe().items.len > exists_base) _ = self.sqe().pop();
-    while (self.corrList().items.len > 0) {
-        var cp = self.corrList().pop().?;
+    while (api.runtime_ops.sqe(self).items.len > exists_base) _ = api.runtime_ops.sqe(self).pop();
+    while (api.runtime_ops.corrList(self).items.len > 0) {
+        var cp = api.runtime_ops.corrList(self).pop().?;
         var it = cp.set.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         cp.set.deinit();
@@ -4337,7 +4192,7 @@ pub fn clearSubqueries(self: *Engine, sets_base: usize, exists_base: usize) void
         }
     }
 }
-pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
+pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*api.Table {
     var lb: [128]u8 = undefined;
     const nl = std.ascii.lowerString(lb[0..@min(name.len, lb.len)], name[0..@min(name.len, lb.len)]);
     if (std.ascii.eqlIgnoreCase(nl, "pg_tables") or std.ascii.eqlIgnoreCase(nl, "pg_catalog.pg_tables")) {
@@ -4348,18 +4203,18 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
             .{ .name = "hasindexes", .type_name = "bool" }, .{ .name = "hasrules", .type_name = "bool" },
             .{ .name = "hastriggers", .type_name = "bool" }, .{ .name = "rowsecurity", .type_name = "bool" },
         };
-        const t = Table.create(self.gpa, name, &defs_pgt) catch return null;
+        const t = api.Table.create(self.gpa, name, &defs_pgt) catch return null;
         var it = self.tables.iterator();
         while (it.next()) |e| {
             const tt = e.value_ptr.*;
-            const base_name = stripSchema(tt.name);
+            const base_name = api.catalog_ops.stripSchema(tt.name);
             if (std.mem.startsWith(u8, base_name, "pg_") or std.mem.startsWith(u8, base_name, "__")) continue;
             // Tables created by an in-doubt prepared transaction are hidden from
             // find()/SELECT/INSERT; the catalog views must hide them too or GORM's
             // HasTable() believes the table exists and skips CREATE TABLE.
-            if (tt.created_by != 0 and self.isPreparedTx(tt.created_by)) continue;
+            if (tt.created_by != 0 and api.catalog_ops.isPreparedTx(self, tt.created_by)) continue;
             const schema = if (std.mem.lastIndexOfScalar(u8, tt.name, '.')) |d| tt.name[0..d] else "public";
-            _ = engine_mod.appendStoredRow(self.gpa, t, &.{
+            _ = api.core_ops.appendStoredRow(self.gpa, t, &.{
                 .{ .text = schema }, .{ .text = base_name }, .{ .text = "zhdb" }, .{ .text = "" },
                 .{ .boolean = false }, .{ .boolean = false }, .{ .boolean = false }, .{ .boolean = false },
             }) catch continue;
@@ -4408,23 +4263,23 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
     };
     const defs: ?[]const sql.ColumnDef = if (std.mem.eql(u8, base, "tables")) &defs_tables else if (std.mem.eql(u8, base, "columns")) &defs_columns else if (std.mem.eql(u8, base, "schemata")) &defs_schemata else if (std.mem.eql(u8, base, "table_constraints")) &defs_cons else if (std.mem.eql(u8, base, "key_column_usage")) &defs_kcu else if (std.mem.eql(u8, base, "statistics")) &defs_stats else if (std.mem.eql(u8, base, "constraint_column_usage")) &defs_ccu else null;
     const dd = defs orelse return null;
-    const t = Table.create(self.gpa, name, dd) catch return null;
+    const t = api.Table.create(self.gpa, name, dd) catch return null;
     if (std.mem.eql(u8, base, "tables") or std.mem.eql(u8, base, "columns")) {
         var it = self.tables.iterator();
         while (it.next()) |e| {
             const tt = e.value_ptr.*;
-            const base_name = stripSchema(tt.name);
+            const base_name = api.catalog_ops.stripSchema(tt.name);
             if (std.mem.startsWith(u8, base_name, "pg_") or std.mem.startsWith(u8, base_name, "__")) continue;
             // See pg_tables above: in-doubt prepared-transaction tables are not
             // visible to find(), so they must not be listed here either.
-            if (tt.created_by != 0 and self.isPreparedTx(tt.created_by)) continue;
+            if (tt.created_by != 0 and api.catalog_ops.isPreparedTx(self, tt.created_by)) continue;
             const schema = if (std.mem.lastIndexOfScalar(u8, tt.name, '.')) |d| tt.name[0..d] else "public";
             if (std.mem.eql(u8, base, "tables")) {
-                _ = engine_mod.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = "BASE TABLE" } }) catch continue;
+                _ = api.core_ops.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = "BASE TABLE" } }) catch continue;
             } else {
                 for (tt.cols, 0..) |c, ci| {
-                    const tn = if (c.type_name.len > 0) c.type_name else engine_mod.typeName(c.ty);
-                    _ = engine_mod.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = c.name }, .{ .int = @intCast(ci + 1) }, if (c.default_text.len > 0) .{ .text = c.default_text } else .null, .{ .text = if (c.not_null) "NO" else "YES" }, .{ .text = tn }, .{ .text = tn }, if (c.max_len > 0) .{ .int = c.max_len } else .null, .null, .null, .{ .text = "postgres" } }) catch continue;
+                    const tn = if (c.type_name.len > 0) c.type_name else api.core_ops.typeName(c.ty);
+                    _ = api.core_ops.appendStoredRow(self.gpa, t, &.{ .{ .text = schema }, .{ .text = base_name }, .{ .text = c.name }, .{ .int = @intCast(ci + 1) }, if (c.default_text.len > 0) .{ .text = c.default_text } else .null, .{ .text = if (c.not_null) "NO" else "YES" }, .{ .text = tn }, .{ .text = tn }, if (c.max_len > 0) .{ .int = c.max_len } else .null, .null, .null, .{ .text = "postgres" } }) catch continue;
                 }
             }
         }
@@ -4433,7 +4288,7 @@ pub fn infoSchemaTable(self: *Engine, name: []const u8) ?*Table {
     self.info_tables.put(key, t) catch {};
     return t;
 }
-pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value, cols: []Column, group: ?[]const []Value) EngineError!Value {
+pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]api.Value, cols: []api.Column, group: ?[]const []api.Value) api.EngineError!api.Value {
     switch (e.*) {
         .column_idx => |ci| {
             if (row) |r| {
@@ -4442,45 +4297,45 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                         var lb: [128]u8 = undefined;
                         const cl = cols[ci.idx].collation;
                         const low = std.ascii.lowerString(lb[0..@min(cl.len, lb.len)], cl[0..@min(cl.len, lb.len)]);
-                        engine_mod.tls_coll = self.collations.get(low) orelse engine_mod.collationFlavorName(low);
+                        api.tls_coll = self.collations.get(low) orelse api.text_mod.collationFlavorName(low);
                     }
                     return r[ci.idx];
                 }
             }
-            return Value.null;
+            return api.Value.null;
         },
         .int => |v| return .{ .int = v },
         .float => |v| return .{ .float = v },
         .row => return .null,
         .param => |x| {
-            if (engine_mod.tls_params) |ps| {
+            if (api.tls_params) |ps| {
                 if (x >= 1 and x <= ps.len) return ps[x - 1];
             }
             return .null;
         },
         .prefix_op => |x| {
             const av = try self.eval(alloc, x.operand, row, cols, group);
-            const args = try alloc.alloc(Value, 1);
+            const args = try alloc.alloc(api.Value, 1);
             args[0] = av;
-            return engine_mod.scalarFunc(alloc, "factorial", args);
+            return api.exec_ops.scalarFunc(alloc, "factorial", args);
         },
         .scalar_sub => |x| {
-            const saved_or = engine_mod.tls_outer_row;
-            const saved_oc = engine_mod.tls_outer_cols;
-            engine_mod.tls_outer_row = row;
-            engine_mod.tls_outer_cols = cols;
+            const saved_or = api.tls_outer_row;
+            const saved_oc = api.tls_outer_cols;
+            api.tls_outer_row = row;
+            api.tls_outer_cols = cols;
             defer {
-                engine_mod.tls_outer_row = saved_or;
-                engine_mod.tls_outer_cols = saved_oc;
+                api.tls_outer_row = saved_or;
+                api.tls_outer_cols = saved_oc;
             }
-            const sub_res = self.execSelect(alloc, x.sub, false) catch return .null;
+            const sub_res = api.exec_ops.execSelect(self, alloc, x.sub, false) catch return .null;
             if (sub_res.rows.len > 0 and sub_res.rows[0].len > 0) return sub_res.rows[0][0];
             return .null;
         },
         .field => |x| {
-            if (x.base.* == .param and engine_mod.tls_row_arg != null) {
-                if (findColSlice(engine_mod.tls_row_arg_cols, x.name)) |ci| {
-                    const rr = engine_mod.tls_row_arg.?;
+            if (x.base.* == .param and api.tls_row_arg != null) {
+                if (api.core_ops.findColSlice(api.tls_row_arg_cols, x.name)) |ci| {
+                    const rr = api.tls_row_arg.?;
                     if (ci < rr.len) return rr[ci];
                 }
                 return .null;
@@ -4489,7 +4344,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 const av = try self.eval(alloc, x.base.call.args[0], row, cols, group);
                 const txt = switch (av) {
                     .text => |t| t,
-                    else => try formatValue(alloc, av),
+                    else => try api.formatValue(alloc, av),
                 };
                 var keys = std.ArrayList([]const u8).empty; defer keys.deinit(alloc);
                 var vals = std.ArrayList([]const u8).empty; defer vals.deinit(alloc);
@@ -4504,32 +4359,32 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
         .at_local => |x| {
             const v = try self.eval(alloc, x.operand, row, cols, group);
             if (v != .text) return v;
-            const p = switch (engine_mod.parseTimetzText(v.text, 6)) {
+            const p = switch (api.datetime.parseTimetzText(v.text, 6)) {
                 .ok => |t| t,
                 else => return v,
             };
-            const off: i64 = @intCast(engine_mod.timetzZoneByName(self.timezone_buf[0..self.timezone_len], null) orelse 0);
-            const local = @mod(engine_mod.timetzUtcUs(p) + off * 60_000_000, 86_400_000_000);
-            return .{ .text = try engine_mod.formatTimetz(alloc, local, @intCast(off), 6) };
+            const off: i64 = @intCast(api.datetime.timetzZoneByName(self.timezone_buf[0..self.timezone_len], null) orelse 0);
+            const local = @mod(api.datetime.timetzUtcUs(p) + off * 60_000_000, 86_400_000_000);
+            return .{ .text = try api.datetime.formatTimetz(alloc, local, @intCast(off), 6) };
         },
         .at_zone => |x| {
             const v = try self.eval(alloc, x.operand, row, cols, group);
             const zv = try self.eval(alloc, x.zone, row, cols, group);
             if (v != .text) return v;
-            const p = switch (engine_mod.parseTimetzText(v.text, 6)) {
+            const p = switch (api.datetime.parseTimetzText(v.text, 6)) {
                 .ok => |t| t,
                 else => return v,
             };
             const ztext = switch (zv) {
                 .text => |t| t,
-                else => try formatValue(alloc, zv),
+                else => try api.formatValue(alloc, zv),
             };
             var off: i64 = 0;
             const ztrim = std.mem.trim(u8, ztext, " \t\r\n");
             if (std.mem.indexOfScalar(u8, ztrim, ':') != null and std.mem.indexOfScalar(u8, ztrim, ' ') == null and
                 (std.mem.indexOfScalar(u8, ztrim, '+') == null and std.mem.indexOfScalar(u8, ztrim, '-') == null))
             {
-                switch (engine_mod.parseIntervalSecs(ztrim)) {
+                switch (api.datetime.parseIntervalSecs(ztrim)) {
                     .secs => |secs| off = @intFromFloat(@round(secs / 60.0)),
                     else => {},
                 }
@@ -4549,18 +4404,18 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     }
                 } else off = 0;
             } else {
-                off = engine_mod.timetzZoneByName(ztrim, null) orelse 0;
+                off = api.datetime.timetzZoneByName(ztrim, null) orelse 0;
             }
-            const local = @mod(engine_mod.timetzUtcUs(p) + off * 60_000_000, 86_400_000_000);
-            return .{ .text = try engine_mod.formatTimetz(alloc, local, @intCast(off), 6) };
+            const local = @mod(api.datetime.timetzUtcUs(p) + off * 60_000_000, 86_400_000_000);
+            return .{ .text = try api.datetime.formatTimetz(alloc, local, @intCast(off), 6) };
         },
         .string => |s| return .{ .text = s },
         .null_lit => return .null,
         .star, .star_table => return .null,
         .column => |name| {
-            const idx = findColSlice(cols, name);
+            const idx = api.core_ops.findColSlice(cols, name);
             if (idx == null) {
-                if (engine_mod.tls_outer_row) |orow| if (findColSlice(engine_mod.tls_outer_cols, name)) |oi| if (oi < orow.len) return orow[oi];
+                if (api.tls_outer_row) |orow| if (api.core_ops.findColSlice(api.tls_outer_cols, name)) |oi| if (oi < orow.len) return orow[oi];
             }
             if (row) |r| {
                 if (idx) |ci| {
@@ -4568,19 +4423,19 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                         if (cols[ci].collation.len > 0) {
                             var lb: [128]u8 = undefined;
                             const low = std.ascii.lowerString(lb[0..@min(cols[ci].collation.len, lb.len)], cols[ci].collation[0..@min(cols[ci].collation.len, lb.len)]);
-                            engine_mod.tls_coll = self.collations.get(low) orelse engine_mod.collationFlavorName(low);
+                            api.tls_coll = self.collations.get(low) orelse api.text_mod.collationFlavorName(low);
                         }
                         return r[ci];
                     }
                 }
                 return error.UnknownColumn;
             }
-            return Value.null;
+            return api.Value.null;
         },
         .negate => |op| {
             const v = try self.eval(alloc, op, row, cols, group);
             if (v == .int) {
-                const bits = exprIntBits(op, cols);
+                const bits = api.exec_ops.exprIntBits(op, cols);
                 if ((bits == 8 and v.int == std.math.minInt(i64)) or (bits == 4 and v.int == std.math.minInt(i32)) or (bits == 2 and v.int == std.math.minInt(i16))) {
                     return if (bits == 8) error.BigintOutOfRange else if (bits == 4) error.IntegerOutOfRange else error.SmallintOutOfRange;
                 }
@@ -4589,9 +4444,9 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 .int => |x| .{ .int = -x },
                 .float => |x| .{ .float = -x },
                 .text => |t| blk: {
-                    var d = engine_mod.parseDec(t) orelse break :blk .null;
+                    var d = api.decimal.parseDec(t) orelse break :blk .null;
                     d.neg = !d.neg;
-                    break :blk .{ .text = try engine_mod.decText(alloc, d) };
+                    break :blk .{ .text = try api.decimal.decText(alloc, d) };
                 },
                 else => .null,
             };
@@ -4599,15 +4454,15 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
         .bitnot => |op| {
             const v = try self.eval(alloc, op, row, cols, group);
             if (v == .text) {
-                if (engine_mod.parseMacaddr(v.text)) |m0| {
+                if (api.net.parseMacaddr(v.text)) |m0| {
                     var m = m0;
                     for (&m) |*b| b.* = ~b.*;
-                    return .{ .text = try engine_mod.formatMacaddr(alloc, m) };
+                    return .{ .text = try api.net.formatMacaddr(alloc, m) };
                 }
-                if (engine_mod.parseMacaddr8(v.text)) |m80| {
+                if (api.net.parseMacaddr8(v.text)) |m80| {
                     var m8 = m80;
                     for (&m8) |*b| b.* = ~b.*;
-                    return .{ .text = try engine_mod.formatMacaddr8(alloc, m8) };
+                    return .{ .text = try api.net.formatMacaddr8(alloc, m8) };
                 }
             }
             return switch (v) {
@@ -4618,7 +4473,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
         .not => |op| {
             const v = try self.eval(alloc, op, row, cols, group);
             if (v == .null) return .null;
-            return .{ .boolean = !engine_mod.truthy(v) };
+            return .{ .boolean = !api.core_ops.truthy(v) };
         },
         .binary => |b| {
             if (b.rhs.* == .call and (std.ascii.eqlIgnoreCase(b.rhs.call.name, "any") or std.ascii.eqlIgnoreCase(b.rhs.call.name, "all") or std.ascii.eqlIgnoreCase(b.rhs.call.name, "some")) and b.rhs.call.args.len == 1) {
@@ -4627,9 +4482,9 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 const arrv = try self.eval(alloc, b.rhs.call.args[0], row, cols, group);
                 const atxt = switch (arrv) {
                     .text => |t| t,
-                    else => try formatValue(alloc, arrv),
+                    else => try api.formatValue(alloc, arrv),
                 };
-                const elems = try engine_mod.arrayElemValues(alloc, atxt);
+                const elems = try api.core_ops.arrayElemValues(alloc, atxt);
                 const is_all = std.ascii.eqlIgnoreCase(b.rhs.call.name, "all");
                 var any_hit = false;
                 var any_null = false;
@@ -4638,13 +4493,13 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                         any_null = true;
                         continue;
                     }
-                    const rv0 = try engine_mod.applyBinary(alloc, b.op, lv0, el);
+                    const rv0 = try api.core_ops.applyBinary(alloc, b.op, lv0, el);
                     if (rv0 == .boolean and rv0.boolean) any_hit = true;
                 }
                 if (is_all) {
                     for (elems) |el| {
                         if (el == .null) continue;
-                        const rv0 = try engine_mod.applyBinary(alloc, b.op, lv0, el);
+                        const rv0 = try api.core_ops.applyBinary(alloc, b.op, lv0, el);
                         if (!(rv0 == .boolean and rv0.boolean)) return .{ .boolean = false };
                     }
                     return if (any_null) .null else .{ .boolean = true };
@@ -4658,11 +4513,11 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 const rnl = b.rhs.* == .call and std.ascii.eqlIgnoreCase(b.rhs.call.name, "__numlit");
                 if ((lnl and b.rhs.* == .int) or (rnl and b.lhs.* == .int)) {
                     const msg = if (lnl) "operator does not exist: numeric || integer" else "operator does not exist: integer || numeric";
-                    setDiag("{s}\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{msg});
+                    api.setDiag("{s}\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{msg});
                     return error.RawDdlError;
                 }
-                const lt0 = self.concatTypeName(b.lhs, cols);
-                const rt0 = self.concatTypeName(b.rhs, cols);
+                const lt0 = api.ddl_ops.concatTypeName(self, b.lhs, cols);
+                const rt0 = api.ddl_ops.concatTypeName(self, b.rhs, cols);
                 if (lt0 != null and rt0 != null) {
                     var lb: [64]u8 = undefined;
                     var rb: [64]u8 = undefined;
@@ -4673,7 +4528,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     const rok = std.mem.indexOf(u8, rt, "text") != null or std.mem.indexOf(u8, rt, "char") != null or
                         std.mem.indexOf(u8, rt, "name") != null or std.mem.indexOf(u8, rt, "[]") != null;
                     if (!lok and !rok) {
-                        setDiag("operator does not exist: {s} || {s}\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{ lt0.?, rt0.? });
+                        api.setDiag("operator does not exist: {s} || {s}\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{ lt0.?, rt0.? });
                         return error.RawDdlError;
                     }
                 }
@@ -4687,7 +4542,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     const av = try self.eval(alloc, lrow[ci2], row, cols, group);
                     const bv = try self.eval(alloc, rrow[ci2], row, cols, group);
                     if (av == .null or bv == .null) return .null;
-                    const ord = Value.order(av, bv);
+                    const ord = api.Value.order(av, bv);
                     if (ord == .eq) continue;
                     return .{ .boolean = switch (b.op) {
                         .lt, .le => ord == .lt,
@@ -4706,7 +4561,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
             const r = try self.eval(alloc, b.rhs, row, cols, group);
             var lv = l;
             var rv = r;
-            if ((b.op == .lt or b.op == .le or b.op == .gt or b.op == .ge) and engine_mod.isXidCast(b.lhs) and engine_mod.isXidCast(b.rhs)) {
+            if ((b.op == .lt or b.op == .le or b.op == .gt or b.op == .ge) and api.isXidCast(b.lhs) and api.isXidCast(b.rhs)) {
                 const sym: []const u8 = switch (b.op) {
                     .lt => "<",
                     .le => "<=",
@@ -4714,35 +4569,35 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     .ge => ">=",
                     else => "",
                 };
-                setDiag("operator does not exist: xid {s} xid\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{sym});
+                api.setDiag("operator does not exist: xid {s} xid\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{sym});
                 return error.RawDdlError;
             }
             if ((b.op == .eq or b.op == .neq or b.op == .lt or b.op == .gt or b.op == .le or b.op == .ge) and cols.len > 0) {
-                if (r == .text and engine_mod.exprIsNameColumn(b.lhs, cols)) {
+                if (r == .text and api.exec_ops.exprIsNameColumn(b.lhs, cols)) {
                     rv = .{ .text = r.text[0..@min(r.text.len, 63)] };
-                } else if (l == .text and engine_mod.exprIsNameColumn(b.rhs, cols)) {
+                } else if (l == .text and api.exec_ops.exprIsNameColumn(b.rhs, cols)) {
                     lv = .{ .text = l.text[0..@min(l.text.len, 63)] };
                 }
-                if (r == .text and engine_mod.exprIsMacaddr8Column(b.lhs, cols)) {
-                    if (engine_mod.parseMacaddr8(r.text)) |m| rv = .{ .text = try engine_mod.formatMacaddr8(alloc, m) };
-                } else if (l == .text and engine_mod.exprIsMacaddr8Column(b.rhs, cols)) {
-                    if (engine_mod.parseMacaddr8(l.text)) |m| lv = .{ .text = try engine_mod.formatMacaddr8(alloc, m) };
+                if (r == .text and api.exec_ops.exprIsMacaddr8Column(b.lhs, cols)) {
+                    if (api.net.parseMacaddr8(r.text)) |m| rv = .{ .text = try api.net.formatMacaddr8(alloc, m) };
+                } else if (l == .text and api.exec_ops.exprIsMacaddr8Column(b.rhs, cols)) {
+                    if (api.net.parseMacaddr8(l.text)) |m| lv = .{ .text = try api.net.formatMacaddr8(alloc, m) };
                 }
             }
-            const ltimetz = engine_mod.exprIsTimetz(b.lhs, cols) or (l == .text and engine_mod.looksTimetzText(l.text) and engine_mod.exprIsTimetz(b.rhs, cols));
-            const rtimetz = engine_mod.exprIsTimetz(b.rhs, cols) or (r == .text and engine_mod.looksTimetzText(r.text) and engine_mod.exprIsTimetz(b.lhs, cols));
+            const ltimetz = api.exprIsTimetz(b.lhs, cols) or (l == .text and api.datetime.looksTimetzText(l.text) and api.exprIsTimetz(b.rhs, cols));
+            const rtimetz = api.exprIsTimetz(b.rhs, cols) or (r == .text and api.datetime.looksTimetzText(r.text) and api.exprIsTimetz(b.lhs, cols));
             if ((b.op == .eq or b.op == .neq or b.op == .lt or b.op == .gt or b.op == .le or b.op == .ge) and l == .text and r == .text and (ltimetz or rtimetz)) {
-                const pa = switch (engine_mod.parseTimetzText(l.text, 6)) {
+                const pa = switch (api.datetime.parseTimetzText(l.text, 6)) {
                     .ok => |tt| tt,
                     else => null,
                 };
-                const pb = switch (engine_mod.parseTimetzText(r.text, 6)) {
+                const pb = switch (api.datetime.parseTimetzText(r.text, 6)) {
                     .ok => |tt| tt,
                     else => null,
                 };
                 if (pa) |a| {
                     if (pb) |c2| {
-                        const ord = std.math.order(engine_mod.timetzUtcUs(a), engine_mod.timetzUtcUs(c2));
+                        const ord = std.math.order(api.datetime.timetzUtcUs(a), api.datetime.timetzUtcUs(c2));
                         return .{ .boolean = switch (b.op) {
                             .eq => ord == .eq,
                             .neq => ord != .eq,
@@ -4756,14 +4611,14 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 }
             }
             if (b.op == .add and ltimetz and rtimetz) {
-                setDiag("operator does not exist: time with time zone + time with time zone\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
+                api.setDiag("operator does not exist: time with time zone + time with time zone\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
                 return error.TimeOperatorNotUnique;
             }
-            const llsn = engine_mod.exprIsPgLsn(b.lhs, cols) or (l == .text and engine_mod.parsePgLsn(l.text) != null and engine_mod.exprIsPgLsn(b.rhs, cols));
-            const rlsn = engine_mod.exprIsPgLsn(b.rhs, cols) or (r == .text and engine_mod.parsePgLsn(r.text) != null and engine_mod.exprIsPgLsn(b.lhs, cols));
+            const llsn = api.exprIsPgLsn(b.lhs, cols) or (l == .text and api.parsePgLsn(l.text) != null and api.exprIsPgLsn(b.rhs, cols));
+            const rlsn = api.exprIsPgLsn(b.rhs, cols) or (r == .text and api.parsePgLsn(r.text) != null and api.exprIsPgLsn(b.lhs, cols));
             if ((b.op == .eq or b.op == .neq or b.op == .lt or b.op == .gt or b.op == .le or b.op == .ge) and l == .text and r == .text and (llsn or rlsn)) {
-                if (engine_mod.parsePgLsn(l.text)) |a| {
-                    if (engine_mod.parsePgLsn(r.text)) |c2| {
+                if (api.parsePgLsn(l.text)) |a| {
+                    if (api.parsePgLsn(r.text)) |c2| {
                         const ord = std.math.order(a, c2);
                         return .{ .boolean = switch (b.op) {
                             .eq => ord == .eq,
@@ -4778,8 +4633,8 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 }
             }
             if (b.op == .sub and l == .text and r == .text and llsn and rlsn) {
-                if (engine_mod.parsePgLsn(l.text)) |a| {
-                    if (engine_mod.parsePgLsn(r.text)) |c2| {
+                if (api.parsePgLsn(l.text)) |a| {
+                    if (api.parsePgLsn(r.text)) |c2| {
                         const diff: i128 = @as(i128, a) - @as(i128, c2);
                         return .{ .text = try std.fmt.allocPrint(alloc, "{d}", .{diff}) };
                     }
@@ -4788,46 +4643,46 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
             if (b.op == .add or b.op == .sub) {
                 const is_sub = b.op == .sub;
                 if (llsn and !rlsn) {
-                    if (engine_mod.parsePgLsn(l.text)) |a| {
+                    if (api.parsePgLsn(l.text)) |a| {
                         const nm = switch (r) {
                             .text => |t| t,
                             .int => |x| try std.fmt.allocPrint(alloc, "{d}", .{x}),
                             else => "",
                         };
                         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, nm, " "), "NaN")) {
-                            setDiag("cannot {s} NaN {s} pg_lsn", .{ if (is_sub) "subtract" else "add", if (is_sub) "from" else "to" });
+                            api.setDiag("cannot {s} NaN {s} pg_lsn", .{ if (is_sub) "subtract" else "add", if (is_sub) "from" else "to" });
                             return error.InvalidPgLsn;
                         }
-                        if (engine_mod.lsnNumericDelta(nm)) |d| {
+                        if (api.lsnNumericDelta(nm)) |d| {
                             const signed: i128 = if (is_sub) @as(i128, a) - d else @as(i128, a) + d;
                             if (signed < 0 or signed > std.math.maxInt(u64)) {
-                                setDiag("pg_lsn out of range", .{});
+                                api.setDiag("pg_lsn out of range", .{});
                                 return error.PgLsnOutOfRange;
                             }
-                            return .{ .text = try engine_mod.formatPgLsn(alloc, @intCast(signed)) };
+                            return .{ .text = try api.formatPgLsn(alloc, @intCast(signed)) };
                         }
                     }
                 } else if (rlsn and !llsn and !is_sub) {
-                    if (engine_mod.parsePgLsn(r.text)) |a| {
+                    if (api.parsePgLsn(r.text)) |a| {
                         const nm = switch (l) {
                             .text => |t| t,
                             .int => |x| try std.fmt.allocPrint(alloc, "{d}", .{x}),
                             else => "",
                         };
-                        if (engine_mod.lsnNumericDelta(nm)) |d| {
+                        if (api.lsnNumericDelta(nm)) |d| {
                             const signed: i128 = @as(i128, a) + d;
                             if (signed < 0 or signed > std.math.maxInt(u64)) {
-                                setDiag("pg_lsn out of range", .{});
+                                api.setDiag("pg_lsn out of range", .{});
                                 return error.PgLsnOutOfRange;
                             }
-                            return .{ .text = try engine_mod.formatPgLsn(alloc, @intCast(signed)) };
+                            return .{ .text = try api.formatPgLsn(alloc, @intCast(signed)) };
                         }
                     }
                 }
             }
-            if ((b.op == .eq or b.op == .neq or b.op == .lt or b.op == .gt or b.op == .le or b.op == .ge) and l == .text and r == .text and (engine_mod.exprIsUuid(b.lhs, cols) or engine_mod.exprIsUuid(b.rhs, cols))) {
-                if (engine_mod.parseUuid(l.text)) |a| {
-                    if (engine_mod.parseUuid(r.text)) |c2| {
+            if ((b.op == .eq or b.op == .neq or b.op == .lt or b.op == .gt or b.op == .le or b.op == .ge) and l == .text and r == .text and (api.exprIsUuid(b.lhs, cols) or api.exprIsUuid(b.rhs, cols))) {
+                if (api.uuid.parseUuid(l.text)) |a| {
+                    if (api.uuid.parseUuid(r.text)) |c2| {
                         const ord = std.mem.order(u8, &a, &c2);
                         return .{ .boolean = switch (b.op) {
                             .eq => ord == .eq,
@@ -4841,11 +4696,11 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     }
                 }
             }
-            const lmoney = engine_mod.exprIsMoney(b.lhs, cols) or (l == .text and isMoneyText(l.text));
-            const rmoney = engine_mod.exprIsMoney(b.rhs, cols) or (r == .text and isMoneyText(r.text));
+            const lmoney = api.exec_ops.exprIsMoney(b.lhs, cols) or (l == .text and api.isMoneyText(l.text));
+            const rmoney = api.exec_ops.exprIsMoney(b.rhs, cols) or (r == .text and api.isMoneyText(r.text));
             if ((b.op == .eq or b.op == .neq or b.op == .lt or b.op == .gt or b.op == .le or b.op == .ge) and l == .text and r == .text and lmoney and rmoney) {
-                if (moneyCents(l)) |lc| {
-                    if (moneyCents(r)) |rc| {
+                if (api.moneyCents(l)) |lc| {
+                    if (api.moneyCents(r)) |rc| {
                         const ord = std.math.order(lc, rc);
                         return .{ .boolean = switch (b.op) {
                             .eq => ord == .eq,
@@ -4860,8 +4715,8 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 }
             }
             if ((b.op == .eq or b.op == .neq or b.op == .lt or b.op == .gt or b.op == .le or b.op == .ge) and l == .text and r == .text) {
-                if (parseTimestampLoose(l.text)) |lt| {
-                    if (parseTimestampLoose(r.text)) |rt| {
+                if (api.datetime.parseTimestampLoose(l.text)) |lt| {
+                    if (api.datetime.parseTimestampLoose(r.text)) |rt| {
                         const ord = std.math.order(lt, rt);
                         return .{ .boolean = switch (b.op) {
                             .eq => ord == .eq,
@@ -4876,19 +4731,19 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 }
             }
             if (b.op == .add and l == .text and r == .text) {
-                if (parseTimestampLoose(l.text)) |lt| {
-                    switch (engine_mod.parseIntervalSecs(r.text)) {
-                        .secs => |secs| return .{ .text = try formatTimestamp(alloc, lt + @as(i64, @intFromFloat(@round(secs)))) },
+                if (api.datetime.parseTimestampLoose(l.text)) |lt| {
+                    switch (api.datetime.parseIntervalSecs(r.text)) {
+                        .secs => |secs| return .{ .text = try api.datetime.formatTimestamp(alloc, lt + @as(i64, @intFromFloat(@round(secs)))) },
                         else => {},
                     }
                 }
             }
             if (b.op == .add or b.op == .sub or b.op == .mul or b.op == .div) {
-                if (try moneyArith(alloc, b.op, l, r, lmoney, rmoney)) |mv| return mv;
+                if (try api.core_ops.moneyArith(alloc, b.op, l, r, lmoney, rmoney)) |mv| return mv;
             }
             const arith0 = b.op == .add or b.op == .sub or b.op == .mul or b.op == .div or b.op == .mod;
             if (arith0 and l == .int and r == .int) {
-                const bits0 = @max(exprIntBits(b.lhs, cols), exprIntBits(b.rhs, cols));
+                const bits0 = @max(api.exec_ops.exprIntBits(b.lhs, cols), api.exec_ops.exprIntBits(b.rhs, cols));
                 if ((b.op == .div or b.op == .mod) and r.int == 0) return error.DivisionByZero;
                 if (bits0 == 8) {
                     if ((b.op == .div or b.op == .mod) and l.int == std.math.minInt(i64) and r.int == -1) {
@@ -4907,10 +4762,10 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     }
                 }
             }
-            const res = try engine_mod.applyBinary(alloc, b.op, lv, rv);
+            const res = try api.core_ops.applyBinary(alloc, b.op, lv, rv);
             const arith = b.op == .add or b.op == .sub or b.op == .mul or b.op == .div;
             if (arith and res == .int) {
-                const bits = @max(exprIntBits(b.lhs, cols), exprIntBits(b.rhs, cols));
+                const bits = @max(api.exec_ops.exprIntBits(b.lhs, cols), api.exec_ops.exprIntBits(b.rhs, cols));
                 if (bits == 2 and (res.int < -32768 or res.int > 32767)) return error.SmallintOutOfRange;
                 if (bits == 4 and (res.int < -2147483648 or res.int > 2147483647)) return error.IntegerOutOfRange;
             }
@@ -4925,9 +4780,9 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
             const v = try self.eval(alloc, l.operand, row, cols, group);
             const p = try self.eval(alloc, l.pattern, row, cols, group);
             if (v.isNull() or p.isNull()) return .null;
-            const vs = try formatValue(alloc, v);
-            const ps = try formatValue(alloc, p);
-            const m = if (l.similar) similarMatch(alloc, vs, ps) else if (l.ci) likeMatchCiEscape(vs, ps, l.escape) else likeMatchEscape(vs, ps, l.escape);
+            const vs = try api.formatValue(alloc, v);
+            const ps = try api.formatValue(alloc, p);
+            const m = if (l.similar) api.similarMatch(alloc, vs, ps) else if (l.ci) api.exec_ops.likeMatchCiEscape(vs, ps, l.escape) else api.exec_ops.likeMatchEscape(vs, ps, l.escape);
             return .{ .boolean = if (l.negated) !m else m };
         },
         .in_list => |in| {
@@ -4941,8 +4796,8 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     has_null = true;
                     continue;
                 }
-                const cv = if (v == .int and cand == .text) Value{ .int = std.fmt.parseInt(i64, std.mem.trim(u8, cand.text, " \t\r\n"), 10) catch 0 } else cand;
-                if (Value.eql(v, cv)) {
+                const cv = if (v == .int and cand == .text) api.Value{ .int = std.fmt.parseInt(i64, std.mem.trim(u8, cand.text, " \t\r\n"), 10) catch 0 } else cand;
+                if (api.Value.eql(v, cv)) {
                     found = true;
                     break;
                 }
@@ -4955,8 +4810,8 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
             const lo = try self.eval(alloc, bt.low, row, cols, group);
             const hi = try self.eval(alloc, bt.high, row, cols, group);
             if (v.isNull() or lo.isNull() or hi.isNull()) return .null;
-            const ge = Value.order(v, lo) != .lt;
-            const le = Value.order(v, hi) != .gt;
+            const ge = api.Value.order(v, lo) != .lt;
+            const le = api.Value.order(v, hi) != .gt;
             const ok = ge and le;
             return .{ .boolean = if (bt.negated) !ok else ok };
         },
@@ -4964,7 +4819,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
         .ordered_agg => |w| {
             if (self.agg_ctx) |ctx| {
                 for (ctx.exprs, 0..) |x, i| {
-                    if (x == e or exprEqLoose(x, e)) return ctx.vals[i];
+                    if (x == e or api.exprEqLoose(x, e)) return ctx.vals[i];
                 }
             }
             _ = w;
@@ -4981,14 +4836,14 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 .uint => |n| std.fmt.bufPrint(&kb, "{d}", .{n}) catch return .null,
                 else => return .null,
             };
-            return try jsonGet(alloc, v.text, ks, x.as_text, exprIsJsonb(x.operand, cols));
+            return try api.jsonGet(alloc, v.text, ks, x.as_text, api.exprIsJsonb(x.operand, cols));
         },
         .subscript => |x| {
             const v = try self.eval(alloc, x.operand, row, cols, group);
             const iv = try self.eval(alloc, x.index, row, cols, group);
             if (v != .text or iv != .int) return .null;
-            if (v.text.len > 0 and v.text[0] == '{') return .{ .text = arrayElement(v.text, iv.int) orelse return .null };
-            const pt = parsePoint(v.text) orelse return .null;
+            if (v.text.len > 0 and v.text[0] == '{') return .{ .text = api.arrayElement(v.text, iv.int) orelse return .null };
+            const pt = api.geometry.parsePoint(v.text) orelse return .null;
             return switch (iv.int) {
                 0 => .{ .float = pt[0] },
                 1 => .{ .float = pt[1] },
@@ -5000,9 +4855,9 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 const cv = try self.eval(alloc, c.operand, row, cols, group);
                 const ctxt = switch (cv) {
                     .text => |x| x,
-                    else => try formatValue(alloc, cv),
+                    else => try api.formatValue(alloc, cv),
                 };
-                return try self.resolveReg(alloc, .role, ctxt, false);
+                return try api.ddl_ops.resolveReg(self, alloc, .role, ctxt, false);
             }
             if (std.mem.endsWith(u8, c.type_name, "[]")) {
                 var nb: [64]u8 = undefined;
@@ -5013,26 +4868,26 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     const av0 = try self.eval(alloc, c.operand, row, cols, group);
                     if (av0 == .null) return .null;
                     if (av0 == .text) return av0;
-                    return .{ .text = try formatValue(alloc, av0) };
+                    return .{ .text = try api.formatValue(alloc, av0) };
                 }
             }
-            if (std.ascii.eqlIgnoreCase(c.type_name, "text") and isWholeRowRef(c.operand, cols)) {
-                if (row) |r| return .{ .text = try renderRowText(alloc, r, cols) };
+            if (std.ascii.eqlIgnoreCase(c.type_name, "text") and api.isWholeRowRef(c.operand, cols)) {
+                if (row) |r| return .{ .text = try api.renderRowText(alloc, r, cols) };
                 return .null;
             }
             const v = try self.eval(alloc, c.operand, row, cols, group);
             {
                 var tlb: [128]u8 = undefined;
                 const tl = std.ascii.lowerString(tlb[0..@min(c.type_name.len, tlb.len)], c.type_name[0..@min(c.type_name.len, tlb.len)]);
-                if (self.base_types.contains(tl)) return self.applyBaseCast(alloc, v, tl);
+                if (self.base_types.contains(tl)) return api.ddl_ops.applyBaseCast(self, alloc, v, tl);
             }
             if (std.ascii.eqlIgnoreCase(c.type_name, "regnamespace")) {
                 if (v == .text) {
                     if (self.find("pg_namespace")) |pn| {
-                        const ci_name = findCol(pn, "nspname");
-                        const ci_oid = findCol(pn, "oid");
+                        const ci_name = api.core_ops.findCol(pn, "nspname");
+                        const ci_oid = api.core_ops.findCol(pn, "oid");
                         for (pn.rows.items, 0..) |r3, ri3| {
-                            if (isRowDeleted(pn, ri3)) continue;
+                            if (api.core_ops.isRowDeleted(pn, ri3)) continue;
                             if (ci_name != null and ci_oid != null and ci_name.? < r3.len and ci_oid.? < r3.len) {
                                 if (r3[ci_name.?] == .text and std.ascii.eqlIgnoreCase(r3[ci_name.?].text, v.text)) return r3[ci_oid.?];
                             }
@@ -5103,7 +4958,7 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     if (nm) |t| return .{ .text = t };
                 }
                 if (v == .int and std.ascii.eqlIgnoreCase(c.type_name, "regclass")) {
-                    if (self.relNameByOid(v.int)) |nm| return .{ .text = try alloc.dupe(u8, nm) };
+                    if (api.catalog_ops.relNameByOid(self, v.int)) |nm| return .{ .text = try alloc.dupe(u8, nm) };
                 }
                 if (v == .text) {
                     var tb: [128]u8 = undefined;
@@ -5111,10 +4966,10 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                     if (self.base_types.get(tl)) |toid| return .{ .int = toid };
                     if (self.typeOid(tl) != 0) return .{ .int = self.typeOid(tl) };
                     if (self.find("pg_class")) |pc| {
-                        const ci_name = findCol(pc, "relname");
-                        const ci_oid = findCol(pc, "oid");
+                        const ci_name = api.core_ops.findCol(pc, "relname");
+                        const ci_oid = api.core_ops.findCol(pc, "oid");
                         for (pc.rows.items, 0..) |r2, ri2| {
-                            if (isRowDeleted(pc, ri2)) continue;
+                            if (api.core_ops.isRowDeleted(pc, ri2)) continue;
                             if (ci_name != null and ci_oid != null and ci_name.? < r2.len and ci_oid.? < r2.len) {
                                 if (r2[ci_name.?] == .text and std.ascii.eqlIgnoreCase(r2[ci_name.?].text, v.text)) return r2[ci_oid.?];
                             }
@@ -5128,30 +4983,30 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
                 var ctl: []const u8 = std.ascii.lowerString(cb[0..@min(c.type_name.len, cb.len)], c.type_name[0..@min(c.type_name.len, cb.len)]);
                 ctl = std.mem.trim(u8, ctl, " ");
                 if (std.mem.endsWith(u8, ctl, "[]")) ctl = std.mem.trimEnd(u8, ctl[0 .. ctl.len - 2], " ");
-                const cbase = stripSchema(ctl);
+                const cbase = api.catalog_ops.stripSchema(ctl);
                 if (self.find(cbase) != null or self.composites.contains(cbase) or self.composite_defs.contains(cbase)) {
-                    if (v == .text) return .{ .text = try formatCompositeText(alloc, v.text) };
+                    if (v == .text) return .{ .text = try api.formatCompositeText(alloc, v.text) };
                 }
             }
-            const numeric_mode = exprIsNumeric(c.operand, cols);
-            return castValueMode(alloc, v, c.type_name, numeric_mode);
+            const numeric_mode = api.exec_ops.exprIsNumeric(c.operand, cols);
+            return api.core_ops.castValueMode(alloc, v, c.type_name, numeric_mode);
         },
         .case_expr => |c| {
             for (c.whens) |w| {
                 const cond = try self.eval(alloc, w.cond, row, cols, group);
-                if (engine_mod.truthy(cond)) return self.eval(alloc, w.then, row, cols, group);
+                if (api.core_ops.truthy(cond)) return self.eval(alloc, w.then, row, cols, group);
             }
             if (c.else_expr) |el| return self.eval(alloc, el, row, cols, group);
             return .null;
         },
         .in_subquery => |x| {
-            for (self.corrList().items) |*cp| {
-                if (cp.expr == e) return .{ .boolean = try self.corrMatch(alloc, cp, row, cols, group) };
+            for (api.runtime_ops.corrList(self).items) |*cp| {
+                if (cp.expr == e) return .{ .boolean = try corrMatch(self, alloc, cp, row, cols, group) };
             }
             const lhs = try self.eval(alloc, x.operand, row, cols, group);
             if (lhs == .null) return .null;
-            const key = try formatValue(alloc, lhs);
-            for (self.sqs().items) |si| {
+            const key = try api.formatValue(alloc, lhs);
+            for (api.runtime_ops.sqs(self).items) |si| {
                 if (si.expr != e) continue;
                 const has = si.set.contains(key);
                 if (!has and si.has_null) return .null;
@@ -5160,14 +5015,14 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
             return .{ .boolean = false };
         },
         .exists => |x| {
-            for (self.corrList().items) |*cp| {
-                if (cp.expr == e) return .{ .boolean = try self.corrMatch(alloc, cp, row, cols, group) };
+            for (api.runtime_ops.corrList(self).items) |*cp| {
+                if (cp.expr == e) return .{ .boolean = try corrMatch(self, alloc, cp, row, cols, group) };
             }
-            for (self.sqe().items) |ei| {
+            for (api.runtime_ops.sqe(self).items) |ei| {
                 if (ei.expr == e) return .{ .boolean = if (x.negated) !ei.val else ei.val };
             }
             if (row != null) {
-                const hit = self.runtimeExists(alloc, x.sub, row, cols, group) catch false;
+                const hit = api.ddl_ops.runtimeExists(self, alloc, x.sub, row, cols, group) catch false;
                 return .{ .boolean = if (x.negated) !hit else hit };
             }
             return .{ .boolean = false };
@@ -5175,10 +5030,10 @@ pub fn eval(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, row: ?[]Value
         .call => |c| {
             if (self.agg_ctx) |ctx| {
                 for (ctx.exprs, 0..) |x, i| {
-                    if (x == e or exprEqLoose(x, e)) return ctx.vals[i];
+                    if (x == e or api.exprEqLoose(x, e)) return ctx.vals[i];
                 }
             }
-            return self.evalCall(alloc, c, row, cols, group);
+            return api.exec_ops.evalCall(self, alloc, c, row, cols, group);
         },
     }
 }

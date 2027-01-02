@@ -175,7 +175,7 @@ pub fn findPair(text: []const u8, lit: []const u8, anchor: usize) ?usize {
 fn containsSub(hay: []const u8, needle: []const u8) bool {
     return findBytes(hay, needle) != null;
 }
-const sql = @import("sql.zig"); const storage = @import("storage.zig"); const btree = @import("btree");
+const sql = @import("zhdb-sql"); pub const storage = @import("storage.zig"); const btree = @import("btree");
 const jit = @import("jit"); const Value = @import("value").Value; pub const Kind = enum { int, float, str }; pub const Scratch = struct { buf: []u8 = &.{}, used: usize = 0,
 pub fn reset(self: *Scratch) void { self.used = 0; } pub fn alloc(self: *Scratch, comptime T: type, count: usize) ?[]T { const al = @alignOf(T); const used = std.mem.alignForward(usize, self.used, al);
 const bytes = count * @sizeOf(T); if (used + bytes > self.buf.len) return null; self.used = used + bytes; const base: [*]u8 = self.buf.ptr + used; return @as([*]T, @ptrCast(@alignCast(base)))[0..count];
@@ -616,8 +616,8 @@ pub fn parallelFor(rows: usize, count: usize, ctx: anytype, comptime run: fn (@T
     return parallelTasks(count, ctx, run);
 }
 
-fn parallelTasks(count: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {
-    const pool = @import("workers.zig");
+pub fn parallelTasks(count: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize) anyerror!void) !void {
+    const pool = @import("workers");
     const S = struct {
         ctx: @TypeOf(ctx),
         count: usize,
@@ -694,9 +694,8 @@ nblocks, (survivors + br - 1) / br, copied, rewritten, dropped, self.nrows, surv
 try out.appendSlice(alloc, std.mem.asBytes(v)); } pub fn save(self: *Table, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void { try self.saveWithCosts(alloc, out, null); } pub fn encodeWbTrailer(costs: WbCosts, out: *[trailer_len_v3]u8) void {
 @memcpy(out[0..4], "ZBT1"); const vals = [8]u64{ @bitCast(costs.write_ns_byte), @bitCast(costs.encode_ns_row), @bitCast(costs.replay_ns_row), @bitCast(costs.compact_row_ns), costs.samples,
 @bitCast(costs.scan_row_ns), @bitCast(costs.str_raw_ns), @bitCast(costs.str_dict_ns), }; for (vals, 0..) |v, i| std.mem.writeInt(u64, out[4 + i * 8 ..][0..8], v, .little); } fn appendVarintLen(out: *std.ArrayList(u8), alloc: std.mem.Allocator, v0: usize) !void {
-var v = v0; while (true) { var b: u8 = @intCast(v & 0x7f); v >>= 7; if (v != 0) b |= 0x80; try out.append(alloc, b); if (v == 0) break; } } fn readVarintLen(buf: []const u8, p: *usize) !usize {
-var v: u64 = 0; var shift: u6 = 0; while (true) { if (p.* >= buf.len) return error.BadSnapshot; const b = buf[p.*]; p.* += 1; v |= @as(u64, b & 0x7f) << shift; if (b < 0x80) break;
-if (shift > 56) return error.BadSnapshot; shift += 7; } return @intCast(v); } fn deflateAlloc(alloc: std.mem.Allocator, data: []const u8) !?[]u8 { if (std.c.getenv("ZHDB_NO_DICTCOMP") != null) return null; if (data.len == 0) return null; var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 4096);
+var v = v0; while (true) { var b: u8 = @intCast(v & 0x7f); v >>= 7; if (v != 0) b |= 0x80; try out.append(alloc, b); if (v == 0) break; } }
+fn deflateAlloc(alloc: std.mem.Allocator, data: []const u8) !?[]u8 { if (std.c.getenv("ZHDB_NO_DICTCOMP") != null) return null; if (data.len == 0) return null; var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, 4096);
 errdefer aw.deinit(); var win: [std.compress.flate.max_window_len]u8 = undefined; var c = try std.compress.flate.Compress.init(&aw.writer, &win, .raw, if (std.c.getenv("ZHDB_FAST_SAVE") != null) .level_1 else .level_6); try c.writer.writeAll(data);
 try c.finish(); return try aw.toOwnedSlice(); } fn inflateAlloc(alloc: std.mem.Allocator, comp: []const u8, ulen: usize) ![]u8 { const out = try alloc.alloc(u8, ulen); errdefer alloc.free(out);
 var in = std.Io.Reader.fixed(comp); var win: [std.compress.flate.max_window_len]u8 = undefined; var d = std.compress.flate.Decompress.init(&in, .raw, &win); try d.reader.readSliceAll(out);
@@ -1838,8 +1837,8 @@ var mode: u8 = 0; if (version >= 9) { if (pos >= bytes.len) return error.BadSnap
         var dp: usize = 0;
         prev.shrinkRetainingCapacity(0);
         while (dp < coded.len and g < ndv) {
-            const plen = try readVarintLen(coded, &dp);
-            const slen = try readVarintLen(coded, &dp);
+            const plen = try storage.readVarintLen(coded, &dp);
+            const slen = try storage.readVarintLen(coded, &dp);
             if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
             prev.shrinkRetainingCapacity(plen);
             try prev.appendSlice(gpa, coded[dp .. dp + slen]);
@@ -1913,7 +1912,7 @@ if (dcomp == 3) {
     owned_dict = try inflateAlloc(tmp_alloc, bytes[pos .. pos + clen], ulen); coded = owned_dict.?; pos += clen; } else if (dcomp == 2) { const clen: usize = @intCast(try rd.u32at(bytes, &pos)); if (pos + clen > bytes.len) return error.BadSnapshot;
     owned_dict = try tmp_alloc.alloc(u8, ulen); if (lz4.decompress(owned_dict.?, bytes[pos .. pos + clen])) |_| { coded = owned_dict.?; } else |_| { tmp_alloc.free(owned_dict.?); owned_dict = null; coded = &.{}; }
     pos += clen; } else { if (pos + ulen > bytes.len) return error.BadSnapshot; coded = bytes[pos .. pos + ulen]; pos += ulen;
-    } defer if (owned_dict) |od| tmp_alloc.free(od); try dict_bytes.ensureTotalCapacity(tmp_alloc, coded.len); var prev = std.ArrayList(u8).empty; defer prev.deinit(tmp_alloc); var dp: usize = 0; for (0..ndv) |g| { const plen = try readVarintLen(coded, &dp); const slen = try readVarintLen(coded, &dp); if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
+    } defer if (owned_dict) |od| tmp_alloc.free(od); try dict_bytes.ensureTotalCapacity(tmp_alloc, coded.len); var prev = std.ArrayList(u8).empty; defer prev.deinit(tmp_alloc); var dp: usize = 0; for (0..ndv) |g| { const plen = try storage.readVarintLen(coded, &dp); const slen = try storage.readVarintLen(coded, &dp); if (dp + slen > coded.len or plen > prev.items.len) return error.BadSnapshot;
     prev.shrinkRetainingCapacity(plen); try prev.appendSlice(tmp_alloc, coded[dp .. dp + slen]); dp += slen; offsets[g] = @intCast(dict_bytes.items.len); try dict_bytes.appendSlice(tmp_alloc, prev.items);
     } offsets[ndv] = @intCast(dict_bytes.items.len);
 } var ids_dec = std.ArrayList(u8).empty; defer ids_dec.deinit(tmp_alloc); const ids = try a.alloc(u32, nrows); var r: usize = 0; for (0..nblocks) |_| { const rows: usize = @intCast(try rd.u32at(bytes, &pos));
@@ -3072,16 +3071,22 @@ fn filterStringRows(t: *Table, alloc: std.mem.Allocator, ci: usize, code: ?u32, 
             const end = x.masks.len * (lane + 1) / x.offsets.len;
             const nullable = x.ci < x.t.valid.len and x.t.valid[x.ci] != null;
             var pos = x.offsets[lane];
-            for (start..end) |block| {
-                const base = block * 16;
-                if (x.rows.len != 0) {
-                    var mask = x.masks[block];
+            if (x.rows.len != 0) {
+                var block = start;
+                while (block < end) : (block += 4) {
+                    var mask: u64 = x.masks[block];
+                    inline for (1..4) |j| {
+                        if (block + j < end) mask |= @as(u64, x.masks[block + j]) << (16 * j);
+                    }
                     while (mask != 0) : (mask &= mask - 1) {
-                        x.rows[pos] = @intCast(base + @ctz(mask));
+                        x.rows[pos] = @intCast(block * 16 + @ctz(mask));
                         pos += 1;
                     }
-                    continue;
                 }
+                return;
+            }
+            for (start..end) |block| {
+                const base = block * 16;
                 const len = @min(16, x.t.nrows - base);
                 var bits: u16 = 0;
                 if (x.code != null and len == 16 and !nullable) {
@@ -3453,7 +3458,7 @@ inline fn fibHash(bits: u6, v: i64) u64 { const h = @as(u64, @bitCast(v)) *% 0x9
 fn scalarDistinct(t: *Table, alloc: std.mem.Allocator, ci: usize, sel: Sel) !i64 {
     const n = sel.len();
     if (n == 0) return 0;
-    const parts = @import("workers.zig").count((n + 65535) / 65536);
+    const parts = @import("workers").count((n + 65535) / 65536);
     if (gidDomain(t, @intCast(ci), 1 << 26)) |domain| {
         const words = (domain.n + 63) / 64;
         const maps = try alloc.alloc(u64, words * parts);
@@ -3595,6 +3600,21 @@ fn runPartitions(jobs: anytype) void {
     Table.parallelTasks(jobs.len, jobs, Batch.run) catch unreachable;
 }
 
+// Convert per-worker histograms to disjoint write cursors, retaining shard boundaries.
+fn scatterOffsets(ends: []usize, cursors: []usize, stride: usize) void {
+    ends[0] = 0;
+    for (ends[1..], 0..) |*end, shard| {
+        var pos = ends[shard];
+        var i = shard;
+        while (i < cursors.len) : (i += stride) {
+            const size = cursors[i];
+            cursors[i] = pos;
+            pos += size;
+        }
+        end.* = pos;
+    }
+}
+
 const AggregateRank = struct { si: usize, k: usize, desc: bool };
 
 // Bind aliases once before deciding whether the key is an aggregate.
@@ -3623,7 +3643,7 @@ fn groupedDistinctFast(
     sel: *sql.Select,
 ) !?ShardedGroups {
     if (group_cols.len == 0 or group_cols.len > 2) return null;
-    var src: [2]GidSrc = undefined;
+    var src: [2]GidSrc = .{ .{}, .{} };
     var ng: usize = 1;
     for (group_cols, 0..) |gc, gi| {
         const gs = makeGidSrc(t, gc) orelse return null;
@@ -3632,37 +3652,53 @@ fn groupedDistinctFast(
         ng *= gs.n;
         src[gi] = gs;
     }
-    const two = group_cols.len == 2;
-    var need_sums = false;
-    var dsi: ?usize = null;
-    for (specs, 0..) |sp, si| {
-        switch (sp.kind) {
-            .count_distinct => {
-                if (dsi != null or sp.col < 0) return null;
-                dsi = si;
-            },
-            .count_all, .count => {},
-            .sum, .avg => {
-                need_sums = true;
-                if (sp.col < 0) return null;
-                if (!t.data[@intCast(sp.col)].isInt()) return null;
-            },
-            .min, .max => return null,
+    const GroupKey = struct {
+        cols: [2]GidSrc,
+        inline fn at(self: *const @This(), ri: usize) u32 {
+            const first = self.cols[0].at(ri);
+            const second = &self.cols[1];
+            return if (second.n == 0) first else first * @as(u32, @intCast(second.n)) + second.at(ri);
         }
-    }
-    const si_d = dsi orelse return null;
-    const dcol: usize = @intCast(specs[si_d].col);
-    if (dcol >= t.cols.len or !t.data[dcol].isInt()) return null;
-    if (t.valid.len > dcol and t.valid[dcol] != null) return null;
+    };
     const n = selection.len();
     if (n < 65_536) return null;
-    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] gdf groups={d} ng={d} n={d}\n", .{ group_cols.len, ng, n });
     const nspec = specs.len;
+    // One row count per group; only nullable inputs need private counts.
+    const Measure = struct { spec: usize, ci: usize, count: usize, sum: ?usize, data: *const Data };
+    const measures = try alloc.alloc(Measure, nspec);
+    defer alloc.free(measures);
+    var active: usize = 0;
+    var ncounts: usize = @intFromBool(nspec > 1);
+    var nsums: usize = 0;
+    var distinct: ?usize = null;
+    for (specs, 0..) |sp, si| {
+        const ci: usize = if (sp.col >= 0) @intCast(sp.col) else t.cols.len;
+        const nullable = sp.kind != .count_all and ci < t.valid.len and t.valid[ci] != null;
+        switch (sp.kind) {
+            .count_distinct => {
+                if (distinct != null or ci >= t.cols.len or nullable or !t.data[ci].isInt()) return null;
+                distinct = ci;
+                continue;
+            },
+            .sum, .avg => if (ci >= t.cols.len or !t.data[ci].isInt()) return null,
+            .count_all, .count => {},
+            .min, .max => return null,
+        }
+        const sum = sp.kind == .sum or sp.kind == .avg;
+        if (!sum and !nullable) continue;
+        measures[active] = .{ .spec = si, .ci = ci, .count = if (nullable) ncounts else 0, .sum = if (sum) nsums else null, .data = &t.data[ci] };
+        active += 1;
+        ncounts += @intFromBool(nullable);
+        nsums += @intFromBool(sum);
+    }
+    const dcol = distinct orelse return null;
+    if (std.c.getenv("ZHDB_PROF") != null) std.debug.print("  [prof] gdf groups={d} ng={d} n={d}\n", .{ group_cols.len, ng, n });
     const rank = if (nspec == 1) rankedAggregate(t, sel, specs) else null;
     const top = if (rank) |r| (if (r.desc) r.k else 0) else 0;
-    const per = if (top != 0) 0 else ng * nspec;
+    const per = ng * ncounts;
+    const sum_len = ng * nsums;
     // Avoid shared counters when many workers would update the same group.
-    const shared = if (top != 0 and ng >= 262144 and !two) blk: {
+    const shared = if (top != 0 and ng >= 262144 and group_cols.len == 1) blk: {
         var bins: [256]u8 = @splat(0);
         for (0..1024) |i| {
             const bin = &bins[src[0].at(selection.at(i * n / 1024)) & 255];
@@ -3671,15 +3707,15 @@ fn groupedDistinctFast(
         }
         break :blk true;
     } else false;
-    const per_bytes: usize = if (shared) 0 else @max(ng, per) * 4 + (if (need_sums) per * 16 else 0);
+    const per_bytes: usize = if (shared) 0 else @max(ng, per) * 4 + sum_len * 16;
     var T: usize = @min(@max(std.Thread.getCpuCount() catch 4, 2), 16);
     while (T > 1 and T * per_bytes > (192 << 20)) T /= 2;
     const cnts = try alloc.alloc(u32, T * per);
     defer alloc.free(cnts);
     @memset(cnts, 0);
-    const sums = if (need_sums) try alloc.alloc(i128, T * per) else try alloc.alloc(i128, 0);
+    const sums = try alloc.alloc(i128, T * sum_len);
     defer alloc.free(sums);
-    if (sums.len > 0) @memset(sums, 0);
+    @memset(sums, 0);
     const rep = try alloc.alloc(u32, ng);
     defer alloc.free(rep);
     @memset(rep, std.math.maxInt(u32));
@@ -3708,10 +3744,9 @@ fn groupedDistinctFast(
     const P = if (compact) @as(usize, 1) << bits else requested;
     const buckets = try alloc.alloc(usize, P + 1);
     defer alloc.free(buckets);
-    @memset(buckets, 0);
     const lbase = try alloc.alloc(usize, T * P);
     defer alloc.free(lbase);
-    @memset(lbase, 0);
+
     // Scale the high hash bits to any partition count. The local table uses
     // the low bits, which must remain independent of the partition.
     const Partition = struct {
@@ -3733,24 +3768,39 @@ fn groupedDistinctFast(
         domain: GidSrc,
         stride: usize,
         t: *Table,
-        src0: GidSrc,
-        src1: GidSrc,
-        two: bool,
-        ng1: usize,
-        specs: []const AggSpec,
+        group: GroupKey,
+        measures: []const Measure,
+        ncounts: usize,
+        nsums: usize,
         sel: Sel,
         start: usize,
         end: usize,
         cnts: []u32,
         sums: []i128,
         rep: []u32,
+        part: ?[]u32 = null,
+        shift: u5,
+        group_bits: u5,
         fn run(a: *@This()) void {
+            if (a.part) |out| {
+                var cur: [max_parts]usize = undefined;
+                @memcpy(cur[0..a.histogram.len], a.histogram);
+                for (a.start..a.end) |i| {
+                    const ri = a.sel.at(i);
+                    const b = a.partition.bucket(ri);
+                    out[cur[b]] = if (a.partition.compact)
+                        ((a.partition.ids.?[ri] >> a.shift) << a.group_bits) | (a.group.at(ri) + 1)
+                    else @intCast(ri);
+                    cur[b] += 1;
+                }
+                return;
+            }
             var local: [max_parts]usize = @splat(0);
             defer @memcpy(a.histogram, local[0..a.histogram.len]);
             var i = a.start;
             while (i < a.end) : (i += 1) {
                 const ri = a.sel.at(i);
-                const gid: usize = if (a.two) @as(usize, a.src0.at(ri)) * a.ng1 + a.src1.at(ri) else a.src0.at(ri);
+                const gid: usize = a.group.at(ri);
                 if (a.bitmap.len != 0) {
                     const id = a.domain.at(ri);
                     a.bitmap[gid * a.stride + (id >> 6)] |= @as(u64, 1) << @truncate(id);
@@ -3758,85 +3808,35 @@ fn groupedDistinctFast(
                 if (@atomicLoad(u32, &a.rep[gid], .monotonic) == std.math.maxInt(u32))
                     @atomicStore(u32, &a.rep[gid], @intCast(ri), .monotonic);
                 if (a.cnts.len == 0) continue;
-                const base = gid * a.specs.len;
-                for (a.specs, 0..) |sp, si| {
-                    switch (sp.kind) {
-                        .count_all => a.cnts[base + si] += 1,
-                        .count => {
-                            if (sp.col >= 0 and a.t.isNull(@intCast(sp.col), ri)) continue;
-                            a.cnts[base + si] += 1;
-                        },
-                        .sum, .avg => {
-                            if (sp.col < 0) continue;
-                            const ci: usize = @intCast(sp.col);
-                            if (a.t.isNull(ci, ri)) continue;
-                            if (a.sums.len > 0) a.sums[base + si] += a.t.data[ci].intAt(ri) + sp.offset;
-                            a.cnts[base + si] += 1;
-                        },
-                        .count_distinct, .min, .max => {},
+                const base = gid * a.ncounts;
+                a.cnts[base] += 1;
+                if (a.ncounts == 1) {
+                    for (a.measures, 0..) |m, slot| a.sums[gid * a.nsums + slot] += m.data.intAt(ri);
+                } else for (a.measures) |m| {
+                    if (m.count != 0) {
+                        if (a.t.isNull(m.ci, ri)) continue;
+                        a.cnts[base + m.count] += 1;
                     }
+                    if (m.sum) |slot| a.sums[gid * a.nsums + slot] += m.data.intAt(ri);
                 }
             }
         }
     };
+    var ws: [16]A = undefined;
     {
-        const ws = try alloc.alloc(A, T);
-        defer alloc.free(ws);
         const chunk = (n + T - 1) / T;
         for (0..T) |ti| {
-            ws[ti] = .{ .t = t, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = if (two) src[1].n else 1, .specs = specs, .sel = selection, .start = ti * chunk, .end = @min((ti + 1) * chunk, n), .cnts = cnts[ti * per .. (ti + 1) * per], .sums = if (sums.len > 0) sums[ti * per .. (ti + 1) * per] else &.{}, .rep = rep, .partition = partition, .domain = domain, .bitmap = maps[ti * words ..][0..words], .stride = stride, .histogram = lbase[ti * P ..][0..P] };
+            ws[ti] = .{ .t = t, .group = .{ .cols = src }, .measures = measures[0..active], .ncounts = ncounts, .nsums = nsums, .sel = selection, .start = ti * chunk, .end = @min((ti + 1) * chunk, n), .cnts = cnts[ti * per .. (ti + 1) * per], .sums = sums[ti * sum_len ..][0..sum_len], .rep = rep, .partition = partition, .shift = bits, .group_bits = gb, .domain = domain, .bitmap = maps[ti * words ..][0..words], .stride = stride, .histogram = lbase[ti * P ..][0..P] };
         }
-        runPartitions(ws);
+        runPartitions(ws[0..T]);
     }
 
     const part = try alloc.alloc(u32, if (words == 0) n else 0);
     defer alloc.free(part);
     if (words == 0) {
-        // Turn each worker's histogram into disjoint scatter offsets.
-        for (0..P) |b| {
-            var end = buckets[b];
-            for (0..T) |ti| {
-                const cell = &lbase[ti * P + b];
-                const count = cell.*;
-                cell.* = end;
-                end += count;
-            }
-            buckets[b + 1] = end;
-        }
-        const SW = struct {
-            partition: Partition,
-            sel: Sel,
-            part: []u32,
-            bases: []const usize,
-            src: [2]GidSrc,
-            two: bool,
-            bits: u5,
-            gb: u5,
-            start: usize,
-            end: usize,
-            fn run(x: *@This()) void {
-                var cur: [max_parts]usize = undefined;
-                @memcpy(cur[0..x.bases.len], x.bases);
-                var i = x.start;
-                while (i < x.end) : (i += 1) {
-                    const ri = x.sel.at(i);
-                    const b = x.partition.bucket(ri);
-                    x.part[cur[b]] = if (x.partition.compact) blk: {
-                        const g = if (x.two) x.src[0].at(ri) * @as(u32, @intCast(x.src[1].n)) + x.src[1].at(ri) else x.src[0].at(ri);
-                        break :blk ((x.partition.ids.?[ri] >> x.bits) << x.gb) | (g + 1);
-                    } else @intCast(ri);
-                    cur[b] += 1;
-                }
-            }
-        };
-        const chunk = (n + T - 1) / T;
-        var sw: [16]SW = undefined;
-        for (0..T) |ti| {
-            const s0 = ti * chunk;
-            const e0 = @min(s0 + chunk, n);
-            sw[ti] = .{ .partition = partition, .sel = selection, .part = part, .src = src, .two = two, .bits = bits, .gb = gb, .bases = lbase[ti * P ..][0..P], .start = s0, .end = e0 };
-        }
-        runPartitions(sw[0..T]);
+        scatterOffsets(buckets, lbase, P);
+        for (ws[0..T]) |*w| w.part = part;
+        runPartitions(ws[0..T]);
     }
     const copies = if (shared) 1 else P;
     const dcnts = try alloc.alloc(u32, copies * ng);
@@ -3845,10 +3845,7 @@ fn groupedDistinctFast(
     const D = struct {
         t: *Table,
         dcol: usize,
-        src0: GidSrc,
-        src1: GidSrc,
-        two: bool,
-        ng1: usize,
+        group: GroupKey,
         rows: []const u32,
         out: []u32,
         alloc: std.mem.Allocator,
@@ -3860,17 +3857,17 @@ fn groupedDistinctFast(
         // group in u64, while raw signed values need all 64 payload bits.
         inline fn key(d: *@This(), comptime K: type, ri: u32) K {
             if (K == u32) return ri;
-            const gid: K = if (d.two) @intCast(@as(usize, d.src0.at(ri)) * d.ng1 + d.src1.at(ri)) else d.src0.at(ri);
+            const gid: K = d.group.at(ri);
             if (K == u64) return (gid << 32) | (@as(u64, d.ids.?[ri]) + 1);
             return ((gid + 1) << 64) | @as(u64, @bitCast(d.t.data[d.dcol].intAt(ri)));
         }
 
-        inline fn index(k: anytype, mask: usize) usize {
+        inline fn hash(k: anytype) usize {
             // Hash the pair so one popular value spanning many groups
             // does not form a single long probe chain.
             const value: u64 = @truncate(k);
             const mixed = if (@sizeOf(@TypeOf(k)) <= 8) value else value ^ (@as(u64, @truncate(k >> 64)) *% 0xd6e8feb86659fd93);
-            return @intCast(fibHash(32, @bitCast(mixed)) & mask);
+            return @intCast(fibHash(32, @bitCast(mixed)));
         }
 
         fn run(d: *@This()) void {
@@ -3890,35 +3887,41 @@ fn groupedDistinctFast(
             defer d.alloc.free(slots);
             @memset(slots, 0);
             var count: usize = 0;
-            for (d.rows, 0..) |ri, pos| {
-                if (pos + 16 < d.rows.len) {
-                    const next = d.key(K, d.rows[pos + 16]);
-                    @prefetch(&slots[index(next, cap - 1)], .{ .rw = .read, .locality = 3, .cache = .data });
+            // Compute the exact key and hash once, then probe a prefetched batch.
+            var batch = std.mem.window(u32, d.rows, 16, 16);
+            while (batch.next()) |rows| {
+                var keys: [16]K = undefined;
+                var hashes: [16]usize = undefined;
+                for (rows, 0..) |ri, i| {
+                    keys[i] = d.key(K, ri);
+                    hashes[i] = hash(keys[i]);
+                    @prefetch(&slots[hashes[i] & (cap - 1)], .{ .rw = .read, .locality = 3, .cache = .data });
                 }
-                if ((count + 1) * 4 >= cap * 3) {
-                    cap *= 2;
-                    const larger = d.alloc.alloc(K, cap) catch {
-                        d.failed = true;
-                        return;
-                    };
-                    @memset(larger, 0);
-                    for (slots) |k| {
-                        if (k == 0) continue;
-                        var idx = index(k, cap - 1);
-                        while (larger[idx] != 0) idx = (idx + 1) & (cap - 1);
-                        larger[idx] = k;
+                for (keys[0..rows.len], hashes[0..rows.len]) |k, h| {
+                    if ((count + 1) * 4 >= cap * 3) {
+                        cap *= 2;
+                        const larger = d.alloc.alloc(K, cap) catch {
+                            d.failed = true;
+                            return;
+                        };
+                        @memset(larger, 0);
+                        for (slots) |old| {
+                            if (old == 0) continue;
+                            var idx = hash(old) & (cap - 1);
+                            while (larger[idx] != 0) idx = (idx + 1) & (cap - 1);
+                            larger[idx] = old;
+                        }
+                        d.alloc.free(slots);
+                        slots = larger;
                     }
-                    d.alloc.free(slots);
-                    slots = larger;
+                    var idx = h & (cap - 1);
+                    while (slots[idx] != 0 and slots[idx] != k) idx = (idx + 1) & (cap - 1);
+                    if (slots[idx] != 0) continue;
+                    slots[idx] = k;
+                    const gid: usize = @intCast(if (K == u32) (k & d.group_mask) - 1 else if (K == u64) k >> 32 else (k >> 64) - 1);
+                    if (d.shared) _ = @atomicRmw(u32, &d.out[gid], .Add, 1, .monotonic) else d.out[gid] += 1;
+                    count += 1;
                 }
-                const k = d.key(K, ri);
-                var idx = index(k, cap - 1);
-                while (slots[idx] != 0 and slots[idx] != k) idx = (idx + 1) & (cap - 1);
-                if (slots[idx] != 0) continue;
-                slots[idx] = k;
-                const gid: usize = @intCast(if (K == u32) (k & d.group_mask) - 1 else if (K == u64) k >> 32 else (k >> 64) - 1);
-                if (d.shared) _ = @atomicRmw(u32, &d.out[gid], .Add, 1, .monotonic) else d.out[gid] += 1;
-                count += 1;
             }
         }
     };
@@ -3930,13 +3933,13 @@ fn groupedDistinctFast(
             for (maps[g * stride ..][0..stride]) |word| dcnts[g] += @popCount(word);
         }
     } else {
-        const ws = try alloc.alloc(D, P);
-        defer alloc.free(ws);
+        const owners = try alloc.alloc(D, P);
+        defer alloc.free(owners);
         for (0..P) |ti| {
-            ws[ti] = .{ .t = t, .dcol = dcol, .src0 = src[0], .src1 = if (two) src[1] else src[0], .two = two, .ng1 = if (two) src[1].n else 1, .group_mask = if (compact) (@as(u32, 1) << gb) - 1 else 0, .ids = pack_ids, .rows = part[buckets[ti]..buckets[ti + 1]], .shared = shared, .out = if (shared) dcnts else dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
+            owners[ti] = .{ .t = t, .dcol = dcol, .group = .{ .cols = src }, .group_mask = if (compact) (@as(u32, 1) << gb) - 1 else 0, .ids = pack_ids, .rows = part[buckets[ti]..buckets[ti + 1]], .shared = shared, .out = if (shared) dcnts else dcnts[ti * ng .. (ti + 1) * ng], .alloc = std.heap.page_allocator };
         }
-        runPartitions(ws);
-        for (ws) |worker| if (worker.failed) return error.OutOfMemory;
+        runPartitions(owners);
+        for (owners) |worker| if (worker.failed) return error.OutOfMemory;
     }
 
     // Each row belongs to one partition. Rank only after all workers
@@ -3975,27 +3978,22 @@ fn groupedDistinctFast(
     for (rep, 0..) |first_row, g| {
         if (first_row == std.math.maxInt(u32)) continue;
         groups[gp] = .{ .first = first_row, .acc_off = gp * nspec };
-        for (specs, 0..) |sp, si| {
-            const k = g * nspec + si;
-            var sn: i64 = 0;
-            var ss: i128 = 0;
+        var mi: usize = 0;
+        for (specs, accs[gp * nspec ..][0..nspec], 0..) |sp, *acc, si| {
+            acc.* = .{};
+            if (sp.kind == .count_distinct) {
+                for (0..copies) |ti| acc.n += dcnts[ti * ng + g];
+                continue;
+            }
+            const measured = mi < active and measures[mi].spec == si;
+            const count = if (measured) measures[mi].count else 0;
+            const sum = if (measured) measures[mi].sum else null;
+            mi += @intFromBool(measured);
             for (0..T) |ti| {
-                sn += @as(i64, cnts[ti * per + k]);
-                if (sums.len > 0) ss += sums[ti * per + k];
+                acc.n += cnts[ti * per + g * ncounts + count];
+                if (sum) |slot| acc.isum += sums[ti * sum_len + g * nsums + slot];
             }
-            var acc = Acc{};
-            switch (sp.kind) {
-                .count_all, .count => acc.n = sn,
-                .sum, .avg => {
-                    acc.isum = ss;
-                    acc.n = if (sp.kind == .sum) 1 else sn;
-                },
-                .count_distinct => for (0..P) |ti| {
-                    acc.n += dcnts[ti * ng + g];
-                },
-                .min, .max => {},
-            }
-            accs[gp * nspec + si] = acc;
+            if (sum != null) acc.isum += @as(i128, acc.n) * sp.offset;
         }
         gp += 1;
     }
@@ -4284,7 +4282,7 @@ fn epochUnitCode(u: []const u8) u8 {
     return 0;
 }
 
-fn epochOne(secs: i64, mi: u8, uc: u8) i64 {
+inline fn epochOne(secs: i64, mi: u8, uc: u8) i64 {
     if (mi == 0) return secs;
     if (mi == 1) {
         return switch (uc) {
@@ -4307,7 +4305,7 @@ fn epochOne(secs: i64, mi: u8, uc: u8) i64 {
     return switch (uc) {
         6 => secs,
         2 => @divFloor(sod, 3600),
-        1 => @divFloor(sod, 60) - @divFloor(sod, 3600) * 60,
+        1 => @mod(@divFloor(secs, 60), 60),
         7 => @mod(sod, 60),
         5 => civilOfDays(days).y,
         4 => civilOfDays(days).m,
@@ -4358,13 +4356,20 @@ fn exprEpochKey(t: *const Table, alloc: std.mem.Allocator, e: *sql.Expr, selecti
         mi: u8,
         uc: u8,
         n: usize,
+        inline fn fill(b: @This(), values: anytype, start: usize, unit: u8) void {
+            for (start..@min(start + 65536, b.n)) |i| {
+                const ri = if (b.sel) |sel| sel.at(i) else i;
+                values[ri] = @intCast(epochOne(b.src.intAt(ri), b.mi, unit));
+            }
+        }
         fn run(b: @This(), block: usize) !void {
             const start = block * 65536;
             switch (b.dst) {
                 inline .ints8, .ints => |values| {
-                    for (start..@min(start + 65536, b.n)) |i| {
-                        const ri = if (b.sel) |sel| sel.at(i) else i;
-                        values[ri] = @intCast(epochOne(b.src.intAt(ri), b.mi, b.uc));
+                    // Dispatch constant-divisor time fields once per block.
+                    switch (b.uc) {
+                        inline 1, 2, 7 => |unit| b.fill(values, start, unit),
+                        else => b.fill(values, start, b.uc),
                     }
                 },
                 else => unreachable,
@@ -4940,17 +4945,7 @@ fn denseDictCountGroups(
     runPartitions(routes[0..T]);
     const off = try alloc.alloc(usize, nch + 1);
     defer alloc.free(off);
-    off[0] = 0;
-    for (0..nch) |c| {
-        var acc = off[c];
-        for (0..T) |ti| {
-            const slot = &lc[ti * stride + c];
-            const count = slot.*;
-            slot.* = acc;
-            acc += count;
-        }
-        off[c + 1] = acc;
-    }
+    scatterOffsets(off, lc, stride);
     const sorted = try alloc.alloc(u32, off[nch]);
     defer alloc.free(sorted);
     for (routes[0..T]) |*x| x.sorted = sorted;
@@ -5204,7 +5199,10 @@ fn fastGroupAgg(
     defer std.heap.page_allocator.free(mh32);
     const order = try alloc.alloc(u32, n * stride);
     defer alloc.free(order);
-    const buckets = try std.heap.page_allocator.alloc(u8, if (stride == 1) n else 0);
+    // Four length bits leave 28 bits for both shard and hash. Split the
+    // shard byte out when estimated runs fill more than 1/8 of that space.
+    const split = runs and n * (2048 - adjacent) / 2048 > (1 << 28) / 8;
+    const buckets = try std.heap.page_allocator.alloc(u8, if (stride == 1 or split) n else 0);
     const Route = struct {
         keys: []const KeySrc,
         sel: Sel,
@@ -5225,14 +5223,17 @@ fn fastGroupAgg(
             const shift: u5 = @intCast(@ctz(cur.len));
             if (x.scatter) {
                 @memcpy(cur, x.cursor);
-                if (x.buckets.len == 0) {
+                if (x.compact or x.buckets.len == 0) {
                     inline for (.{ false, true }) |compressed| if (x.compact == compressed) {
                         var i = x.start;
-                        while (i < x.end) {
-                            const tag = x.hashes[i];
+                        var tag_index = i;
+                        while (i < x.end) : (tag_index += 1) {
+                            const tag = x.hashes[tag_index];
                             const extra = if (compressed) tag >> 28 else 0;
-                            const b = tag & mask;
-                            x.order[2 * cur[b] ..][0..2].* = .{ @as(u32, @intCast(i)) | (extra << 28), ((tag ^ (extra << 28)) >> shift) *% 0x9e3779b9 };
+                            const separate = compressed and x.buckets.len != 0;
+                            const b = if (separate) x.buckets[tag_index - x.start] else tag & mask;
+                            const hash = tag ^ (extra << 28);
+                            x.order[2 * cur[b] ..][0..2].* = .{ @as(u32, @intCast(i)) | (extra << 28), if (separate) hash else (hash >> shift) *% 0x9e3779b9 };
                             i += extra + 1;
                             cur[b] += 1;
                         }
@@ -5253,6 +5254,8 @@ fn fastGroupAgg(
 
         inline fn histogram(x: *@This(), cur: []usize, mask: usize, shift: u5, key_count: usize) void {
             var ends: u16 = 0;
+            // Store one tag per run. Its length reconstructs the source row.
+            var write = x.start;
             var i = x.start;
             while (i < x.end) {
                 const ri = x.sel.at(i);
@@ -5269,10 +5272,12 @@ fn fastGroupAgg(
                 const tag: u32 = @truncate(h >> 32);
                 if (x.buckets.len == 0) {
                     // Keep the shard in the low bits. Tags only reject misses.
-                    x.hashes[i] = ((tag << shift) & (if (x.compact) @as(u32, 0xfffffff) else 0xffffffff)) | b | (extra << 28);
+                    x.hashes[write] = ((tag << shift) & (if (x.compact) @as(u32, 0xfffffff) else 0xffffffff)) | b | (extra << 28);
+                    write += 1;
                 } else {
-                    x.buckets[i - x.start] = b;
-                    if (x.hashes.len != 0) x.hashes[i] = tag;
+                    x.buckets[write - x.start] = b;
+                    if (x.hashes.len != 0) x.hashes[write] = if (x.compact) (tag & 0x0fff_ffff) | (extra << 28) else tag;
+                    write += 1;
                 }
                 i += extra + 1;
                 cur[b] += 1;
@@ -5283,19 +5288,11 @@ fn fastGroupAgg(
     const chunk = (n + T - 1) / T;
     for (routes[0..T], 0..) |*r, ti| {
         const start = @min(ti * chunk, n);
-        r.* = .{ .keys = group_keys[0..kc], .sel = selection, .compact = runs, .hashes = mh32, .buckets = if (stride == 1) buckets[start..@min(start + chunk, n)] else &.{}, .end = @min(start + chunk, n), .cursor = lcounts[ti * SH ..][0..SH], .order = order, .start = start };
+        r.* = .{ .keys = group_keys[0..kc], .sel = selection, .compact = runs, .hashes = mh32, .buckets = if (buckets.len != 0) buckets[start..@min(start + chunk, n)] else &.{}, .end = @min(start + chunk, n), .cursor = lcounts[ti * SH ..][0..SH], .order = order, .start = start };
     }
     runPartitions(routes[0..T]);
     PhMark.mark(ph_on, &ph_last, "hist");
-    for (0..SH) |b| {
-        var pos = counts[b];
-        for (routes[0..T]) |*r| {
-            const size = r.cursor[b];
-            r.cursor[b] = pos;
-            pos += size;
-        }
-        counts[b + 1] = pos;
-    }
+    scatterOffsets(counts[0..SH + 1], lcounts, SH);
     for (routes[0..T]) |*r| r.scatter = true;
     if (offBy("ZHDB_SERIAL_ORDER", "serialorder")) {
         for (routes[0..T]) |*r| r.run();
@@ -5995,3 +5992,11 @@ const r0 = try alloc.alloc(Value, 1); defer alloc.free(r0); r0[0] = .{ .text = "
 rows[1] = r1; const cols = [_]Column{.{ .name = "s", .kind = .str }}; const t = try Table.build(alloc, &cols, &rows); defer t.destroy(alloc); try std.testing.expectEqualStrings("alpha", t.data[0].strs.at(0));
 const v = [_]Value{.{ .text = "patched-alpha" }}; try std.testing.expect(t.patchRow(0, &v)); try std.testing.expectEqualStrings("patched-alpha", t.data[0].strs.at(0)); try std.testing.expectEqualStrings("beta", t.data[0].strs.at(1));
 try std.testing.expect(t.data[0].strs.patched_owner == null); try std.testing.expect(t.data[0].strs.patched.len > 0); }
+
+test "scatter offsets preserve empty shards and worker padding" {
+    var cursors = [_]usize{ 2, 0, 1, 99, 3, 0, 0, 99 };
+    var ends: [4]usize = undefined;
+    scatterOffsets(&ends, &cursors, 4);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 5, 5, 6 }, &ends);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 5, 5, 99, 2, 5, 6, 99 }, &cursors);
+}

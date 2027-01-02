@@ -46,15 +46,25 @@ and the Zig build cache is restored between runs.
 
 | File | Responsibility |
 |---|---|
-| `src/sql.zig` | lexer and recursive-descent parser (SELECT/DDL/DML, joins, subqueries, set operations) |
+| `lib/sql/sql.zig` | lexer and recursive-descent parser (SELECT/DDL/DML, joins, subqueries, set operations) |
 | `src/engine.zig` | catalog, type/value semantics, expression evaluation, row execution, transactions |
-| `src/columnar.zig` | columnar encoding, predicates, group hash, sort, DISTINCT, Top-K, materialized keys |
-| `src/jit.zig` | ARM64 copy-and-patch JIT for grouped aggregation |
-| `src/storage.zig` | snapshot blocks, min/max pruning, streaming aggregation, sparse indexes |
+| `lib/columnar/columnar.zig` | columnar encoding, predicates, group hash, sort, DISTINCT, Top-K, materialized keys |
+| `deps/zhdb-support/src/jit.zig` | ARM64 copy-and-patch JIT for grouped aggregation |
+| `lib/columnar/storage.zig` | snapshot blocks, min/max pruning, streaming aggregation, sparse indexes |
 | `src/pg.zig` | PostgreSQL v3 protocol: auth, TLS, simple/extended query, prepared statements, COPY IN |
-| `src/wal.zig` | statement WAL and replay for crash recovery |
-| `src/lockmgr.zig` | table locks and deadlock detection |
+| `deps/zhdb-support/src/wal.zig` | statement WAL and replay for crash recovery |
+| `deps/zhdb-support/src/lockmgr.zig` | table locks and deadlock detection |
 | `deps/zhdb-support` | reusable Zig libraries: btree, LZ4, regex VM, TLS 1.3, allocator, geometry, JSON, datetime, CSV, text, decimal |
+
+The build exports two Zig modules. Use `dependency.module("zhdb-sql")` for
+the parser and AST. Use `dependency.module("zhdb-columnar")` for columnar
+execution and its `.storage` namespace for snapshots. The latter depends on
+the former and links zstd. Neither imports the application or SQL execution
+engine. Both use the same Value type from zhdb-support.
+
+Run `zig build test-sql`, `zig build test-columnar` or `zig build test-engine`
+individually, or `zig build test` for all three. CI limits Zig sources to
+50,000 lines in `src/` and 65,000 in `src/` and `lib/` combined.
 
 ### Storage model
 

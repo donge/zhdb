@@ -1,78 +1,58 @@
 const std = @import("std");
-const engine_mod = @import("../engine.zig");
-const Engine = engine_mod.Engine;
-const sql = @import("../sql.zig");
-const columnar = @import("../columnar.zig");
-const Table = engine_mod.Table;
-const Column = engine_mod.Column;
-const Value = engine_mod.Value;
-const Result = engine_mod.Result;
-const EngineError = engine_mod.EngineError;
-const ColumnDef = engine_mod.ColumnDef;
-const findCol = engine_mod.findCol;
-const findColSlice = engine_mod.findColSlice;
-const formatValue = engine_mod.formatValue;
-const setDiag = engine_mod.setDiag;
-const oneText = engine_mod.oneText;
-const materializeRow = engine_mod.materializeRow;
-const isRowDeleted = engine_mod.isRowDeleted;
-const exprName = engine_mod.exprName;
-const randomBytes = engine_mod.randomBytes;
-const scramParts = Engine.scramParts;
-const pushNotice = engine_mod.pushNotice;
-const RoleState = engine_mod.RoleState;
-const PreparedXact = engine_mod.PreparedXact;
-const Membership = engine_mod.Membership;
+const api = @import("../engine.zig");
+const Engine = api.Engine;
+const sql = @import("zhdb-sql");
+const columnar = @import("zhdb-columnar");
 
 pub fn scramHash(self: *Engine, alloc: std.mem.Allocator, password: []const u8) ![]const u8 {
     var salt: [16]u8 = undefined;
-    randomBytes(&salt);
+    api.randomBytes(&salt);
     var iter: u64 = 4096;
     if (self.settings.get("scram_iterations")) |sv| {
         iter = std.fmt.parseInt(u64, sv, 10) catch 4096;
         if (iter < 1) iter = 4096;
     }
-    const d = try Engine.scramDerive(alloc, password, &salt, iter);
-    const s64 = try Engine.b64Encode(alloc, d.salt);
-    const st64 = try Engine.b64Encode(alloc, &d.stored);
-    const sv64 = try Engine.b64Encode(alloc, &d.server);
+    const d = try api.ddl_ops.scramDerive(alloc, password, &salt, iter);
+    const s64 = try api.ddl_ops.b64Encode(alloc, d.salt);
+    const st64 = try api.ddl_ops.b64Encode(alloc, &d.stored);
+    const sv64 = try api.ddl_ops.b64Encode(alloc, &d.server);
     return std.fmt.allocPrint(alloc, "SCRAM-SHA-256${d}:{s}${s}:{s}", .{ iter, s64, st64, sv64 });
 }
 pub fn scramMatchesEmpty(alloc: std.mem.Allocator, secret: []const u8) bool {
-    const p = scramParts(secret) orelse return false;
-    const salt = (Engine.b64Decode(alloc, p.salt) catch return false) orelse return false;
+    const p = api.ddl_ops.scramParts(secret) orelse return false;
+    const salt = (api.ddl_ops.b64Decode(alloc, p.salt) catch return false) orelse return false;
     defer alloc.free(salt);
-    const st = (Engine.b64Decode(alloc, p.stored) catch return false) orelse return false;
+    const st = (api.ddl_ops.b64Decode(alloc, p.stored) catch return false) orelse return false;
     defer alloc.free(st);
-    const d = Engine.scramDerive(alloc, "", salt, p.iter) catch return false;
+    const d = api.ddl_ops.scramDerive(alloc, "", salt, p.iter) catch return false;
     return std.mem.eql(u8, &d.stored, st);
 }
-pub fn preparePassword(self: *Engine, alloc: std.mem.Allocator, role: []const u8, secret: []const u8) EngineError!?[]const u8 {
+pub fn preparePassword(self: *Engine, alloc: std.mem.Allocator, role: []const u8, secret: []const u8) api.EngineError!?[]const u8 {
     if (secret.len == 0) {
-        pushNotice("empty string is not a valid password, clearing password", .{});
+        api.pushNotice("empty string is not a valid password, clearing password", .{});
         return null;
     }
     if (std.mem.startsWith(u8, secret, "SCRAM-SHA-256$") and secret.len > 512) {
-        setDiag("encrypted password is too long\nDETAIL:  Encrypted passwords must be no longer than 512 bytes.", .{});
+        api.setDiag("encrypted password is too long\nDETAIL:  Encrypted passwords must be no longer than 512 bytes.", .{});
         return error.EncryptedPasswordTooLong;
     }
     const method_md5 = blk: {
         const sv = self.settings.get("password_encryption") orelse "scram-sha-256";
         break :blk std.ascii.eqlIgnoreCase(sv, "md5");
     };
-    if (secret.len == 35 and std.mem.startsWith(u8, secret, "md5") and Engine.isHexStr(secret[3..])) {
-        const empty_secret = try Engine.md5Hex(alloc, role);
+    if (secret.len == 35 and std.mem.startsWith(u8, secret, "md5") and api.ddl_ops.isHexStr(secret[3..])) {
+        const empty_secret = try api.ddl_ops.md5Hex(alloc, role);
         if (std.mem.eql(u8, secret[3..], empty_secret)) {
-            pushNotice("empty string is not a valid password, clearing password", .{});
+            api.pushNotice("empty string is not a valid password, clearing password", .{});
             return null;
         }
-        engine_mod.pushWarning("setting an MD5-encrypted password", "MD5 password support is deprecated and will be removed in a future release of PostgreSQL.", "Refer to the PostgreSQL documentation for details about migrating to another password type.");
+        api.pushWarning("setting an MD5-encrypted password", "MD5 password support is deprecated and will be removed in a future release of PostgreSQL.", "Refer to the PostgreSQL documentation for details about migrating to another password type.");
         return try self.gpa.dupe(u8, secret);
     }
     if (std.mem.startsWith(u8, secret, "SCRAM-SHA-256$")) {
-        if (Engine.validScram(alloc, secret)) {
+        if (api.ddl_ops.validScram(alloc, secret)) {
             if (scramMatchesEmpty(alloc, secret)) {
-                pushNotice("empty string is not a valid password, clearing password", .{});
+                api.pushNotice("empty string is not a valid password, clearing password", .{});
                 return null;
             }
             return try self.gpa.dupe(u8, secret);
@@ -80,8 +60,8 @@ pub fn preparePassword(self: *Engine, alloc: std.mem.Allocator, role: []const u8
     }
     if (method_md5) {
         const cat = try std.fmt.allocPrint(alloc, "{s}{s}", .{ secret, role });
-        const h = try Engine.md5Hex(alloc, cat);
-        engine_mod.pushWarning("setting an MD5-encrypted password", "MD5 password support is deprecated and will be removed in a future release of PostgreSQL.", "Refer to the PostgreSQL documentation for details about migrating to another password type.");
+        const h = try api.ddl_ops.md5Hex(alloc, cat);
+        api.pushWarning("setting an MD5-encrypted password", "MD5 password support is deprecated and will be removed in a future release of PostgreSQL.", "Refer to the PostgreSQL documentation for details about migrating to another password type.");
         return std.fmt.allocPrint(self.gpa, "md5{s}", .{h}) catch error.OutOfMemory;
     }
     const h = try scramHash(self, alloc, secret);
@@ -97,10 +77,10 @@ pub fn fireLoginTriggers(self: *Engine, alloc: std.mem.Allocator) void {
     while (it.next()) |e| {
         if (!e.value_ptr.enabled) continue;
         const body = self.plpgsql_funcs.get(e.value_ptr.func) orelse self.sql_funcs.get(e.value_ptr.func) orelse continue;
-        self.execPlpgsqlLogin(alloc, body) catch {};
+        execPlpgsqlLogin(self, alloc, body) catch {};
     }
 }
-pub fn execPlpgsqlLogin(self: *Engine, alloc: std.mem.Allocator, body0: []const u8) EngineError!void {
+pub fn execPlpgsqlLogin(self: *Engine, alloc: std.mem.Allocator, body0: []const u8) api.EngineError!void {
     var body = std.mem.trim(u8, body0, " \t\r\n");
     if (std.ascii.startsWithIgnoreCase(body, "begin")) body = body[5..];
     if (std.ascii.endsWithIgnoreCase(std.mem.trimEnd(u8, body, " \t\r\n;"), "end")) {
@@ -128,7 +108,7 @@ pub fn execPlpgsqlLogin(self: *Engine, alloc: std.mem.Allocator, body0: []const 
         if (std.ascii.startsWithIgnoreCase(st, "raise notice") or std.ascii.startsWithIgnoreCase(st, "raise info")) {
             if (std.mem.indexOfScalar(u8, st, '\'')) |q1| {
                 if (std.mem.indexOfScalarPos(u8, st, q1 + 1, '\'')) |q2| {
-                    pushNotice("{s}", .{st[q1 + 1 .. q2]});
+                    api.pushNotice("{s}", .{st[q1 + 1 .. q2]});
                 }
             }
             continue;
@@ -140,7 +120,7 @@ pub fn execPlpgsqlLogin(self: *Engine, alloc: std.mem.Allocator, body0: []const 
         _ = self.exec(alloc, pstmt) catch {};
     }
 }
-pub fn applyRoleOpts(self: *Engine, name: []const u8, rs: *RoleState, o: sql.RoleOpts) EngineError!void {
+pub fn applyRoleOpts(self: *Engine, name: []const u8, rs: *api.RoleState, o: sql.RoleOpts) api.EngineError!void {
     if (o.superuser) |v| rs.superuser = v;
     if (o.inherit) |v| rs.inherit = v;
     if (o.createrole) |v| rs.createrole = v;
@@ -151,7 +131,7 @@ pub fn applyRoleOpts(self: *Engine, name: []const u8, rs: *RoleState, o: sql.Rol
     if (o.connlimit) |v| rs.connlimit = v;
     if (o.password_set) {
         if (rs.password) |old| self.gpa.free(old);
-        rs.password = if (o.password) |pw| try self.preparePassword(self.gpa, name, pw) else null;
+        rs.password = if (o.password) |pw| try preparePassword(self, self.gpa, name, pw) else null;
     }
     if (o.validuntil) |vu| {
         if (rs.validuntil) |old| self.gpa.free(old);
@@ -159,17 +139,17 @@ pub fn applyRoleOpts(self: *Engine, name: []const u8, rs: *RoleState, o: sql.Rol
     }
 }
 pub fn noteRead(self: *Engine, tn: []const u8) void {
-    if (!self.inTxn()) return;
-    for (self.txnCtx().read_tables.items) |r| if (std.ascii.eqlIgnoreCase(r, tn)) return;
+    if (!api.runtime_ops.inTxn(self)) return;
+    for (api.runtime_ops.txnCtx(self).read_tables.items) |r| if (std.ascii.eqlIgnoreCase(r, tn)) return;
     const d = self.gpa.dupe(u8, tn) catch return;
-    self.txnCtx().read_tables.append(self.gpa, d) catch {};
+    api.runtime_ops.txnCtx(self).read_tables.append(self.gpa, d) catch {};
 }
 pub fn preparedWrote(self: *Engine, tn: []const u8) bool {
     for (self.prepared_xacts.items) |px| for (px.writes.items) |w| if (std.ascii.eqlIgnoreCase(w, tn)) return true;
     return false;
 }
 pub fn txnRead(self: *Engine, tn: []const u8) bool {
-    for (self.txnCtx().read_tables.items) |r| if (std.ascii.eqlIgnoreCase(r, tn)) return true;
+    for (api.runtime_ops.txnCtx(self).read_tables.items) |r| if (std.ascii.eqlIgnoreCase(r, tn)) return true;
     return false;
 }
 pub fn preparedHasLock(self: *Engine, tn: []const u8) bool {
@@ -184,14 +164,14 @@ pub fn isPreparedTx(self: *Engine, id: u64) bool {
     for (self.prepared_xacts.items) |px| if (px.txid == id) return true;
     return false;
 }
-pub fn execPrepareXact(self: *Engine, gid: []const u8) EngineError!Result {
+pub fn execPrepareXact(self: *Engine, gid: []const u8) api.EngineError!api.Result {
     for (self.prepared_xacts.items) |px| {
         if (std.mem.eql(u8, px.gid, gid)) {
-            setDiag("transaction identifier \"{s}\" is already in use", .{gid});
+            api.setDiag("transaction identifier \"{s}\" is already in use", .{gid});
             return error.RawDdlError;
         }
     }
-    if (!self.inTxn()) return .{};
+    if (!api.runtime_ops.inTxn(self)) return .{};
     var has_sess = false;
     var has_xact = false;
     for (self.adv_locks.items) |a| for (self.adv_locks.items) |b| {
@@ -201,14 +181,14 @@ pub fn execPrepareXact(self: *Engine, gid: []const u8) EngineError!Result {
         }
     };
     if (has_sess and has_xact) {
-        setDiag("cannot PREPARE while holding both session-level and transaction-level locks on the same object", .{});
+        api.setDiag("cannot PREPARE while holding both session-level and transaction-level locks on the same object", .{});
         return error.RawDdlError;
     }
-    const ctx = self.txnCtx();
-    var px = PreparedXact{ .gid = self.gpa.dupe(u8, gid) catch return error.OutOfMemory, .txid = ctx.txid, .writer = self.gpa.dupe(u8, self.curRoleName()) catch "", .db = self.gpa.dupe(u8, "regression") catch "" };
+    const ctx = api.runtime_ops.txnCtx(self);
+    var px = api.PreparedXact{ .gid = self.gpa.dupe(u8, gid) catch return error.OutOfMemory, .txid = ctx.txid, .writer = self.gpa.dupe(u8, curRoleName(self)) catch "", .db = self.gpa.dupe(u8, "regression") catch "" };
     for (ctx.undo.items) |u| {
         px.writes.append(self.gpa, self.gpa.dupe(u8, u.name) catch continue) catch {};
-        self.dropColumnar(u.name);
+        api.runtime_ops.dropColumnar(self, u.name);
     }
     for (ctx.dropped_tables.items) |d| px.drops.append(self.gpa, self.gpa.dupe(u8, d) catch continue) catch {};
     for (ctx.row_locks.items) |l| px.locks.append(self.gpa, .{ .table = self.gpa.dupe(u8, l.table) catch continue, .id = l.id }) catch {};
@@ -231,40 +211,40 @@ pub fn execPrepareXact(self: *Engine, gid: []const u8) EngineError!Result {
     ctx.created_views.clearRetainingCapacity();
     ctx.in_txn = false;
     _ = self.open_txns.fetchSub(1, .acq_rel);
-    self.clearSqlCursors();
-    self.invalidateCatalogs();
+    api.ddl_ops.clearSqlCursors(self);
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execCommitPrepared(self: *Engine, gid: []const u8) EngineError!Result {
+pub fn execCommitPrepared(self: *Engine, gid: []const u8) api.EngineError!api.Result {
     var idx: ?usize = null;
     for (self.prepared_xacts.items, 0..) |px, i| if (std.mem.eql(u8, px.gid, gid)) {
         idx = i;
         break;
     };
     const i = idx orelse {
-        setDiag("prepared transaction with identifier \"{s}\" does not exist", .{gid});
+        api.setDiag("prepared transaction with identifier \"{s}\" does not exist", .{gid});
         return error.PreparedNotFound;
     };
     const px = self.prepared_xacts.orderedRemove(i);
-    self.removeInFlight(px.txid);
+    api.runtime_ops.removeInFlight(self, px.txid);
     self.txid_committed.put(px.txid, {}) catch {};
-    for (px.writes.items) |tn| self.dropColumnar(tn);
-    self.freePreparedXact(px);
-    self.invalidateCatalogs();
+    for (px.writes.items) |tn| api.runtime_ops.dropColumnar(self, tn);
+    freePreparedXact(self, px);
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execRollbackPrepared(self: *Engine, gid: []const u8) EngineError!Result {
+pub fn execRollbackPrepared(self: *Engine, gid: []const u8) api.EngineError!api.Result {
     var idx: ?usize = null;
     for (self.prepared_xacts.items, 0..) |px, i| if (std.mem.eql(u8, px.gid, gid)) {
         idx = i;
         break;
     };
     const i = idx orelse {
-        setDiag("prepared transaction with identifier \"{s}\" does not exist", .{gid});
+        api.setDiag("prepared transaction with identifier \"{s}\" does not exist", .{gid});
         return error.PreparedNotFound;
     };
     const px = self.prepared_xacts.orderedRemove(i);
-    self.removeInFlight(px.txid);
+    api.runtime_ops.removeInFlight(self, px.txid);
     self.txid_aborted.put(px.txid, {}) catch {};
     for (px.writes.items) |tn| {
         if (self.find(tn)) |t| {
@@ -293,7 +273,7 @@ pub fn execRollbackPrepared(self: *Engine, gid: []const u8) EngineError!Result {
                 _ = idx2;
                 t.deleted.append(gpa, 0) catch break;
             }
-            self.dropColumnar(tn);
+            api.runtime_ops.dropColumnar(self, tn);
         }
     }
     var names = std.ArrayList([]const u8).empty;
@@ -305,11 +285,11 @@ pub fn execRollbackPrepared(self: *Engine, gid: []const u8) EngineError!Result {
     for (names.items) |nm| {
         _ = self.tables.remove(nm);
     }
-    self.freePreparedXact(px);
-    self.invalidateCatalogs();
+    freePreparedXact(self, px);
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn freePreparedXact(self: *Engine, px0: PreparedXact) void {
+pub fn freePreparedXact(self: *Engine, px0: api.PreparedXact) void {
     var px = px0;
     self.gpa.free(px.gid);
     self.gpa.free(px.writer);
@@ -321,7 +301,7 @@ pub fn freePreparedXact(self: *Engine, px0: PreparedXact) void {
     for (px.locks.items) |l| self.gpa.free(l.table);
     px.locks.deinit(self.gpa);
 }
-pub fn currentRoleState(self: *Engine) ?RoleState {
+pub fn currentRoleState(self: *Engine) ?api.RoleState {
     if (self.role_len == 0) return .{ .superuser = true };
     return self.roles.get(self.role_buf[0..self.role_len]);
 }
@@ -334,14 +314,14 @@ pub fn roleIsSuper(self: *Engine, name: []const u8) bool {
     const rs = self.roles.get(name) orelse return false;
     return rs.superuser;
 }
-pub fn membershipOf(self: *Engine, member: []const u8, role: []const u8) ?*Membership {
+pub fn membershipOf(self: *Engine, member: []const u8, role: []const u8) ?*api.Membership {
     for (self.role_members.items) |*m| {
         if (std.ascii.eqlIgnoreCase(m.member, member) and std.ascii.eqlIgnoreCase(m.role, role)) return m;
     }
     return null;
 }
 pub fn addMembership(self: *Engine, member: []const u8, role: []const u8, admin: bool, inherit: bool, set_opt: bool) void {
-    if (self.membershipOf(member, role)) |m| {
+    if (membershipOf(self, member, role)) |m| {
         m.admin = admin;
         m.inherit = inherit;
         m.set_opt = set_opt;
@@ -357,154 +337,149 @@ pub fn addMembership(self: *Engine, member: []const u8, role: []const u8, admin:
 }
 pub fn hasAdminOn(self: *Engine, member: []const u8, role: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(member, role)) return true;
-    if (self.membershipOf(member, role)) |m| return m.admin;
+    if (membershipOf(self, member, role)) |m| return m.admin;
     return false;
 }
 pub fn canSetRole(self: *Engine, role: []const u8) bool {
-    if (self.currentIsSuper()) return true;
-    const cur = self.curRoleName();
+    if (currentIsSuper(self)) return true;
+    const cur = curRoleName(self);
     if (std.ascii.eqlIgnoreCase(cur, role)) return true;
-    if (self.membershipOf(cur, role)) |m| return m.set_opt;
+    if (membershipOf(self, cur, role)) |m| return m.set_opt;
     return false;
 }
 pub fn hasPrivsOfRole(self: *Engine, role: []const u8) bool {
-    if (self.currentIsSuper()) return true;
-    const cur = self.curRoleName();
+    if (currentIsSuper(self)) return true;
+    const cur = curRoleName(self);
     if (std.ascii.eqlIgnoreCase(cur, role)) return true;
-    if (self.membershipOf(cur, role)) |m| return m.inherit;
+    if (membershipOf(self, cur, role)) |m| return m.inherit;
     return false;
 }
 pub fn isOwnerRole(self: *Engine, kind: []const u8, name: []const u8) bool {
-    if (self.currentIsSuper()) return true;
-    const owner = self.ownerOf(kind, name);
-    if (std.ascii.eqlIgnoreCase(owner, self.curRoleName())) return true;
-    return self.hasPrivsOfRole(owner);
+    if (currentIsSuper(self)) return true;
+    const owner = ownerOf(self, kind, name);
+    if (std.ascii.eqlIgnoreCase(owner, curRoleName(self))) return true;
+    return hasPrivsOfRole(self, owner);
 }
-pub fn checkCreateAttr(self: *Engine, want: bool, attr: []const u8) EngineError!void {
+pub fn checkCreateAttr(self: *Engine, want: bool, attr: []const u8) api.EngineError!void {
     if (!want) return;
-    const rs = self.currentRoleState() orelse RoleState{};
-    const ok = self.currentIsSuper() or
+    const rs = currentRoleState(self) orelse api.RoleState{};
+    const ok = currentIsSuper(self) or
         (std.ascii.eqlIgnoreCase(attr, "SUPERUSER") and rs.superuser) or
         (std.ascii.eqlIgnoreCase(attr, "CREATEDB") and rs.createdb) or
         (std.ascii.eqlIgnoreCase(attr, "CREATEROLE") and rs.createrole) or
         (std.ascii.eqlIgnoreCase(attr, "REPLICATION") and rs.replication) or
         (std.ascii.eqlIgnoreCase(attr, "BYPASSRLS") and rs.bypassrls);
     if (ok) return;
-    setDiag("permission denied to create role\nDETAIL:  Only roles with the {s} attribute may create roles with the {s} attribute.", .{ attr, attr });
+    api.setDiag("permission denied to create role\nDETAIL:  Only roles with the {s} attribute may create roles with the {s} attribute.", .{ attr, attr });
     return error.RawDdlError;
 }
-pub fn checkAlterAttr(self: *Engine, want: bool, attr: []const u8) EngineError!void {
+pub fn checkAlterAttr(self: *Engine, want: bool, attr: []const u8) api.EngineError!void {
     if (!want) return;
-    const rs = self.currentRoleState() orelse RoleState{};
-    const ok = self.currentIsSuper() or
+    const rs = currentRoleState(self) orelse api.RoleState{};
+    const ok = currentIsSuper(self) or
         (std.ascii.eqlIgnoreCase(attr, "SUPERUSER") and rs.superuser) or
         (std.ascii.eqlIgnoreCase(attr, "CREATEDB") and rs.createdb) or
         (std.ascii.eqlIgnoreCase(attr, "CREATEROLE") and rs.createrole) or
         (std.ascii.eqlIgnoreCase(attr, "REPLICATION") and rs.replication) or
         (std.ascii.eqlIgnoreCase(attr, "BYPASSRLS") and rs.bypassrls);
     if (ok) return;
-    setDiag("permission denied to alter role\nDETAIL:  Only roles with the {s} attribute may change the {s} attribute.", .{ attr, attr });
+    api.setDiag("permission denied to alter role\nDETAIL:  Only roles with the {s} attribute may change the {s} attribute.", .{ attr, attr });
     return error.RawDdlError;
 }
-pub fn roleExistsOrFail(self: *Engine, name: []const u8) EngineError!void {
-    if (self.roles.contains(name)) return;
-    setDiag("role \"{s}\" does not exist", .{name});
-    return error.RoleNotFound;
-}
-pub fn execCreateRole(self: *Engine, name: []const u8, is_user: bool, opts: sql.RoleOpts) EngineError!Result {
+pub fn execCreateRole(self: *Engine, name: []const u8, is_user: bool, opts: sql.RoleOpts) api.EngineError!api.Result {
     if (self.roles.contains(name)) {
-        setDiag("role \"{s}\" already exists", .{name});
+        api.setDiag("role \"{s}\" already exists", .{name});
         return error.RoleExists;
     }
-    try self.checkCreateAttr(opts.superuser orelse false, "SUPERUSER");
-    try self.checkCreateAttr(opts.createdb orelse false, "CREATEDB");
-    try self.checkCreateAttr(opts.createrole orelse false, "CREATEROLE");
-    try self.checkCreateAttr(opts.replication orelse false, "REPLICATION");
-    try self.checkCreateAttr(opts.bypassrls orelse false, "BYPASSRLS");
+    try checkCreateAttr(self, opts.superuser orelse false, "SUPERUSER");
+    try checkCreateAttr(self, opts.createdb orelse false, "CREATEDB");
+    try checkCreateAttr(self, opts.createrole orelse false, "CREATEROLE");
+    try checkCreateAttr(self, opts.replication orelse false, "REPLICATION");
+    try checkCreateAttr(self, opts.bypassrls orelse false, "BYPASSRLS");
     // Validate IN ROLE grants first.
     for (opts.in_roles) |tgt| {
         if (std.ascii.eqlIgnoreCase(tgt, name)) {
-            setDiag("role \"{s}\" is a member of role \"{s}\"", .{ name, name });
+            api.setDiag("role \"{s}\" is a member of role \"{s}\"", .{ name, name });
             return error.RawDdlError;
         }
         if (std.ascii.eqlIgnoreCase(tgt, "pg_database_owner")) {
-            setDiag("role \"pg_database_owner\" cannot have explicit members", .{});
+            api.setDiag("role \"pg_database_owner\" cannot have explicit members", .{});
             return error.RawDdlError;
         }
-        if (!self.currentIsSuper()) {
-            if (self.roleIsSuper(tgt)) {
-                setDiag("permission denied to grant role \"{s}\"\nDETAIL:  Only roles with the SUPERUSER attribute may grant roles with the SUPERUSER attribute.", .{tgt});
+        if (!currentIsSuper(self)) {
+            if (roleIsSuper(self, tgt)) {
+                api.setDiag("permission denied to grant role \"{s}\"\nDETAIL:  Only roles with the SUPERUSER attribute may grant roles with the SUPERUSER attribute.", .{tgt});
                 return error.RawDdlError;
             }
-            if (!self.hasAdminOn(self.curRoleName(), tgt)) {
-                setDiag("permission denied to grant role \"{s}\"\nDETAIL:  Only roles with the ADMIN option on role \"{s}\" may grant this role.", .{ tgt, tgt });
+            if (!hasAdminOn(self, curRoleName(self), tgt)) {
+                api.setDiag("permission denied to grant role \"{s}\"\nDETAIL:  Only roles with the ADMIN option on role \"{s}\" may grant this role.", .{ tgt, tgt });
                 return error.RawDdlError;
             }
         }
     }
     for (opts.member_roles) |tgt| {
         if (std.ascii.eqlIgnoreCase(tgt, name)) {
-            setDiag("role \"{s}\" is a member of role \"{s}\"", .{ name, name });
+            api.setDiag("role \"{s}\" is a member of role \"{s}\"", .{ name, name });
             return error.RawDdlError;
         }
     }
     for (opts.admin_roles) |tgt| {
         if (std.ascii.eqlIgnoreCase(tgt, name)) {
-            setDiag("role \"{s}\" is a member of role \"{s}\"", .{ name, name });
+            api.setDiag("role \"{s}\" is a member of role \"{s}\"", .{ name, name });
             return error.RawDdlError;
         }
     }
-    var rs = RoleState{ .canlogin = is_user };
-    try self.applyRoleOpts(name, &rs, opts);
+    var rs = api.RoleState{ .canlogin = is_user };
+    try applyRoleOpts(self, name, &rs, opts);
     const key = self.gpa.dupe(u8, name) catch return error.OutOfMemory;
     self.roles.put(key, rs) catch {
         self.gpa.free(key);
         return error.OutOfMemory;
     };
-    for (opts.in_roles) |tgt| self.addMembership(name, tgt, false, opts.inherit orelse true, true);
+    for (opts.in_roles) |tgt| addMembership(self, name, tgt, false, opts.inherit orelse true, true);
     for (opts.member_roles) |tgt| {
-        const trs = self.roles.get(tgt) orelse RoleState{};
-        self.addMembership(tgt, name, false, trs.inherit, true);
+        const trs = self.roles.get(tgt) orelse api.RoleState{};
+        addMembership(self, tgt, name, false, trs.inherit, true);
     }
     for (opts.admin_roles) |tgt| {
-        const trs = self.roles.get(tgt) orelse RoleState{};
-        self.addMembership(tgt, name, true, trs.inherit, true);
+        const trs = self.roles.get(tgt) orelse api.RoleState{};
+        addMembership(self, tgt, name, true, trs.inherit, true);
     }
-    if (!self.currentIsSuper() and self.curRoleName().len > 0 and !std.ascii.eqlIgnoreCase(self.curRoleName(), name)) {
+    if (!currentIsSuper(self) and curRoleName(self).len > 0 and !std.ascii.eqlIgnoreCase(curRoleName(self), name)) {
         // CREATEROLE users get ADMIN on roles they create.
-        self.addMembership(self.curRoleName(), name, true, false, false);
+        addMembership(self, curRoleName(self), name, true, false, false);
         if (self.settings.get("createrole_self_grant")) |sg| {
-            const set_opt = Engine.ciIndex(sg, "set") != null;
-            const inh = Engine.ciIndex(sg, "inherit") != null;
-            if (set_opt or inh) self.addMembership(self.curRoleName(), name, false, inh, set_opt);
+            const set_opt = api.ddl_ops.ciIndex(sg, "set") != null;
+            const inh = api.ddl_ops.ciIndex(sg, "inherit") != null;
+            if (set_opt or inh) addMembership(self, curRoleName(self), name, false, inh, set_opt);
         }
     }
-    if (opts.sysid) pushNotice("SYSID can no longer be specified", .{});
-    self.rebuildAuthid();
+    if (opts.sysid) api.pushNotice("SYSID can no longer be specified", .{});
+    rebuildAuthid(self);
     return .{};
 }
-pub fn execAlterRole(self: *Engine, name: []const u8, opts: sql.RoleOpts, rename_to: ?[]const u8) EngineError!Result {
+pub fn execAlterRole(self: *Engine, name: []const u8, opts: sql.RoleOpts, rename_to: ?[]const u8) api.EngineError!api.Result {
     const rs = self.roles.getPtr(name) orelse {
-        setDiag("role \"{s}\" does not exist", .{name});
+        api.setDiag("role \"{s}\" does not exist", .{name});
         return error.RoleNotFound;
     };
-    if (!self.currentIsSuper() and !self.hasAdminOn(self.curRoleName(), name)) {
+    if (!currentIsSuper(self) and !hasAdminOn(self, curRoleName(self), name)) {
         const act = if (rename_to != null) "rename" else "alter";
-        setDiag("permission denied to {s} role\nDETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may {s} this role.", .{ act, name, act });
+        api.setDiag("permission denied to {s} role\nDETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may {s} this role.", .{ act, name, act });
         return error.RawDdlError;
     }
-    try self.checkAlterAttr(opts.superuser != null, "SUPERUSER");
-    try self.checkAlterAttr(opts.createdb orelse false, "CREATEDB");
-    try self.checkAlterAttr(opts.createrole orelse false, "CREATEROLE");
-    try self.checkAlterAttr(opts.replication orelse false, "REPLICATION");
-    try self.checkAlterAttr(opts.bypassrls orelse false, "BYPASSRLS");
-    try self.applyRoleOpts(name, rs, opts);
+    try checkAlterAttr(self, opts.superuser != null, "SUPERUSER");
+    try checkAlterAttr(self, opts.createdb orelse false, "CREATEDB");
+    try checkAlterAttr(self, opts.createrole orelse false, "CREATEROLE");
+    try checkAlterAttr(self, opts.replication orelse false, "REPLICATION");
+    try checkAlterAttr(self, opts.bypassrls orelse false, "BYPASSRLS");
+    try applyRoleOpts(self, name, rs, opts);
     if (rename_to) |nn| {
         if (rs.password) |pw| {
             if (pw.len > 3 and std.mem.startsWith(u8, pw, "md5")) {
                 self.gpa.free(pw);
                 rs.password = null;
-                pushNotice("MD5 password cleared because of role rename", .{});
+                api.pushNotice("MD5 password cleared because of role rename", .{});
             }
         }
         const kv = self.roles.fetchRemove(name).?;
@@ -529,10 +504,10 @@ pub fn execAlterRole(self: *Engine, name: []const u8, opts: sql.RoleOpts, rename
             self.role_comments.put(nk2, old.value) catch {};
         }
     }
-    self.rebuildAuthid();
+    rebuildAuthid(self);
     return .{};
 }
-pub fn execDropRole(self: *Engine, names: []const []const u8, if_exists: bool) EngineError!Result {
+pub fn execDropRole(self: *Engine, names: []const []const u8, if_exists: bool) api.EngineError!api.Result {
     for (names, 0..) |name, ni| {
         var dup = false;
         for (names[0..ni]) |prev| {
@@ -544,23 +519,23 @@ pub fn execDropRole(self: *Engine, names: []const []const u8, if_exists: bool) E
         if (dup) continue;
         if (!self.roles.contains(name)) {
             if (if_exists) continue;
-            setDiag("role \"{s}\" does not exist", .{name});
+            api.setDiag("role \"{s}\" does not exist", .{name});
             return error.RoleNotFound;
         }
-        if (std.ascii.eqlIgnoreCase(name, self.curRoleName())) {
-            setDiag("current user cannot be dropped", .{});
+        if (std.ascii.eqlIgnoreCase(name, curRoleName(self))) {
+            api.setDiag("current user cannot be dropped", .{});
             return error.RawDdlError;
         }
-        if (!self.currentIsSuper() and self.roleIsSuper(name)) {
-            setDiag("permission denied to drop role\nDETAIL:  Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.", .{});
+        if (!currentIsSuper(self) and roleIsSuper(self, name)) {
+            api.setDiag("permission denied to drop role\nDETAIL:  Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.", .{});
             return error.RawDdlError;
         }
         // Dependency errors are reported before permission errors.
-        try self.checkDropRole(self.gpa, name);
-        if (!self.currentIsSuper()) {
-            const trs = self.roles.get(name) orelse RoleState{};
-            if (trs.createrole and !self.hasAdminOn(self.curRoleName(), name)) {
-                setDiag("permission denied to drop role\nDETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may drop this role.", .{name});
+        try checkDropRole(self, self.gpa, name);
+        if (!currentIsSuper(self)) {
+            const trs = self.roles.get(name) orelse api.RoleState{};
+            if (trs.createrole and !hasAdminOn(self, curRoleName(self), name)) {
+                api.setDiag("permission denied to drop role\nDETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may drop this role.", .{name});
                 return error.RawDdlError;
             }
         }
@@ -583,16 +558,16 @@ pub fn execDropRole(self: *Engine, names: []const []const u8, if_exists: bool) E
             self.gpa.free(old.value);
         }
     }
-    self.rebuildAuthid();
+    rebuildAuthid(self);
     return .{};
 }
-pub fn execCommentRole(self: *Engine, cr: anytype) EngineError!Result {
+pub fn execCommentRole(self: *Engine, cr: anytype) api.EngineError!api.Result {
     if (!self.roles.contains(cr.name)) {
-        setDiag("role \"{s}\" does not exist", .{cr.name});
+        api.setDiag("role \"{s}\" does not exist", .{cr.name});
         return error.RoleNotFound;
     }
-    if (!self.currentIsSuper() and !self.hasAdminOn(self.curRoleName(), cr.name)) {
-        setDiag("permission denied\nDETAIL:  The current user must have the ADMIN option on role \"{s}\".", .{cr.name});
+    if (!currentIsSuper(self) and !hasAdminOn(self, curRoleName(self), cr.name)) {
+        api.setDiag("permission denied\nDETAIL:  The current user must have the ADMIN option on role \"{s}\".", .{cr.name});
         return error.RawDdlError;
     }
     if (self.role_comments.fetchRemove(cr.name)) |old| {
@@ -604,14 +579,14 @@ pub fn execCommentRole(self: *Engine, cr: anytype) EngineError!Result {
         const v = self.gpa.dupe(u8, c) catch return error.OutOfMemory;
         self.role_comments.put(k, v) catch {};
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execRoleGrant(self: *Engine, rg: anytype) EngineError!Result {
+pub fn execRoleGrant(self: *Engine, rg: anytype) api.EngineError!api.Result {
     const role = rg.role;
     if (rg.revoke) {
         for (rg.members) |mem| {
-            if (self.membershipOf(mem, role)) |m| {
+            if (membershipOf(self, mem, role)) |m| {
                 if (rg.revoke_admin) m.admin = false;
                 if (rg.revoke_inherit) m.inherit = false;
                 if (rg.revoke_set) m.set_opt = false;
@@ -633,36 +608,36 @@ pub fn execRoleGrant(self: *Engine, rg: anytype) EngineError!Result {
         return .{};
     }
     if (!self.roles.contains(role)) {
-        setDiag("role \"{s}\" does not exist", .{role});
+        api.setDiag("role \"{s}\" does not exist", .{role});
         return error.RoleNotFound;
     }
     for (rg.members) |mem| {
         if (!self.roles.contains(mem) and !std.ascii.eqlIgnoreCase(mem, "public")) {
-            setDiag("role \"{s}\" does not exist", .{mem});
+            api.setDiag("role \"{s}\" does not exist", .{mem});
             return error.RoleNotFound;
         }
         if (std.ascii.eqlIgnoreCase(mem, role)) {
-            setDiag("role \"{s}\" is a member of role \"{s}\"", .{ mem, role });
+            api.setDiag("role \"{s}\" is a member of role \"{s}\"", .{ mem, role });
             return error.RawDdlError;
         }
-        self.addMembership(mem, role, rg.admin_opt orelse false, rg.inherit_opt orelse true, rg.set_opt orelse true);
+        addMembership(self, mem, role, rg.admin_opt orelse false, rg.inherit_opt orelse true, rg.set_opt orelse true);
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
 pub fn rebuildAuthid(self: *Engine) void {
     const t = self.find("pg_authid") orelse return;
     for (t.rows.items) |row| self.gpa.free(row);
     t.rows.clearRetainingCapacity();
-    self.populateAuthid();
+    populateAuthid(self);
 }
 pub fn populateAuthid(self: *Engine) void {
     const t = self.find("pg_authid") orelse return;
     var it = self.roles.iterator();
     while (it.next()) |e| {
         const rs = e.value_ptr.*;
-        const row = self.gpa.alloc(Value, t.cols.len) catch continue;
-        row[0] = .{ .int = engine_mod.roleOid(e.key_ptr.*) };
+        const row = self.gpa.alloc(api.Value, t.cols.len) catch continue;
+        row[0] = .{ .int = api.ddl_ops.roleOid(e.key_ptr.*) };
         row[1] = .{ .text = e.key_ptr.* };
         row[2] = .{ .boolean = rs.superuser };
         row[3] = .{ .boolean = rs.inherit };
@@ -690,9 +665,9 @@ pub fn populatePrepared(self: *Engine) void {
     const alloc = self.gpa;
     for (self.prep_order.items) |nm| {
         const ps = self.prepared.get(nm) orelse continue;
-        const ptypes = engine_mod.arrayLiteral(alloc, ps.params) catch continue;
-        const rtypes: ?[]const u8 = if (ps.results.len == 0) null else (engine_mod.arrayLiteral(alloc, ps.results) catch continue);
-        const row = alloc.alloc(Value, t.cols.len) catch continue;
+        const ptypes = api.arrayLiteral(alloc, ps.params) catch continue;
+        const rtypes: ?[]const u8 = if (ps.results.len == 0) null else (api.arrayLiteral(alloc, ps.results) catch continue);
+        const row = alloc.alloc(api.Value, t.cols.len) catch continue;
         for (row) |*c| c.* = .null;
         row[0] = .{ .text = nm };
         row[1] = .{ .text = ps.text };
@@ -710,7 +685,7 @@ pub fn populatePreparedXacts(self: *Engine) void {
     t.rows.clearRetainingCapacity();
     const alloc = self.gpa;
     for (self.prepared_xacts.items) |px| {
-        const row = alloc.alloc(Value, t.cols.len) catch continue;
+        const row = alloc.alloc(api.Value, t.cols.len) catch continue;
         for (row) |*c| c.* = .null;
         row[0] = .{ .text = alloc.dupe(u8, px.gid) catch continue };
         row[1] = .{ .text = "" };
@@ -720,7 +695,7 @@ pub fn populatePreparedXacts(self: *Engine) void {
         t.rows.append(alloc, row) catch continue;
     }
 }
-pub fn execRawDdl(self: *Engine, alloc: std.mem.Allocator, text: []const u8) EngineError!Result {
+pub fn execRawDdl(self: *Engine, alloc: std.mem.Allocator, text: []const u8) api.EngineError!api.Result {
     var t = std.mem.trim(u8, text, " \t\r\n;");
     while (t.len > 0) {
         if (std.mem.startsWith(u8, t, "--")) {
@@ -731,12 +706,12 @@ pub fn execRawDdl(self: *Engine, alloc: std.mem.Allocator, text: []const u8) Eng
             t = std.mem.trim(u8, t[end + 2 ..], " \t\r\n;");
         } else break;
     }
-    var c = engine_mod.RawCur{ .s = t };
+    var c = api.RawCur{ .s = t };
     if (std.c.getenv("ZHDB_DDL_DEBUG") != null) std.debug.print("[ddl] raw={s}\n", .{t});
     const w0 = c.next() orelse return .{};
-    if (engine_mod.eqi(w0, "create")) return self.rawCreateDdl(alloc, &c);
-    if (engine_mod.eqi(w0, "drop")) {
-        const res = try self.rawDropDdl(alloc, &c, text);
+    if (api.eqi(w0, "create")) return rawCreateDdl(self, alloc, &c);
+    if (api.eqi(w0, "drop")) {
+        const res = try api.join_ops.rawDropDdl(self, alloc, &c, text);
         var wd = [2][]const u8{ "", "" };
         var ci: usize = 0;
         var it = std.mem.tokenizeAny(u8, t, " \t\r\n;");
@@ -775,32 +750,32 @@ pub fn execRawDdl(self: *Engine, alloc: std.mem.Allocator, text: []const u8) Eng
         }
         return res;
     }
-    if (engine_mod.eqi(w0, "alter")) {
+    if (api.eqi(w0, "alter")) {
         const w = c.next() orelse return .{};
-        if (engine_mod.eqi(w, "type")) {
+        if (api.eqi(w, "type")) {
             const tn = c.next() orelse return .{};
             var is_attr = false;
             while (c.next()) |x| {
-                if (engine_mod.eqi(x, "attribute")) is_attr = true;
-                if (is_attr and engine_mod.eqi(x, "type")) break;
+                if (api.eqi(x, "attribute")) is_attr = true;
+                if (is_attr and api.eqi(x, "type")) break;
             }
             if (is_attr) {
-                const tl0 = self.lowerDup(stripSchema(tn)) catch "";
+                const tl0 = api.runtime_ops.lowerDup(self, stripSchema(tn)) catch "";
                 defer self.gpa.free(tl0);
-                if (self.typeDepMessage(self.gpa, tl0)) |msg| {
-                    setDiag("{s}", .{msg});
+                if (typeDepMessage(self, self.gpa, tl0)) |msg| {
+                    api.setDiag("{s}", .{msg});
                     return error.RawDdlError;
                 }
             }
             return .{};
         }
-        if (engine_mod.eqi(w, "database")) {
+        if (api.eqi(w, "database")) {
             const old = c.next() orelse return .{};
             while (c.next()) |x| {
-                if (engine_mod.eqi(x, "rename")) {
+                if (api.eqi(x, "rename")) {
                     _ = c.next();
                     const new = c.next() orelse return .{};
-                    if (self.removeDdlObject("database", old)) self.registerDdlObject("database", new);
+                    if (api.ddl_ops.removeDdlObject(self, "database", old)) api.ddl_ops.registerDdlObject(self, "database", new);
                     return .{};
                 }
             }
@@ -809,56 +784,56 @@ pub fn execRawDdl(self: *Engine, alloc: std.mem.Allocator, text: []const u8) Eng
     }
     return .{};
 }
-pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur) EngineError!Result {
+pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *api.RawCur) api.EngineError!api.Result {
     var w = c.next() orelse return .{};
-    if (engine_mod.eqi(w, "database")) {
-        if (!self.currentIsSuper()) {
-            const rs = self.currentRoleState() orelse RoleState{};
+    if (api.eqi(w, "database")) {
+        if (!currentIsSuper(self)) {
+            const rs = currentRoleState(self) orelse api.RoleState{};
             if (!rs.createdb) {
-                setDiag("permission denied to create database", .{});
+                api.setDiag("permission denied to create database", .{});
                 return error.RawDdlError;
             }
         }
-        self.registerDdlObject("database", c.next() orelse "");
+        api.ddl_ops.registerDdlObject(self, "database", c.next() orelse "");
         return .{};
     }
-    while (engine_mod.eqi(w, "or") or engine_mod.eqi(w, "replace") or engine_mod.eqi(w, "temp") or engine_mod.eqi(w, "temporary") or engine_mod.eqi(w, "unlogged")) w = c.next() orelse return .{};
-    if (engine_mod.eqi(w, "materialized")) {
+    while (api.eqi(w, "or") or api.eqi(w, "replace") or api.eqi(w, "temp") or api.eqi(w, "temporary") or api.eqi(w, "unlogged")) w = c.next() orelse return .{};
+    if (api.eqi(w, "materialized")) {
         _ = c.next();
         const name = c.next() orelse return .{};
-        self.registerDdlObject("view", name);
+        api.ddl_ops.registerDdlObject(self, "view", name);
         return .{};
     }
-    if (false and engine_mod.eqi(w, "range")) {
+    if (false and api.eqi(w, "range")) {
         const name = c.next() orelse return .{};
-        self.registerDdlObject("type", name);
-        self.setOwner("type", name);
+        api.ddl_ops.registerDdlObject(self, "type", name);
+        setOwner(self, "type", name);
         return .{};
     }
-    if (engine_mod.eqi(w, "foreign")) {
+    if (api.eqi(w, "foreign")) {
         const n = c.next() orelse return .{};
-        if (engine_mod.eqi(n, "data")) {
+        if (api.eqi(n, "data")) {
             _ = c.next();
             const name = c.next() orelse return .{};
-            self.registerDdlObject("fdw", name);
+            api.ddl_ops.registerDdlObject(self, "fdw", name);
         } else {
             const name = c.next() orelse return .{};
-            self.registerDdlObject("foreign table", name);
-            const fk = self.lowerDup(stripSchema(name)) catch "";
+            api.ddl_ops.registerDdlObject(self, "foreign table", name);
+            const fk = api.runtime_ops.lowerDup(self, stripSchema(name)) catch "";
             if (fk.len > 0) self.foreign_tables.put(fk, {}) catch {};
         }
         return .{};
     }
-    if ((engine_mod.eqi(w, "function") or engine_mod.eqi(w, "procedure")) and std.mem.indexOf(u8, c.s, "begin atomic") != null) {
+    if ((api.eqi(w, "function") or api.eqi(w, "procedure")) and std.mem.indexOf(u8, c.s, "begin atomic") != null) {
         const name = c.next() orelse return .{};
-        self.registerDdlObject("function", name);
+        api.ddl_ops.registerDdlObject(self, "function", name);
         {
             var ret: []const u8 = "";
             var it2 = std.mem.tokenizeAny(u8, c.s, " \t\r\n;");
             while (it2.next()) |tk| {
                 if (std.ascii.eqlIgnoreCase(tk, "returns")) ret = it2.next() orelse "";
             }
-            const fk = self.lowerDup(stripSchema(name)) catch "";
+            const fk = api.runtime_ops.lowerDup(self, stripSchema(name)) catch "";
             const rv = self.gpa.dupe(u8, ret) catch "";
             if (fk.len > 0) {
                 if (self.func_rets.fetchRemove(fk)) |old| { self.gpa.free(old.key); self.gpa.free(old.value); }
@@ -874,7 +849,7 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
                     const ka2 = self.gpa.dupe(u8, fk) catch "";
                     self.func_argtypes.put(ka2, &.{}) catch {};
                 }
-                self.bumpFnCount("function", name, 1);
+                api.ddl_ops.bumpFnCount(self, "function", name, 1);
                 if (!self.func_oids.contains(fk)) {
                     const ok = self.gpa.dupe(u8, fk) catch "";
                     self.func_oids.put(ok, self.next_func_oid) catch {};
@@ -884,17 +859,17 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
         }
         return .{};
     }
-    if (engine_mod.eqi(w, "type")) {
+    if (api.eqi(w, "type")) {
         const name = c.next() orelse return .{};
-        self.registerDdlObject("type", name);
-        self.setOwner("type", name);
+        api.ddl_ops.registerDdlObject(self, "type", name);
+        setOwner(self, "type", name);
         const kw = c.next() orelse "";
-        if (engine_mod.eqi(kw, "as")) {
+        if (api.eqi(kw, "as")) {
             var j = c.i;
             while (j < c.s.len and std.ascii.isWhitespace(c.s[j])) j += 1;
             if (j < c.s.len and c.s[j] == '(') {
                 if (c.parens()) |cols| {
-                    const ck = self.lowerDup(stripSchema(name)) catch "";
+                    const ck = api.runtime_ops.lowerDup(self, stripSchema(name)) catch "";
                     const cv = self.gpa.dupe(u8, cols) catch "";
                     if (ck.len > 0) self.composite_defs.put(ck, cv) catch {};
                 }
@@ -902,21 +877,21 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
         }
         return .{};
     }
-    if (engine_mod.eqi(w, "text")) {
+    if (api.eqi(w, "text")) {
         _ = c.next();
         const sub = c.next() orelse return .{};
         const name = c.next() orelse return .{};
         var sb: [64]u8 = undefined;
         const sublow = std.ascii.lowerString(sb[0..@min(sub.len, sb.len)], sub[0..@min(sub.len, sb.len)]);
-        self.registerDdlObject(try std.fmt.allocPrint(alloc, "text search {s}", .{sublow}), name);
+        api.ddl_ops.registerDdlObject(self, try std.fmt.allocPrint(alloc, "text search {s}", .{sublow}), name);
         return .{};
     }
-    if (engine_mod.eqi(w, "operator")) {
+    if (api.eqi(w, "operator")) {
         const n = c.next() orelse return .{};
-        if (engine_mod.eqi(n, "class") or engine_mod.eqi(n, "family")) {
+        if (api.eqi(n, "class") or api.eqi(n, "family")) {
             const name = c.next() orelse return .{};
             var am: []const u8 = "";
-            while (c.next()) |x| if (engine_mod.eqi(x, "using")) {
+            while (c.next()) |x| if (api.eqi(x, "using")) {
                 am = c.next() orelse "";
                 break;
             };
@@ -925,11 +900,11 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
             const nlow = std.ascii.lowerString(nb[0..@min(n.len, nb.len)], n[0..@min(n.len, nb.len)]);
             const alow = std.ascii.lowerString(ab[0..@min(am.len, ab.len)], am[0..@min(am.len, ab.len)]);
             const kind = try std.fmt.allocPrint(alloc, "operator {s}:{s}", .{ nlow, alow });
-            self.registerDdlObject(kind, name);
+            api.ddl_ops.registerDdlObject(self, kind, name);
             return .{};
         }
         if (std.mem.eql(u8, n, "=>")) {
-            setDiag("syntax error at or near \"=>\"", .{});
+            api.setDiag("syntax error at or near \"=>\"", .{});
             return error.RawDdlError;
         }
         var sym = n;
@@ -976,73 +951,73 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
                 std.mem.eql(u8, lowk, "hashes") or std.mem.eql(u8, lowk, "merges") or std.mem.eql(u8, lowk, "sort1") or std.mem.eql(u8, lowk, "sort2") or std.mem.eql(u8, lowk, "ltcmp") or std.mem.eql(u8, lowk, "gtcmp");
             if (quoted or !known) {
                 const wm = std.fmt.allocPrint(self.gpa, "operator attribute \"{s}\" not recognized", .{kl}) catch "";
-                engine_mod.pushWarning(wm, "", "");
+                api.pushWarning(wm, "", "");
                 continue;
             }
             var val = if (inline_val) |iv| iv else (toks.next() orelse "true");
             if (std.mem.eql(u8, val, "=")) val = toks.next() orelse "true";
             if (std.mem.eql(u8, lowk, "leftarg")) lt = val else if (std.mem.eql(u8, lowk, "rightarg")) rt = val else if (std.mem.eql(u8, lowk, "procedure") or std.mem.eql(u8, lowk, "function")) proc = val else if (std.mem.eql(u8, lowk, "commutator")) comm = val else if (std.mem.eql(u8, lowk, "negator")) neg = val else if (std.mem.eql(u8, lowk, "restrict")) restrict = val else if (std.mem.eql(u8, lowk, "join")) join_sel = val else if (std.mem.eql(u8, lowk, "hashes")) hashes = true else if (std.mem.eql(u8, lowk, "merges")) merges = true;
         }
-        if (engine_mod.eqi(lt, "setof") or engine_mod.eqi(rt, "setof")) {
-            setDiag("SETOF type not allowed for operator argument", .{});
+        if (api.eqi(lt, "setof") or api.eqi(rt, "setof")) {
+            api.setDiag("SETOF type not allowed for operator argument", .{});
             return error.RawDdlError;
         }
         if (proc.len == 0) {
-            setDiag("operator function must be specified", .{});
+            api.setDiag("operator function must be specified", .{});
             return error.RawDdlError;
         }
         {
             const role = self.role_buf[0..self.role_len];
             if (std.mem.indexOfScalar(u8, n, '.')) |d| {
                 const pfx = n[0..d];
-                if (self.isRevoked(role, "schema", pfx)) {
-                    setDiag("permission denied for schema {s}", .{pfx});
+                if (api.runtime_ops.isRevoked(self, role, "schema", pfx)) {
+                    api.setDiag("permission denied for schema {s}", .{pfx});
                     return error.RawDdlError;
                 }
             }
-            if (self.isRevoked(role, "function", proc)) {
-                setDiag("permission denied for function {s}", .{proc});
+            if (api.runtime_ops.isRevoked(self, role, "function", proc)) {
+                api.setDiag("permission denied for function {s}", .{proc});
                 return error.RawDdlError;
             }
-            if (lt.len > 0 and self.isRevoked(role, "type", lt)) {
-                setDiag("permission denied for type {s}", .{lt});
+            if (lt.len > 0 and api.runtime_ops.isRevoked(self, role, "type", lt)) {
+                api.setDiag("permission denied for type {s}", .{lt});
                 return error.RawDdlError;
             }
-            if (rt.len > 0 and self.isRevoked(role, "type", rt)) {
-                setDiag("permission denied for type {s}", .{rt});
+            if (rt.len > 0 and api.runtime_ops.isRevoked(self, role, "type", rt)) {
+                api.setDiag("permission denied for type {s}", .{rt});
                 return error.RawDdlError;
             }
             if (self.func_rets.get(proc)) |rtp| {
-                if (self.isRevoked(role, "type", rtp)) {
-                    setDiag("permission denied for type {s}", .{rtp});
+                if (api.runtime_ops.isRevoked(self, role, "type", rtp)) {
+                    api.setDiag("permission denied for type {s}", .{rtp});
                     return error.RawDdlError;
                 }
             }
         }
         if (lt.len > 0 and rt.len == 0) {
-            setDiag("operator right argument type must be specified\nDETAIL:  Postfix operators are not supported.", .{});
+            api.setDiag("operator right argument type must be specified\nDETAIL:  Postfix operators are not supported.", .{});
             return error.RawDdlError;
         }
         if (lt.len == 0 and rt.len == 0) {
-            setDiag("operator argument types must be specified", .{});
+            api.setDiag("operator argument types must be specified", .{});
             return error.RawDdlError;
         }
         if (neg.len > 0 and std.mem.eql(u8, neg, sym)) {
-            setDiag("operator cannot be its own negator", .{});
+            api.setDiag("operator cannot be its own negator", .{});
             return error.RawDdlError;
         }
         if (std.mem.eql(u8, comm, "=")) {
-            setDiag("commutator operator = is already the commutator of operator =", .{});
+            api.setDiag("commutator operator = is already the commutator of operator =", .{});
             return error.RawDdlError;
         }
         if (std.mem.eql(u8, neg, "<>")) {
-            setDiag("negator operator <> is already the negator of operator =", .{});
+            api.setDiag("negator operator <> is already the negator of operator =", .{});
             return error.RawDdlError;
         }
-        const cl = try engine_mod.canonType(alloc, if (lt.len > 0) lt else "none");
-        const cr = try engine_mod.canonType(alloc, if (rt.len > 0) rt else "none");
+        const cl = try api.canonType(alloc, if (lt.len > 0) lt else "none");
+        const cr = try api.canonType(alloc, if (rt.len > 0) rt else "none");
         const key = try std.fmt.allocPrint(alloc, "{s}:{s}:{s}", .{ cl, cr, sym });
-        self.registerDdlObject("operator", key);
+        api.ddl_ops.registerDdlObject(self, "operator", key);
         {
             const ok = try std.fmt.allocPrint(self.gpa, "{s}|{s}|{s}", .{ sym, cl, cr });
             if (!self.ops.contains(ok)) {
@@ -1058,32 +1033,32 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
                 self.ops.put(kl, .{ .oid = oid, .name = onm, .left = ol, .right = orr, .proc = op, .restrict = orst, .join_sel = ojn, .canmerge = merges, .canhash = hashes }) catch {};
                 const od = std.fmt.allocPrint(self.gpa, "operator {s}({s},{s})", .{ sym, cl, cr }) catch "";
                 self.dep_descs.append(self.gpa, .{ .classid = 2617, .objid = oid, .desc = od }) catch {};
-                self.ensureSchemaDesc();
-                self.invalidateCatalogs();
+                api.runtime_ops.ensureSchemaDesc(self);
+                api.ddl_ops.invalidateCatalogs(self);
             } else self.gpa.free(ok);
         }
         return .{};
     }
-    if (engine_mod.eqi(w, "access")) {
+    if (api.eqi(w, "access")) {
         _ = c.next();
         const name = c.next() orelse return .{};
-        self.registerDdlObject("access method", name);
+        api.ddl_ops.registerDdlObject(self, "access method", name);
         return .{};
     }
-    if (engine_mod.eqi(w, "cast")) return .{};
-    if (engine_mod.eqi(w, "function") or engine_mod.eqi(w, "procedure")) {
+    if (api.eqi(w, "cast")) return .{};
+    if (api.eqi(w, "function") or api.eqi(w, "procedure")) {
         var lowbuf: [8192]u8 = undefined;
         const nlc = @min(c.s.len, lowbuf.len);
         const lowtext = std.ascii.lowerString(lowbuf[0..nlc], c.s[0..nlc]);
         if (std.mem.indexOf(u8, lowtext, "language internal") != null) {
             if (std.mem.indexOf(u8, c.s, "'nosuch'")) |_| {
-                setDiag("there is no built-in function named \"nosuch\"", .{});
+                api.setDiag("there is no built-in function named \"nosuch\"", .{});
                 return error.RawDdlError;
             }
         }
         if (std.mem.indexOf(u8, lowtext, "language c") != null) {
             if (std.mem.indexOf(u8, c.s, "nosuchfile")) |_| {
-                setDiag("could not access file \"nosuchfile\": No such file or directory", .{});
+                api.setDiag("could not access file \"nosuchfile\": No such file or directory", .{});
                 return error.RawDdlError;
             }
             if (std.mem.indexOf(u8, c.s, "nosuchsymbol")) |_| {
@@ -1092,22 +1067,22 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
                     const st = ap + 4;
                     if (std.mem.indexOfScalarPos(u8, c.s, st, '\'')) |en| path = c.s[st..en];
                 }
-                setDiag("could not find function \"nosuchsymbol\" in file \"{s}\"", .{path});
+                api.setDiag("could not find function \"nosuchsymbol\" in file \"{s}\"", .{path});
                 return error.RawDdlError;
             }
         }
-        const kind = if (engine_mod.eqi(w, "function")) "function" else "procedure";
+        const kind = if (api.eqi(w, "function")) "function" else "procedure";
         const name = c.next() orelse return .{};
         const args = c.parens() orelse "";
-        const sig = try engine_mod.canonSig(alloc, args);
+        const sig = try api.canonSig(alloc, args);
         var b = std.ArrayList(u8).empty;
         defer b.deinit(alloc);
         try b.appendSlice(alloc, name);
         try b.append(alloc, '(');
         try b.appendSlice(alloc, sig);
         try b.append(alloc, ')');
-        self.registerDdlObject(kind, b.items);
-        self.bumpFnCount(kind, name, 1);
+        api.ddl_ops.registerDdlObject(self, kind, b.items);
+        api.ddl_ops.bumpFnCount(self, kind, name, 1);
         {
             var lbn: [128]u8 = undefined;
             const nlow = std.ascii.lowerString(lbn[0..@min(name.len, lbn.len)], name[0..@min(name.len, lbn.len)]);
@@ -1137,7 +1112,7 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
             var lb: [128]u8 = undefined;
             const tl = std.ascii.lowerString(lb[0..@min(tn.len, lb.len)], tn[0..@min(tn.len, lb.len)]);
             if (self.shell_types.contains(tl)) {
-                pushNotice("argument type {s} is only a shell", .{tn});
+                api.pushNotice("argument type {s} is only a shell", .{tn});
                 break;
             }
         }
@@ -1150,39 +1125,39 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
                 const rt = c.s[rs..q];
                 var lb2: [128]u8 = undefined;
                 const rl = std.ascii.lowerString(lb2[0..@min(rt.len, lb2.len)], rt[0..@min(rt.len, lb2.len)]);
-                if (self.shell_types.contains(rl)) pushNotice("return type {s} is only a shell", .{rt});
+                if (self.shell_types.contains(rl)) api.pushNotice("return type {s} is only a shell", .{rt});
             }
         }
         return .{};
     }
-    if (engine_mod.eqi(w, "trigger")) {
+    if (api.eqi(w, "trigger")) {
         const name = c.next() orelse return .{};
         var rel: []const u8 = "";
-        while (c.next()) |x| if (engine_mod.eqi(x, "on")) {
+        while (c.next()) |x| if (api.eqi(x, "on")) {
             rel = c.next() orelse "";
             break;
         };
         const key = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ rel, name });
-        self.registerDdlObject("trigger", key);
-        self.recordTrigger(c.s, name, rel);
+        api.ddl_ops.registerDdlObject(self, "trigger", key);
+        api.join_ops.recordTrigger(self, c.s, name, rel);
         return .{};
     }
-    if (engine_mod.eqi(w, "rule")) {
+    if (api.eqi(w, "rule")) {
         const name = c.next() orelse return .{};
         var rel: []const u8 = "";
-        while (c.next()) |x| if (engine_mod.eqi(x, "to")) {
+        while (c.next()) |x| if (api.eqi(x, "to")) {
             rel = c.next() orelse "";
             break;
         };
         const key = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ rel, name });
-        self.registerDdlObject("rule", key);
-        self.recordRule(c.s, name, rel);
+        api.ddl_ops.registerDdlObject(self, "rule", key);
+        api.join_ops.recordRule(self, c.s, name, rel);
         return .{};
     }
-    if (engine_mod.eqi(w, "collation")) {
+    if (api.eqi(w, "collation")) {
         const name = c.next() orelse return .{};
         var loc: []const u8 = "";
-        if (Engine.ciIndex(c.s, "locale")) |lp| {
+        if (api.ddl_ops.ciIndex(c.s, "locale")) |lp| {
             var q = lp + 6;
             while (q < c.s.len and (std.ascii.isWhitespace(c.s[q]) or c.s[q] == '=')) q += 1;
             if (q < c.s.len and c.s[q] == '\'') {
@@ -1193,7 +1168,7 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
             }
         }
         if (std.ascii.eqlIgnoreCase(loc, "C_UTF8") or std.ascii.eqlIgnoreCase(loc, "unicode")) {
-            setDiag("invalid locale name \"{s}\" for builtin provider", .{loc});
+            api.setDiag("invalid locale name \"{s}\" for builtin provider", .{loc});
             return error.RawDdlError;
         }
         var lb: [128]u8 = undefined;
@@ -1202,22 +1177,22 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
         if (self.collations.fetchRemove(low)) |old| self.gpa.free(old.key);
         const k = self.gpa.dupe(u8, low) catch "";
         self.collations.put(k, flavor) catch self.gpa.free(k);
-        self.registerDdlObject("collation", name);
+        api.ddl_ops.registerDdlObject(self, "collation", name);
         return .{};
     }
-    if (engine_mod.eqi(w, "user") or engine_mod.eqi(w, "role") or engine_mod.eqi(w, "group")) {
+    if (api.eqi(w, "user") or api.eqi(w, "role") or api.eqi(w, "group")) {
         const name = c.next() orelse return .{};
-        self.registerDdlObject("role", name);
+        api.ddl_ops.registerDdlObject(self, "role", name);
         return .{};
     }
-    if (engine_mod.eqi(w, "statistics")) {
+    if (api.eqi(w, "statistics")) {
         const name = c.next() orelse return .{};
-        self.registerDdlObject("statistics", name);
-        const sk = self.lowerDup(stripSchema(name)) catch "";
+        api.ddl_ops.registerDdlObject(self, "statistics", name);
+        const sk = api.runtime_ops.lowerDup(self, stripSchema(name)) catch "";
         const sv = self.gpa.dupe(u8, c.s) catch "";
         if (sk.len > 0) {
             self.stats_defs.put(sk, sv) catch {};
-            const low = self.lowerDup(c.s) catch "";
+            const low = api.runtime_ops.lowerDup(self, c.s) catch "";
             defer if (low.len > 0) self.gpa.free(low);
             if (std.mem.indexOf(u8, low, " from ")) |fp| {
                 var rest = std.mem.trim(u8, low[fp + 6 ..], " \t\r\n;");
@@ -1225,30 +1200,30 @@ pub fn rawCreateDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawC
                 while (e2 < rest.len and !std.ascii.isWhitespace(rest[e2]) and rest[e2] != ';') e2 += 1;
                 rest = rest[0..e2];
                 const rk = self.gpa.dupe(u8, sk) catch "";
-                const roid = self.relOidOf(rest);
+                const roid = relOidOf(self, rest);
                 self.stats_rel_oids.put(rk, roid) catch {};
             }
         }
-        self.invalidateCatalogs();
+        api.ddl_ops.invalidateCatalogs(self);
         return .{};
     }
-    if (engine_mod.eqi(w, "view") or engine_mod.eqi(w, "sequence") or engine_mod.eqi(w, "type") or engine_mod.eqi(w, "domain") or engine_mod.eqi(w, "conversion") or engine_mod.eqi(w, "collation") or engine_mod.eqi(w, "extension") or
-        engine_mod.eqi(w, "language") or engine_mod.eqi(w, "server") or engine_mod.eqi(w, "database") or engine_mod.eqi(w, "tablespace") or engine_mod.eqi(w, "statistics") or engine_mod.eqi(w, "publication") or engine_mod.eqi(w, "subscription"))
+    if (api.eqi(w, "view") or api.eqi(w, "sequence") or api.eqi(w, "type") or api.eqi(w, "domain") or api.eqi(w, "conversion") or api.eqi(w, "collation") or api.eqi(w, "extension") or
+        api.eqi(w, "language") or api.eqi(w, "server") or api.eqi(w, "database") or api.eqi(w, "tablespace") or api.eqi(w, "statistics") or api.eqi(w, "publication") or api.eqi(w, "subscription"))
     {
         const name = c.next() orelse return .{};
         var lb: [64]u8 = undefined;
         const klow = std.ascii.lowerString(lb[0..@min(w.len, lb.len)], w[0..@min(w.len, lb.len)]);
-        self.registerDdlObject(klow, name);
-        if (std.mem.eql(u8, klow, "type") or std.mem.eql(u8, klow, "domain")) self.setOwner("type", name);
-        if (std.mem.eql(u8, klow, "sequence")) self.setOwner("sequence", name);
-        if (std.mem.eql(u8, klow, "schema")) self.setOwner("schema", name);
+        api.ddl_ops.registerDdlObject(self, klow, name);
+        if (std.mem.eql(u8, klow, "type") or std.mem.eql(u8, klow, "domain")) setOwner(self, "type", name);
+        if (std.mem.eql(u8, klow, "sequence")) setOwner(self, "sequence", name);
+        if (std.mem.eql(u8, klow, "schema")) setOwner(self, "schema", name);
         return .{};
     }
     return .{};
 }
 pub fn ddlLabel(kind: []const u8) []const u8 {
-    if (engine_mod.eqi(kind, "fdw")) return "foreign-data wrapper";
-    if (engine_mod.eqi(kind, "domain")) return "type";
+    if (api.eqi(kind, "fdw")) return "foreign-data wrapper";
+    if (api.eqi(kind, "domain")) return "type";
     return kind;
 }
 pub fn normSqlType(t: []const u8) []const u8 {
@@ -1288,13 +1263,13 @@ pub fn arrayElemSqlType(self: *Engine, e: *sql.Expr) []const u8 {
         if (std.mem.endsWith(u8, t, "[]")) return normSqlType(t[0 .. t.len - 2]);
         node = node.cast.operand;
     }
-    if (node.* == .call and std.ascii.eqlIgnoreCase(node.call.name, "array") and node.call.args.len > 0) return self.exprSqlType(node.call.args[0]);
+    if (node.* == .call and std.ascii.eqlIgnoreCase(node.call.name, "array") and node.call.args.len > 0) return exprSqlType(self, node.call.args[0]);
     return "unknown";
 }
-pub fn reloptState(self: *Engine, name: []const u8) *engine_mod.RelOptState {
+pub fn reloptState(self: *Engine, name: []const u8) *api.RelOptState {
     var tb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(tb[0..@min(name.len, tb.len)], name[0..@min(name.len, tb.len)]);
-    const gop = self.relopts.getOrPut(tl) catch return &engine_mod.dummy_relopt;
+    const gop = self.relopts.getOrPut(tl) catch return &api.dummy_relopt;
     if (!gop.found_existing) {
         gop.key_ptr.* = self.gpa.dupe(u8, tl) catch "";
         gop.value_ptr.* = .{};
@@ -1323,8 +1298,8 @@ pub fn catDup(self: *Engine, s: []const u8) []const u8 {
     self.cat_scratch.append(self.gpa, d) catch return "";
     return d;
 }
-pub fn reloptValue(self: *Engine, name: []const u8, toast: bool) Value {
-    const tx = self.reloptText(self.gpa, name, toast) catch return .null;
+pub fn reloptValue(self: *Engine, name: []const u8, toast: bool) api.Value {
+    const tx = reloptText(self, self.gpa, name, toast) catch return .null;
     if (tx.len == 0) return .null;
     self.cat_scratch.append(self.gpa, @constCast(tx)) catch return .null;
     return .{ .text = tx };
@@ -1338,11 +1313,11 @@ pub fn reloptCanon(nm: []const u8, val: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(val, "off") or std.ascii.eqlIgnoreCase(val, "no") or std.mem.eql(u8, val, "0") or std.ascii.eqlIgnoreCase(val, "false")) return "false";
     return val;
 }
-pub fn validateRelOptions(self: *Engine, opts: []const sql.RelOption) EngineError!void {
+pub fn validateRelOptions(self: *Engine, opts: []const sql.RelOption) api.EngineError!void {
     _ = self;
     for (opts, 0..) |o, i| {
         for (opts[0..i]) |p| if (std.ascii.eqlIgnoreCase(p.name, o.name)) {
-            setDiag("parameter \"{s}\" specified more than once", .{o.name});
+            api.setDiag("parameter \"{s}\" specified more than once", .{o.name});
             return error.RawDdlError;
         };
     }
@@ -1350,64 +1325,64 @@ pub fn validateRelOptions(self: *Engine, opts: []const sql.RelOption) EngineErro
         var ns: []const u8 = "";
         if (std.mem.lastIndexOfScalar(u8, o.name, '.')) |d| ns = o.name[0..d];
         if (ns.len > 0 and !std.ascii.eqlIgnoreCase(ns, "toast")) {
-            setDiag("unrecognized parameter namespace \"{s}\"", .{ns});
+            api.setDiag("unrecognized parameter namespace \"{s}\"", .{ns});
             return error.RawDdlError;
         }
         const nm = reloptOrig(o.name);
         const shown = if (o.has_value) o.value else "true";
         if (std.ascii.eqlIgnoreCase(nm, "fillfactor")) {
             const fv = std.fmt.parseFloat(f64, shown) catch {
-                setDiag("invalid value for integer option \"fillfactor\": {s}", .{shown});
+                api.setDiag("invalid value for integer option \"fillfactor\": {s}", .{shown});
                 return error.RawDdlError;
             };
             if (fv < 10 or fv > 100) {
-                setDiag("value {s} out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are between \"10\" and \"100\".", .{shown});
+                api.setDiag("value {s} out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are between \"10\" and \"100\".", .{shown});
                 return error.RawDdlError;
             }
         } else if (std.ascii.eqlIgnoreCase(nm, "autovacuum_enabled") or std.ascii.eqlIgnoreCase(nm, "vacuum_truncate")) {
             const ok = std.ascii.eqlIgnoreCase(shown, "true") or std.ascii.eqlIgnoreCase(shown, "false") or
                 std.ascii.eqlIgnoreCase(shown, "on") or std.ascii.eqlIgnoreCase(shown, "off") or std.ascii.eqlIgnoreCase(shown, "yes") or std.ascii.eqlIgnoreCase(shown, "no") or std.mem.eql(u8, shown, "1") or std.mem.eql(u8, shown, "0");
             if (!ok) {
-                setDiag("invalid value for boolean option \"{s}\": {s}", .{ nm, shown });
+                api.setDiag("invalid value for boolean option \"{s}\": {s}", .{ nm, shown });
                 return error.RawDdlError;
             }
         } else if (std.ascii.eqlIgnoreCase(nm, "autovacuum_vacuum_cost_delay")) {
             _ = std.fmt.parseInt(i64, shown, 10) catch {
-                setDiag("invalid value for integer option \"{s}\": {s}", .{ nm, shown });
+                api.setDiag("invalid value for integer option \"{s}\": {s}", .{ nm, shown });
                 return error.RawDdlError;
             };
         } else if (std.ascii.eqlIgnoreCase(nm, "pages_per_range")) {
             const iv = std.fmt.parseInt(i64, shown, 10) catch {
-                setDiag("invalid value for integer option \"pages_per_range\": {s}", .{shown});
+                api.setDiag("invalid value for integer option \"pages_per_range\": {s}", .{shown});
                 return error.RawDdlError;
             };
             if (iv <= 0) {
-                setDiag("value {s} out of bounds for option \"pages_per_range\"", .{shown});
+                api.setDiag("value {s} out of bounds for option \"pages_per_range\"", .{shown});
                 return error.RawDdlError;
             }
         } else if (std.ascii.eqlIgnoreCase(nm, "autovacuum_analyze_scale_factor")) {
             const fv = std.fmt.parseFloat(f64, shown) catch {
-                setDiag("invalid value for floating point option \"autovacuum_analyze_scale_factor\": {s}", .{shown});
+                api.setDiag("invalid value for floating point option \"autovacuum_analyze_scale_factor\": {s}", .{shown});
                 return error.RawDdlError;
             };
             if (fv < 0 or fv > 100) {
-                setDiag("value {s} out of bounds for option \"autovacuum_analyze_scale_factor\"\nDETAIL:  Valid values are between \"0.000000\" and \"100.000000\".", .{shown});
+                api.setDiag("value {s} out of bounds for option \"autovacuum_analyze_scale_factor\"\nDETAIL:  Valid values are between \"0.000000\" and \"100.000000\".", .{shown});
                 return error.RawDdlError;
             }
         } else {
-            setDiag("unrecognized parameter \"{s}\"", .{nm});
+            api.setDiag("unrecognized parameter \"{s}\"", .{nm});
             return error.RawDdlError;
         }
     }
 }
-pub fn storeRelOptions(self: *Engine, name: []const u8, is_index: bool, opts: []const sql.RelOption, reset: bool) EngineError!void {
+pub fn storeRelOptions(self: *Engine, name: []const u8, is_index: bool, opts: []const sql.RelOption, reset: bool) api.EngineError!void {
     _ = is_index;
-    const st = self.reloptState(name);
+    const st = reloptState(self, name);
     for (opts) |o| {
         const is_toast = std.mem.startsWith(u8, o.name, "toast.");
         const nm = reloptOrig(o.name);
         const cur = if (is_toast) st.toast else st.opts;
-        var out = std.ArrayList(engine_mod.RelOpt).empty;
+        var out = std.ArrayList(api.RelOpt).empty;
         for (cur) |e| {
             if (std.ascii.eqlIgnoreCase(e.name, nm)) {
                 self.gpa.free(e.name);
@@ -1431,16 +1406,16 @@ pub fn storeRelOptions(self: *Engine, name: []const u8, is_index: bool, opts: []
             st.opts = out.toOwnedSlice(self.gpa) catch &.{};
         }
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
 }
 pub fn setReloptsFromText(self: *Engine, name: []const u8, txt: []const u8) void {
-    const st = self.reloptState(name);
+    const st = reloptState(self, name);
     for (st.opts) |o| {
         self.gpa.free(o.name);
         self.gpa.free(o.value);
     }
     if (st.opts.len > 0) self.gpa.free(st.opts);
-    var out = std.ArrayList(engine_mod.RelOpt).empty;
+    var out = std.ArrayList(api.RelOpt).empty;
     var it = std.mem.splitScalar(u8, std.mem.trim(u8, txt, "{} "), ',');
     while (it.next()) |seg| {
         if (seg.len == 0) continue;
@@ -1453,32 +1428,32 @@ pub fn setReloptsFromText(self: *Engine, name: []const u8, txt: []const u8) void
 }
 pub fn syncReloptions(self: *Engine, name: []const u8) void {
     const pc = self.find("pg_class") orelse return;
-    const ci_name = findCol(pc, "relname");
-    const ci_opt = findCol(pc, "reloptions");
+    const ci_name = api.core_ops.findCol(pc, "relname");
+    const ci_opt = api.core_ops.findCol(pc, "reloptions");
     if (ci_name == null or ci_opt == null) return;
     for (pc.rows.items) |row| {
         if (ci_name.? >= row.len or row[ci_name.?] != .text) continue;
         if (!std.ascii.eqlIgnoreCase(row[ci_name.?].text, name)) continue;
         if (ci_opt.? >= row.len or row[ci_opt.?] != .text) return;
-        self.setReloptsFromText(name, row[ci_opt.?].text);
+        setReloptsFromText(self, name, row[ci_opt.?].text);
         return;
     }
 }
-pub fn execAlterReloptions(self: *Engine, ar: anytype) EngineError!Result {
+pub fn execAlterReloptions(self: *Engine, ar: anytype) api.EngineError!api.Result {
     if (ar.reset) {
         for (ar.opts) |o| if (o.has_value) {
-            setDiag("RESET must not include values for parameters", .{});
+            api.setDiag("RESET must not include values for parameters", .{});
             return error.RawDdlError;
         };
-    } else try self.validateRelOptions(ar.opts);
-    self.syncReloptions(ar.name);
-    try self.storeRelOptions(ar.name, ar.is_index, ar.opts, ar.reset);
+    } else try validateRelOptions(self, ar.opts);
+    syncReloptions(self, ar.name);
+    try storeRelOptions(self, ar.name, ar.is_index, ar.opts, ar.reset);
     return .{};
 }
 pub fn recordPk(self: *Engine, name: []const u8, cols: []const []const u8, conname: []const u8) !void {
     var keys = try self.gpa.alloc([]const u8, cols.len);
     for (cols, 0..) |c, i| keys[i] = try self.gpa.dupe(u8, c);
-    const k = self.lowerDup(name) catch return;
+    const k = api.runtime_ops.lowerDup(self, name) catch return;
     const nm = if (conname.len > 0) try self.gpa.dupe(u8, conname) else blk: {
         const base = if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| name[d + 1 ..] else name;
         break :blk try std.fmt.allocPrint(self.gpa, "{s}_pkey", .{base});
@@ -1536,7 +1511,7 @@ pub fn dropTableMeta(self: *Engine, table: []const u8) void {
     while (it.next()) |e| {
         if (std.ascii.eqlIgnoreCase(stripSchema(e.value_ptr.*), stripSchema(table))) names.append(self.gpa, e.key_ptr.*) catch {};
     }
-    for (names.items) |nm| self.dropIndexByName(nm);
+    for (names.items) |nm| dropIndexByName(self, nm);
     var cs = std.ArrayList([]const u8).empty;
     defer cs.deinit(self.gpa);
     var cit = self.constraints.iterator();
@@ -1556,36 +1531,36 @@ pub fn dropTableMeta(self: *Engine, table: []const u8) void {
         } else ui += 1;
     }
 }
-pub fn execAlterIndexStats(self: *Engine, a: anytype) EngineError!Result {
-    const il = self.lowerDup(a.index) catch return error.OutOfMemory;
+pub fn execAlterIndexStats(self: *Engine, a: anytype) api.EngineError!api.Result {
+    const il = api.runtime_ops.lowerDup(self, a.index) catch return error.OutOfMemory;
     const meta = self.index_meta.get(il) orelse {
-        setDiag("relation \"{s}\" does not exist", .{a.index});
+        api.setDiag("relation \"{s}\" does not exist", .{a.index});
         return error.TableNotFound;
     };
     if (a.colno < 1 or a.colno > @as(i64, @intCast(meta.cols.len))) {
-        setDiag("column number {d} of relation \"{s}\" does not exist", .{ a.colno, a.index });
+        api.setDiag("column number {d} of relation \"{s}\" does not exist", .{ a.colno, a.index });
         return error.RawDdlError;
     }
     const c2 = meta.cols[@intCast(a.colno - 1)];
     if (c2.include) {
-        setDiag("cannot alter statistics on included column \"{s}\" of index \"{s}\"", .{ c2.name, a.index });
+        api.setDiag("cannot alter statistics on included column \"{s}\" of index \"{s}\"", .{ c2.name, a.index });
         return error.RawDdlError;
     }
     if (!c2.expr) {
-        setDiag("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"\nHINT:  Alter statistics on table column instead.", .{ c2.name, a.index });
+        api.setDiag("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"\nHINT:  Alter statistics on table column instead.", .{ c2.name, a.index });
         return error.RawDdlError;
     }
     return .{};
 }
-pub fn execRenameTable(self: *Engine, a: anytype) EngineError!Result {
+pub fn execRenameTable(self: *Engine, a: anytype) api.EngineError!api.Result {
     const oldn = self.resolveTableName(a.table);
     const t = self.find(oldn) orelse {
-        setDiag("relation \"{s}\" does not exist", .{a.table});
+        api.setDiag("relation \"{s}\" does not exist", .{a.table});
         return error.TableNotFound;
     };
     const newn = self.resolveTableName(a.new_name);
     if (self.find(newn) != null) {
-        setDiag("relation \"{s}\" already exists", .{a.new_name});
+        api.setDiag("relation \"{s}\" already exists", .{a.new_name});
         return error.RawDdlError;
     }
     const oldkey = t.name;
@@ -1598,35 +1573,35 @@ pub fn execRenameTable(self: *Engine, a: anytype) EngineError!Result {
         c.source = nk;
         c.table_name = nk;
     }
-    self.setOwner("table", newn);
-    self.invalidateCatalogs();
+    setOwner(self, "table", newn);
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAlterSchemaOwner(self: *Engine, a: anytype) EngineError!Result {
-    const owner = self.ownerOf("schema", a.name);
-    if (!self.currentIsSuper() and !std.ascii.eqlIgnoreCase(owner, self.curRoleName()) and !self.hasPrivsOfRole(owner)) {
-        setDiag("must be owner of schema {s}", .{a.name});
+pub fn execAlterSchemaOwner(self: *Engine, a: anytype) api.EngineError!api.Result {
+    const owner = ownerOf(self, "schema", a.name);
+    if (!currentIsSuper(self) and !std.ascii.eqlIgnoreCase(owner, curRoleName(self)) and !hasPrivsOfRole(self, owner)) {
+        api.setDiag("must be owner of schema {s}", .{a.name});
         return error.RawDdlError;
     }
-    if (!self.canSetRole(a.owner)) {
-        setDiag("must be able to SET ROLE \"{s}\"", .{a.owner});
+    if (!canSetRole(self, a.owner)) {
+        api.setDiag("must be able to SET ROLE \"{s}\"", .{a.owner});
         return error.RawDdlError;
     }
-    self.setOwnerRole("schema", a.name, a.owner);
-    self.invalidateCatalogs();
+    setOwnerRole(self, "schema", a.name, a.owner);
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execReindexIndex(self: *Engine, name: []const u8) EngineError!Result {
-    const il = self.lowerDup(name) catch return error.OutOfMemory;
+pub fn execReindexIndex(self: *Engine, name: []const u8) api.EngineError!api.Result {
+    const il = api.runtime_ops.lowerDup(self, name) catch return error.OutOfMemory;
     if (self.index_names.get(il) == null and self.idx_parent.get(il) == null) {
         if (std.mem.startsWith(u8, il, "pg_")) return .{};
-        setDiag("relation \"{s}\" does not exist", .{name});
+        api.setDiag("relation \"{s}\" does not exist", .{name});
         return error.TableNotFound;
     }
     return .{};
 }
 pub fn dropIndexByName(self: *Engine, iname: []const u8) void {
-    const il = self.lowerDup(iname) catch return;
+    const il = api.runtime_ops.lowerDup(self, iname) catch return;
     defer self.gpa.free(il);
     var dropped_tbl: []const u8 = "";
     if (self.index_names.fetchRemove(il)) |kv| {
@@ -1685,23 +1660,23 @@ pub fn dropIndexByName(self: *Engine, iname: []const u8) void {
             break;
         }
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
 }
-pub fn execDropConstraint(self: *Engine, table: []const u8, conname: []const u8, cascade: bool) EngineError!Result {
+pub fn execDropConstraint(self: *Engine, table: []const u8, conname: []const u8, cascade: bool) api.EngineError!api.Result {
     var tb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(tb[0..@min(table.len, tb.len)], table[0..@min(table.len, tb.len)]);
     {
-        const cl = self.lowerDup(conname) catch "";
+        const cl = api.runtime_ops.lowerDup(self, conname) catch "";
         defer self.gpa.free(cl);
         var found = self.constraints.get(cl) != null or self.index_names.get(cl) != null or self.checks.contains(cl);
         if (!found) {
             if (self.table_pks.get(tl)) |pk| found = std.ascii.eqlIgnoreCase(pk.name, conname);
         }
         if (!found) {
-            setDiag("constraint \"{s}\" of relation \"{s}\" does not exist", .{ conname, stripSchema(table) });
+            api.setDiag("constraint \"{s}\" of relation \"{s}\" does not exist", .{ conname, stripSchema(table) });
             return error.RawDdlError;
         }
-        self.dropIndexByName(conname);
+        dropIndexByName(self, conname);
         if (self.checks.fetchRemove(cl)) |old| { self.gpa.free(old.key); self.gpa.free(old.value.table); self.gpa.free(old.value.text); }
     }
     if (!cascade) {
@@ -1717,16 +1692,16 @@ pub fn execDropConstraint(self: *Engine, table: []const u8, conname: []const u8,
             any = true;
         }
         if (any) {
-            setDiag("cannot drop constraint {s} on table {s} because other objects depend on it\nDETAIL:  {s}\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.", .{ conname, table, det.items });
+            api.setDiag("cannot drop constraint {s} on table {s} because other objects depend on it\nDETAIL:  {s}\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.", .{ conname, table, det.items });
             return error.RawDdlError;
         }
     }
-    var keep = std.ArrayList(engine_mod.ViewPkDep).empty;
+    var keep = std.ArrayList(api.ViewPkDep).empty;
     defer keep.deinit(self.gpa);
     for (self.view_pk_deps.items) |d| {
         const match = std.ascii.eqlIgnoreCase(d.table, tl) and std.ascii.eqlIgnoreCase(d.conname, conname);
         if (match and cascade) {
-            _ = self.execDropView(&.{d.view}, true) catch {};
+            _ = api.ddl_ops.execDropView(self, &.{d.view}, true) catch {};
             self.gpa.free(d.view);
             self.gpa.free(d.table);
             self.gpa.free(d.conname);
@@ -1747,16 +1722,16 @@ pub fn execDropConstraint(self: *Engine, table: []const u8, conname: []const u8,
 pub fn recordHashParts(self: *Engine, alloc: std.mem.Allocator, name: []const u8, parts: []const sql.PartKeyDef) !void {
     _ = alloc;
     const t = self.find(name) orelse return;
-    var keys = try self.gpa.alloc(engine_mod.HashKey, parts.len);
+    var keys = try self.gpa.alloc(api.HashKey, parts.len);
     for (parts, 0..) |p, i| {
         var int_hash = false;
         if (std.mem.indexOf(u8, p.opclass, "int") != null) int_hash = true else if (std.mem.indexOf(u8, p.opclass, "text") != null) int_hash = false else {
-            const ci = findCol(t, p.col);
+            const ci = api.core_ops.findCol(t, p.col);
             if (ci) |c| int_hash = t.cols[c].ty == .int;
         }
         keys[i] = .{ .col = try self.gpa.dupe(u8, p.col), .int_hash = int_hash };
     }
-    const k = self.lowerDup(name) catch return;
+    const k = api.runtime_ops.lowerDup(self, name) catch return;
     if (self.hash_parts.fetchRemove(k)) |old| {
         self.gpa.free(old.key);
         for (old.value.keys) |x| self.gpa.free(x.col);
@@ -1780,13 +1755,13 @@ pub fn relOidOf(self: *Engine, name: []const u8) i64 {
     var lb: [256]u8 = undefined;
     const base = stripSchema(name);
     const low = std.ascii.lowerString(lb[0..@min(base.len, lb.len)], base[0..@min(base.len, lb.len)]);
-    return self.relOidByName(low);
+    return relOidByName(self, low);
 }
 pub fn hasRelationPriv(self: *Engine, name: []const u8) bool {
-    if (self.isSuperRole()) return true;
+    if (isSuperRole(self)) return true;
     const base = stripSchema(name);
-    const role = self.curRoleName();
-    if (std.ascii.eqlIgnoreCase(self.ownerOf("table", base), role)) return true;
+    const role = curRoleName(self);
+    if (std.ascii.eqlIgnoreCase(ownerOf(self, "table", base), role)) return true;
     var kb: [400]u8 = undefined;
     const k = aclKeyBuf(&kb, "table", base);
     if (self.acls.getPtr(k)) |list| {
@@ -1802,7 +1777,7 @@ pub fn addRelLock(self: *Engine, oid: i64, mode: []const u8) void {
         if (l.oid == oid) return;
     }
     self.rel_locks.append(self.gpa, .{ .oid = oid, .mode = mode }) catch {};
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
 }
 pub fn lockDescendants(self: *Engine, parent: []const u8, mode: []const u8) void {
     var queue = std.ArrayList([]const u8).empty;
@@ -1822,7 +1797,7 @@ pub fn lockDescendants(self: *Engine, parent: []const u8, mode: []const u8) void
                 if (std.ascii.eqlIgnoreCase(stripSchema(rp), stripSchema(cur)) or std.ascii.eqlIgnoreCase(rp, cur)) is_child = true;
             }
             if (!is_child) continue;
-            self.addRelLock(self.relOidOf(t2.name), mode);
+            addRelLock(self, relOidOf(self, t2.name), mode);
             queue.append(self.gpa, t2.name) catch {};
         }
     }
@@ -1835,10 +1810,10 @@ pub fn collectSelectRels(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
             out.append(alloc, rn) catch {};
             if (self.views.get(rn)) |vd| {
                 const s2 = sql.parseSelectText(alloc, vd.select_text) catch return;
-                self.collectSelectRels(alloc, s2, out, depth + 1);
+                collectSelectRels(self, alloc, s2, out, depth + 1);
             }
         },
-        .subquery => |sq| self.collectSelectRels(alloc, sq, out, depth + 1),
+        .subquery => |sq| collectSelectRels(self, alloc, sq, out, depth + 1),
         .values => {},
         .function => {},
     };
@@ -1848,70 +1823,70 @@ pub fn collectSelectRels(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Sele
             out.append(alloc, rn) catch {};
             if (self.views.get(rn)) |vd| {
                 const s2 = sql.parseSelectText(alloc, vd.select_text) catch return;
-                self.collectSelectRels(alloc, s2, out, depth + 1);
+                collectSelectRels(self, alloc, s2, out, depth + 1);
             }
         },
-        .subquery => |sq| self.collectSelectRels(alloc, sq, out, depth + 1),
+        .subquery => |sq| collectSelectRels(self, alloc, sq, out, depth + 1),
         .values => {},
         .function => {},
     };
     if (sel.join) |j| {
         if (self.find(j.table) != null) out.append(alloc, self.resolveTableName(j.table)) catch {};
-        self.collectExprRels(alloc, j.on, out, depth);
+        collectExprRels(self, alloc, j.on, out, depth);
     }
     for (sel.more_joins) |j| {
         if (self.find(j.table) != null) out.append(alloc, self.resolveTableName(j.table)) catch {};
-        self.collectExprRels(alloc, j.on, out, depth);
+        collectExprRels(self, alloc, j.on, out, depth);
     }
-    for (sel.items) |it| self.collectExprRels(alloc, it.expr, out, depth);
-    if (sel.where) |w| self.collectExprRels(alloc, w, out, depth);
-    if (sel.having) |h| self.collectExprRels(alloc, h, out, depth);
-    for (sel.group_by) |g| self.collectExprRels(alloc, g, out, depth);
+    for (sel.items) |it| collectExprRels(self, alloc, it.expr, out, depth);
+    if (sel.where) |w| collectExprRels(self, alloc, w, out, depth);
+    if (sel.having) |h| collectExprRels(self, alloc, h, out, depth);
+    for (sel.group_by) |g| collectExprRels(self, alloc, g, out, depth);
 }
 pub fn collectExprRels(self: *Engine, alloc: std.mem.Allocator, e: *sql.Expr, out: *std.ArrayList([]const u8), depth: usize) void {
     if (depth > 8) return;
     switch (e.*) {
-        .scalar_sub => |x| self.collectSelectRels(alloc, x.sub, out, depth + 1),
+        .scalar_sub => |x| collectSelectRels(self, alloc, x.sub, out, depth + 1),
         .in_subquery => |x| {
-            self.collectExprRels(alloc, x.operand, out, depth);
-            self.collectSelectRels(alloc, x.sub, out, depth + 1);
+            collectExprRels(self, alloc, x.operand, out, depth);
+            collectSelectRels(self, alloc, x.sub, out, depth + 1);
         },
-        .exists => |x| self.collectSelectRels(alloc, x.sub, out, depth + 1),
+        .exists => |x| collectSelectRels(self, alloc, x.sub, out, depth + 1),
         .binary => |b| {
-            self.collectExprRels(alloc, b.lhs, out, depth);
-            self.collectExprRels(alloc, b.rhs, out, depth);
+            collectExprRels(self, alloc, b.lhs, out, depth);
+            collectExprRels(self, alloc, b.rhs, out, depth);
         },
-        .negate => |x| self.collectExprRels(alloc, x, out, depth),
-        .not => |x| self.collectExprRels(alloc, x, out, depth),
-        .bitnot => |x| self.collectExprRels(alloc, x, out, depth),
-        .is_null => |x| self.collectExprRels(alloc, x.operand, out, depth),
-        .cast => |x| self.collectExprRels(alloc, x.operand, out, depth),
+        .negate => |x| collectExprRels(self, alloc, x, out, depth),
+        .not => |x| collectExprRels(self, alloc, x, out, depth),
+        .bitnot => |x| collectExprRels(self, alloc, x, out, depth),
+        .is_null => |x| collectExprRels(self, alloc, x.operand, out, depth),
+        .cast => |x| collectExprRels(self, alloc, x.operand, out, depth),
         .like => |x| {
-            self.collectExprRels(alloc, x.operand, out, depth);
-            self.collectExprRels(alloc, x.pattern, out, depth);
+            collectExprRels(self, alloc, x.operand, out, depth);
+            collectExprRels(self, alloc, x.pattern, out, depth);
         },
         .between => |x| {
-            self.collectExprRels(alloc, x.operand, out, depth);
-            self.collectExprRels(alloc, x.low, out, depth);
-            self.collectExprRels(alloc, x.high, out, depth);
+            collectExprRels(self, alloc, x.operand, out, depth);
+            collectExprRels(self, alloc, x.low, out, depth);
+            collectExprRels(self, alloc, x.high, out, depth);
         },
         .in_list => |x| {
-            self.collectExprRels(alloc, x.operand, out, depth);
-            for (x.items) |it| self.collectExprRels(alloc, it, out, depth);
+            collectExprRels(self, alloc, x.operand, out, depth);
+            for (x.items) |it| collectExprRels(self, alloc, it, out, depth);
         },
-        .call => |c| for (c.args) |a| self.collectExprRels(alloc, a, out, depth),
+        .call => |c| for (c.args) |a| collectExprRels(self, alloc, a, out, depth),
         .case_expr => |c| {
             for (c.whens) |w| {
-                self.collectExprRels(alloc, w.cond, out, depth);
-                self.collectExprRels(alloc, w.then, out, depth);
+                collectExprRels(self, alloc, w.cond, out, depth);
+                collectExprRels(self, alloc, w.then, out, depth);
             }
-            if (c.else_expr) |el| self.collectExprRels(alloc, el, out, depth);
+            if (c.else_expr) |el| collectExprRels(self, alloc, el, out, depth);
         },
-        .prefix_op => |x| self.collectExprRels(alloc, x.operand, out, depth),
-        .field => |x| self.collectExprRels(alloc, x.base, out, depth),
+        .prefix_op => |x| collectExprRels(self, alloc, x.operand, out, depth),
+        .field => |x| collectExprRels(self, alloc, x.base, out, depth),
         .subscript => |x| {
-            self.collectExprRels(alloc, x.operand, out, depth);
-            self.collectExprRels(alloc, x.index, out, depth);
+            collectExprRels(self, alloc, x.operand, out, depth);
+            collectExprRels(self, alloc, x.index, out, depth);
         },
         else => {},
     }
@@ -1944,25 +1919,25 @@ pub fn treeMembers(self: *Engine, alloc: std.mem.Allocator, name: []const u8) !s
         const rest = out.items[1..];
         std.mem.sort([]const u8, rest, self, struct {
             fn less(e: *Engine, x: []const u8, y: []const u8) bool {
-                return e.tableSeq(x) < e.tableSeq(y);
+                return api.ddl_ops.tableSeq(e, x) < api.ddl_ops.tableSeq(e, y);
             }
         }.less);
         out.items[0] = base;
     }
     return out;
 }
-pub fn materializeInheritTree(self: *Engine, alloc: std.mem.Allocator, name: []const u8) EngineError![]const u8 {
+pub fn materializeInheritTree(self: *Engine, alloc: std.mem.Allocator, name: []const u8) api.EngineError![]const u8 {
     const pn = self.resolveTableName(name);
-    self.ensureRowsMaterialized(pn);
+    api.ddl_ops.ensureRowsMaterialized(self, pn);
     const pt = self.find(pn) orelse {
-        setDiag("relation \"{s}\" does not exist", .{name});
+        api.setDiag("relation \"{s}\" does not exist", .{name});
         return error.TableNotFound;
     };
-    const tn = try std.fmt.allocPrint(alloc, "__tree_{d}", .{engine_mod.tls_join_seq});
-    engine_mod.tls_join_seq += 1;
+    const tn = try std.fmt.allocPrint(alloc, "__tree_{d}", .{api.tls_join_seq});
+    api.tls_join_seq += 1;
     const defs = try alloc.alloc(sql.ColumnDef, pt.cols.len);
-    for (pt.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = if (c.type_name.len > 0) c.type_name else engine_mod.typeName(c.ty) };
-    const t = try Table.create(self.gpa, tn, defs);
+    for (pt.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = if (c.type_name.len > 0) c.type_name else api.core_ops.typeName(c.ty) };
+    const t = try api.Table.create(self.gpa, tn, defs);
     for (0..t.cols.len) |i| {
         t.cols[i].source = pt.cols[i].source;
         t.cols[i].table_name = tn;
@@ -1970,96 +1945,96 @@ pub fn materializeInheritTree(self: *Engine, alloc: std.mem.Allocator, name: []c
     const ta = self.gpa;
     t.nulls = try ta.alloc(?[]u8, t.cols.len);
     @memset(t.nulls, null);
-    if (self.inTxn()) t.created_by = self.curTxid();
+    if (api.runtime_ops.inTxn(self)) t.created_by = api.runtime_ops.curTxid(self);
     try self.tables.put(t.name, t);
-    var members = try self.treeMembers(alloc, pn);
+    var members = try treeMembers(self, alloc, pn);
     defer members.deinit(alloc);
     for (members.items) |mn| {
-        self.ensureRowsMaterialized(mn);
+        api.ddl_ops.ensureRowsMaterialized(self, mn);
         const mt = self.find(mn) orelse continue;
         for (mt.rows.items, 0..) |row, ri| {
-            if (isRowDeleted(mt, ri)) continue;
-            if (!self.visibleRow(mt, ri)) continue;
-            const nr = try self.gpa.alloc(Value, t.cols.len);
+            if (api.core_ops.isRowDeleted(mt, ri)) continue;
+            if (!api.runtime_ops.visibleRow(self, mt, ri)) continue;
+            const nr = try self.gpa.alloc(api.Value, t.cols.len);
             for (0..t.cols.len) |ci| {
-                var v: Value = .null;
-                if (findCol(mt, t.cols[ci].name)) |sci| {
+                var v: api.Value = .null;
+                if (api.core_ops.findCol(mt, t.cols[ci].name)) |sci| {
                     if (sci < row.len) v = row[sci];
-                    if (engine_mod.tableIsNull(mt, sci, ri)) v = .null;
+                    if (api.core_ops.tableIsNull(mt, sci, ri)) v = .null;
                 }
                 nr[ci] = v;
             }
-            const isnew = engine_mod.appendStoredRow(self.gpa, t, nr) catch {
+            const isnew = api.core_ops.appendStoredRow(self.gpa, t, nr) catch {
                 self.gpa.free(nr);
                 continue;
             };
             for (0..t.cols.len) |ci| {
-                if (ci < nr.len and nr[ci] == .null) engine_mod.tableSetNull(ta, t, ci, isnew, true) catch {};
+                if (ci < nr.len and nr[ci] == .null) api.core_ops.tableSetNull(ta, t, ci, isnew, true) catch {};
             }
             self.gpa.free(nr);
         }
     }
     return t.name;
 }
-pub fn typedTableGuard(self: *Engine, name: []const u8, msg: []const u8) EngineError!void {
+pub fn typedTableGuard(self: *Engine, name: []const u8, msg: []const u8) api.EngineError!void {
     var lb: [256]u8 = undefined;
     const nl = std.ascii.lowerString(lb[0..@min(name.len, lb.len)], name[0..@min(name.len, lb.len)]);
     if (self.typed_tables.contains(nl)) {
-        setDiag("{s}", .{msg});
+        api.setDiag("{s}", .{msg});
         return error.RawDdlError;
     }
 }
-pub fn execAlterReplIdent(self: *Engine, a: anytype) EngineError!Result {
+pub fn execAlterReplIdent(self: *Engine, a: anytype) api.EngineError!api.Result {
     const tn = self.resolveTableName(a.table);
     const t = self.find(tn) orelse {
-        setDiag("relation \"{s}\" does not exist", .{a.table});
+        api.setDiag("relation \"{s}\" does not exist", .{a.table});
         return error.TableNotFound;
     };
     var key: []const u8 = tn;
     if (std.mem.lastIndexOfScalar(u8, tn, '.')) |d| key = tn[d + 1 ..];
-    const klow = self.lowerDup(key) catch return error.OutOfMemory;
+    const klow = api.runtime_ops.lowerDup(self, key) catch return error.OutOfMemory;
     if (a.kind != 'i') {
         self.replident.put(klow, a.kind) catch {};
         if (self.replident_idx.fetchRemove(klow)) |old| {
             self.gpa.free(old.key);
             self.gpa.free(old.value);
         }
-        self.invalidateCatalogs();
+        api.ddl_ops.invalidateCatalogs(self);
         return .{};
     }
     const iname = a.index_name;
-    const ilow = self.lowerDup(iname) catch return error.OutOfMemory;
+    const ilow = api.runtime_ops.lowerDup(self, iname) catch return error.OutOfMemory;
     const owner = self.index_names.get(ilow) orelse {
-        setDiag("\"{s}\" is not an index for table \"{s}\"", .{ iname, key });
+        api.setDiag("\"{s}\" is not an index for table \"{s}\"", .{ iname, key });
         return error.RawDdlError;
     };
     if (!std.ascii.eqlIgnoreCase(owner, tn) and !std.ascii.eqlIgnoreCase(stripSchema(owner), stripSchema(tn))) {
-        setDiag("\"{s}\" is not an index for table \"{s}\"", .{ iname, key });
+        api.setDiag("\"{s}\" is not an index for table \"{s}\"", .{ iname, key });
         return error.RawDdlError;
     }
-    const f = self.idxFlag(iname);
+    const f = api.runtime_ops.idxFlag(self, iname);
     if (f.pred.len > 0) {
-        setDiag("cannot use partial index \"{s}\" as replica identity", .{iname});
+        api.setDiag("cannot use partial index \"{s}\" as replica identity", .{iname});
         return error.RawDdlError;
     }
     if (f.expr) {
-        setDiag("cannot use expression index \"{s}\" as replica identity", .{iname});
+        api.setDiag("cannot use expression index \"{s}\" as replica identity", .{iname});
         return error.RawDdlError;
     }
     if (!f.unique) {
-        setDiag("cannot use non-unique index \"{s}\" as replica identity", .{iname});
+        api.setDiag("cannot use non-unique index \"{s}\" as replica identity", .{iname});
         return error.RawDdlError;
     }
     if (f.deferrable) {
-        setDiag("cannot use non-immediate index \"{s}\" as replica identity", .{iname});
+        api.setDiag("cannot use non-immediate index \"{s}\" as replica identity", .{iname});
         return error.RawDdlError;
     }
     if (self.index_meta.get(ilow)) |m| {
         for (m.cols) |c| {
             if (c.include) continue;
-            if (findCol(t, c.name)) |ci| {
+            if (api.core_ops.findCol(t, c.name)) |ci| {
                 if (!t.cols[ci].not_null) {
-                    setDiag("index \"{s}\" cannot be used as replica identity because column \"{s}\" is nullable", .{ iname, c.name });
+                    api.setDiag("index \"{s}\" cannot be used as replica identity because column \"{s}\" is nullable", .{ iname, c.name });
                     return error.RawDdlError;
                 }
             }
@@ -2071,26 +2046,26 @@ pub fn execAlterReplIdent(self: *Engine, a: anytype) EngineError!Result {
         self.gpa.free(old.value);
     }
     self.replident_idx.put(self.gpa.dupe(u8, klow) catch "", self.gpa.dupe(u8, ilow) catch "") catch {};
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAlterNotNull(self: *Engine, a: anytype) EngineError!Result {
+pub fn execAlterNotNull(self: *Engine, a: anytype) api.EngineError!api.Result {
     const tn = self.resolveTableName(a.table);
     const t = self.find(tn) orelse return error.TableNotFound;
-    const ci = findCol(t, a.col) orelse {
-        setDiag("column \"{s}\" of relation \"{s}\" does not exist", .{ a.col, stripSchema(tn) });
+    const ci = api.core_ops.findCol(t, a.col) orelse {
+        api.setDiag("column \"{s}\" of relation \"{s}\" does not exist", .{ a.col, stripSchema(tn) });
         return error.UnknownColumn;
     };
     if (!a.set_not_null) {
         var key: []const u8 = tn;
         if (std.mem.lastIndexOfScalar(u8, tn, '.')) |d| key = tn[d + 1 ..];
-        const klow = self.lowerDup(key) catch "";
+        const klow = api.runtime_ops.lowerDup(self, key) catch "";
         if (self.replident.get(klow) == 'i') {
             if (self.replident_idx.get(klow)) |inm| {
                 if (self.index_meta.get(inm)) |m| {
                     for (m.cols) |c| {
                         if (std.ascii.eqlIgnoreCase(c.name, a.col)) {
-                            setDiag("column \"{s}\" is in index used as replica identity", .{a.col});
+                            api.setDiag("column \"{s}\" is in index used as replica identity", .{a.col});
                             return error.RawDdlError;
                         }
                     }
@@ -2099,13 +2074,13 @@ pub fn execAlterNotNull(self: *Engine, a: anytype) EngineError!Result {
         }
     }
     t.cols[ci].not_null = a.set_not_null;
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAlterColumnDefault(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+pub fn execAlterColumnDefault(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
     const tn = self.resolveTableName(a.table);
     const t = self.find(tn) orelse return error.TableNotFound;
-    const ci = findCol(t, a.col) orelse return error.UnknownColumn;
+    const ci = api.core_ops.findCol(t, a.col) orelse return error.UnknownColumn;
     if (a.expr) |e0| {
         var e = e0;
         if (e.* == .cast) e = e.cast.operand;
@@ -2128,46 +2103,46 @@ pub fn execAlterColumnDefault(self: *Engine, alloc: std.mem.Allocator, a: anytyp
         } else {
             const v = try self.eval(alloc, e0, null, &.{}, null);
             t.cols[ci].serial = false;
-            const lit = engine_mod.Engine.sqlLiteral(alloc, v) catch "";
+            const lit = api.ddl_ops.sqlLiteral(alloc, v) catch "";
             t.cols[ci].default_text = t.arena.allocator().dupe(u8, lit) catch lit;
         }
     } else {
         t.cols[ci].serial = false;
         t.cols[ci].default_text = "";
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
     // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
     // so the row-store rebuild below would silently produce an empty table.
     // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
-    try self.typedTableGuard(a.table, "cannot rename column of typed table");
+    try typedTableGuard(self, a.table, "cannot rename column of typed table");
     const base_t = self.find(a.table) orelse {
-        setDiag("relation \"{s}\" does not exist", .{a.table});
+        api.setDiag("relation \"{s}\" does not exist", .{a.table});
         return error.TableNotFound;
     };
     _ = base_t;
     var found_old = false;
-    var members = try self.treeMembers(alloc, a.table);
+    var members = try treeMembers(self, alloc, a.table);
     defer members.deinit(alloc);
     for (members.items) |mn| {
         const t = self.find(mn) orelse continue;
-        if (findCol(t, a.old) != null) found_old = true;
+        if (api.core_ops.findCol(t, a.old) != null) found_old = true;
     }
     if (!found_old) {
-        setDiag("column \"{s}\" does not exist", .{a.old});
+        api.setDiag("column \"{s}\" does not exist", .{a.old});
         return error.UnknownColumn;
     }
     if (std.ascii.eqlIgnoreCase(a.new, "ctid")) {
-        setDiag("column name \"ctid\" conflicts with a system column name", .{});
+        api.setDiag("column name \"ctid\" conflicts with a system column name", .{});
         return error.RawDdlError;
     }
     var conflict_name: ?[]const u8 = null;
     const self_base = stripSchema(self.resolveTableName(a.table));
     for (members.items) |mn| {
         const t = self.find(mn) orelse continue;
-        if (!std.ascii.eqlIgnoreCase(a.old, a.new) and findCol(t, a.new) != null) {
+        if (!std.ascii.eqlIgnoreCase(a.old, a.new) and api.core_ops.findCol(t, a.new) != null) {
             if (!std.ascii.eqlIgnoreCase(stripSchema(t.name), self_base)) {
                 conflict_name = t.name;
                 break;
@@ -2176,12 +2151,12 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
         }
     }
     if (conflict_name) |cn| {
-        setDiag("column \"{s}\" of relation \"{s}\" already exists", .{ a.new, stripSchema(cn) });
+        api.setDiag("column \"{s}\" of relation \"{s}\" already exists", .{ a.new, stripSchema(cn) });
         return error.RawDdlError;
     }
     for (members.items) |mn| {
         const t = self.find(mn) orelse continue;
-        const ci = findCol(t, a.old) orelse continue;
+        const ci = api.core_ops.findCol(t, a.old) orelse continue;
         const nm = self.gpa.dupe(u8, a.new) catch continue;
         t.cols[ci].name = nm;
         const nm2 = t.arena.allocator().dupe(u8, a.new) catch nm;
@@ -2189,12 +2164,12 @@ pub fn execAlterRenameColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype
             if (ci < ct.cols.len) ct.cols[ci].name = nm2;
         }
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
     self.schema_version += 1;
-    try self.typedTableGuard(a.table, "cannot add column to typed table");
+    try typedTableGuard(self, a.table, "cannot add column to typed table");
     // Columnar tables keep rows in the columnar store, so the row-store rebuild
     // below would produce an empty table. Append the column in place instead:
     // existing column buffers are shared, the new column is all-NULL, nrows is
@@ -2279,31 +2254,31 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
         }
         return .{};
     }
-    if (self.find(a.table) != null and !self.isOwnerRole("table", a.table)) {
-        setDiag("must be owner of table {s}", .{stripSchema(a.table)});
+    if (self.find(a.table) != null and !isOwnerRole(self, "table", a.table)) {
+        api.setDiag("must be owner of table {s}", .{stripSchema(a.table)});
         return error.RawDdlError;
     }
-    var members = try self.treeMembers(alloc, a.table);
+    var members = try treeMembers(self, alloc, a.table);
     defer members.deinit(alloc);
     for (members.items) |mn| {
         const t = self.find(mn) orelse continue;
-        if (findCol(t, a.col) != null) continue;
+        if (api.core_ops.findCol(t, a.col) != null) continue;
         var shared: usize = 0;
         for (t.parents) |pn| {
             const pt = self.find(self.resolveTableName(pn)) orelse continue;
-            if (findCol(pt, a.col) != null or (pt.parents.len > 0 and self.treeHasCol(pt, a.col, 0))) shared += 1;
+            if (api.core_ops.findCol(pt, a.col) != null or (pt.parents.len > 0 and treeHasCol(self, pt, a.col, 0))) shared += 1;
         }
         if (shared > 1) {
-            pushNotice("merging definition of column \"{s}\" for child \"{s}\"", .{ a.col, stripSchema(t.name) });
+            api.pushNotice("merging definition of column \"{s}\" for child \"{s}\"", .{ a.col, stripSchema(t.name) });
         }
         const defs = try alloc.alloc(sql.ColumnDef, t.cols.len + 1);
         defer alloc.free(defs);
         for (t.cols, 0..) |c, i| {
-            const tn2 = try alloc.dupe(u8, if (c.type_name.len > 0) c.type_name else engine_mod.typeName(c.ty));
+            const tn2 = try alloc.dupe(u8, if (c.type_name.len > 0) c.type_name else api.core_ops.typeName(c.ty));
             defs[i] = .{ .name = try alloc.dupe(u8, c.name), .type_name = tn2, .not_null = c.not_null, .default_text = try alloc.dupe(u8, c.default_text), .serial = c.serial };
         }
         defs[t.cols.len] = .{ .name = try alloc.dupe(u8, a.col), .type_name = try alloc.dupe(u8, a.type_name) };
-        const nt = try Table.create(self.gpa, t.name, defs);
+        const nt = try api.Table.create(self.gpa, t.name, defs);
         nt.is_temp = t.is_temp;
         nt.serial_next = t.serial_next;
         if (t.parents.len > 0) {
@@ -2325,17 +2300,17 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
             }
         }
         for (t.rows.items, 0..) |row, ri| {
-            if (isRowDeleted(t, ri)) continue;
-            if (!self.visibleRow(t, ri)) continue;
-            const nr = try ta.alloc(Value, nt.cols.len);
+            if (api.core_ops.isRowDeleted(t, ri)) continue;
+            if (!api.runtime_ops.visibleRow(self, t, ri)) continue;
+            const nr = try ta.alloc(api.Value, nt.cols.len);
             for (0..nt.cols.len) |ci| {
-                var v: Value = if (ci < row.len) row[ci] else .null;
-                if (ci < row.len and ci < t.cols.len and engine_mod.tableIsNull(t, ci, ri)) v = .null;
+                var v: api.Value = if (ci < row.len) row[ci] else .null;
+                if (ci < row.len and ci < t.cols.len and api.core_ops.tableIsNull(t, ci, ri)) v = .null;
                 if (v == .text) v = .{ .text = ta.dupe(u8, v.text) catch v.text };
                 nr[ci] = v;
             }
-            const nri = engine_mod.appendStoredRow(self.gpa, nt, nr) catch continue;
-            engine_mod.tableSetNull(ta, nt, nt.cols.len - 1, nri, true) catch {};
+            const nri = api.core_ops.appendStoredRow(self.gpa, nt, nr) catch continue;
+            api.core_ops.tableSetNull(ta, nt, nt.cols.len - 1, nri, true) catch {};
         }
         const keepname = try self.gpa.dupe(u8, nt.name);
         _ = self.tables.fetchRemove(t.name);
@@ -2344,29 +2319,29 @@ pub fn execAlterAddColumn(self: *Engine, alloc: std.mem.Allocator, a: anytype) E
         if (self.findColumnar(keepname) != null) self.buildColumnar(keepname) catch {};
         self.gpa.free(keepname);
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn treeHasCol(self: *Engine, t: *Table, col: []const u8, depth: usize) bool {
+pub fn treeHasCol(self: *Engine, t: *api.Table, col: []const u8, depth: usize) bool {
     if (depth > 8) return false;
-    if (findCol(t, col) != null) return true;
+    if (api.core_ops.findCol(t, col) != null) return true;
     for (t.parents) |pn| {
         const pt = self.find(self.resolveTableName(pn)) orelse continue;
-        if (self.treeHasCol(pt, col, depth + 1)) return true;
+        if (treeHasCol(self, pt, col, depth + 1)) return true;
     }
     return false;
 }
-pub fn execLockTable(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+pub fn execLockTable(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
     {
         var lower: [64]u8 = undefined;
         const ln = std.ascii.lowerString(lower[0..@min(a.mode.len, lower.len)], a.mode[0..@min(a.mode.len, lower.len)]);
         const exclusive = std.mem.indexOf(u8, ln, "share") == null;
-        _ = try self.lockTable(alloc, a.names, exclusive, a.nowait);
+        _ = try api.runtime_ops.lockTable(self, alloc, a.names, exclusive, a.nowait);
     }
     if (a.nowait) {
         for (a.names) |nm0| {
-            if (self.preparedDropped(self.resolveTableName(nm0))) {
-                setDiag("could not obtain lock on relation \"{s}\"", .{stripSchema(nm0)});
+            if (preparedDropped(self, self.resolveTableName(nm0))) {
+                api.setDiag("could not obtain lock on relation \"{s}\"", .{stripSchema(nm0)});
                 return error.RawDdlError;
             }
         }
@@ -2375,42 +2350,42 @@ pub fn execLockTable(self: *Engine, alloc: std.mem.Allocator, a: anytype) Engine
         const tn = self.resolveTableName(nm0);
         if (self.views.get(tn)) |vd| {
             const base = stripSchema(tn);
-            if (!self.hasRelationPriv(base)) {
-                setDiag("permission denied for view {s}", .{base});
+            if (!hasRelationPriv(self, base)) {
+                api.setDiag("permission denied for view {s}", .{base});
                 return error.RawDdlError;
             }
-            self.addRelLock(self.relOidOf(tn), a.mode);
+            addRelLock(self, relOidOf(self, tn), a.mode);
             var rels = std.ArrayList([]const u8).empty;
             defer rels.deinit(alloc);
             const s2 = sql.parseSelectText(alloc, vd.select_text) catch null;
-            if (s2) |sq| self.collectSelectRels(alloc, sq, &rels, 0);
+            if (s2) |sq| collectSelectRels(self, alloc, sq, &rels, 0);
             for (rels.items) |rel| {
                 if (self.views.get(rel)) |inner| {
-                    if (self.hasRelationPriv(stripSchema(rel))) self.addRelLock(self.relOidOf(rel), a.mode);
+                    if (hasRelationPriv(self, stripSchema(rel))) addRelLock(self, relOidOf(self, rel), a.mode);
                     _ = inner;
                     continue;
                 }
                 const rb = stripSchema(rel);
-                if (vd.invoker and !self.hasRelationPriv(rb)) {
-                    setDiag("permission denied for table {s}", .{rb});
+                if (vd.invoker and !hasRelationPriv(self, rb)) {
+                    api.setDiag("permission denied for table {s}", .{rb});
                     return error.RawDdlError;
                 }
                 if (self.find(rel) == null) continue;
-                self.addRelLock(self.relOidOf(rel), a.mode);
-                self.lockDescendants(rel, a.mode);
+                addRelLock(self, relOidOf(self, rel), a.mode);
+                lockDescendants(self, rel, a.mode);
             }
             continue;
         }
         const t = self.find(tn) orelse {
-            setDiag("relation \"{s}\" does not exist", .{nm0});
+            api.setDiag("relation \"{s}\" does not exist", .{nm0});
             return error.TableNotFound;
         };
-        if (!self.hasRelationPriv(t.name)) {
-            setDiag("permission denied for table {s}", .{stripSchema(t.name)});
+        if (!hasRelationPriv(self, t.name)) {
+            api.setDiag("permission denied for table {s}", .{stripSchema(t.name)});
             return error.RawDdlError;
         }
-        self.addRelLock(self.relOidOf(t.name), a.mode);
-        if (!a.only) self.lockDescendants(t.name, a.mode);
+        addRelLock(self, relOidOf(self, t.name), a.mode);
+        if (!a.only) lockDescendants(self, t.name, a.mode);
     }
     return .{};
 }
@@ -2424,13 +2399,13 @@ pub fn recordPartParent(self: *Engine, child: []const u8, parent: []const u8) vo
         self.gpa.free(old.value);
     }
     self.part_parent.put(ck, pv) catch {};
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
 }
-pub fn boundMatchesRow(self: *Engine, bound: []const u8, row: []const Value) bool {
+pub fn boundMatchesRow(self: *Engine, bound: []const u8, row: []const api.Value) bool {
     _ = self;
     var lb: [512]u8 = undefined;
     const low = std.ascii.lowerString(lb[0..@min(bound.len, lb.len)], bound[0..@min(bound.len, lb.len)]);
-    const v: Value = if (row.len > 0) row[0] else .null;
+    const v: api.Value = if (row.len > 0) row[0] else .null;
     if (std.mem.indexOf(u8, low, "in")) |ip| {
         var rest = low[ip + 2 ..];
         const lp = std.mem.indexOfScalar(u8, rest, '(') orelse return false;
@@ -2469,13 +2444,13 @@ pub fn boundMatchesRow(self: *Engine, bound: []const u8, row: []const Value) boo
     }
     return false;
 }
-pub fn checkDefaultPartition(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+pub fn checkDefaultPartition(self: *Engine, t: *api.Table, row: []const api.Value) api.EngineError!void {
     var lb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(lb[0..@min(t.name.len, lb.len)], t.name[0..@min(t.name.len, lb.len)]);
     const sk = stripSchema(tl);
     const bound = self.part_bound.get(sk) orelse return;
     if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, bound, " \t\r\n"), "DEFAULT")) return;
-    const parent = self.partParentOf(t.name) orelse return;
+    const parent = partParentOf(self, t.name) orelse return;
     var pit = self.part_parent.iterator();
     while (pit.next()) |e| {
         if (!std.ascii.eqlIgnoreCase(e.value_ptr.*, parent)) continue;
@@ -2483,16 +2458,16 @@ pub fn checkDefaultPartition(self: *Engine, t: *Table, row: []const Value) Engin
         if (std.ascii.eqlIgnoreCase(sib, sk)) continue;
         const sb = self.part_bound.get(sib) orelse continue;
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, sb, " \t\r\n"), "DEFAULT")) continue;
-        if (!self.boundMatchesRow(sb, row)) continue;
+        if (!boundMatchesRow(self, sb, row)) continue;
         var names = std.ArrayList([]const u8).empty;
         defer names.deinit(self.gpa);
         for (t.cols) |c| names.append(self.gpa, c.name) catch {};
-        const fr = try self.fmtKeyVals(t, names.items, row);
-        setDiag("new row for relation \"{s}\" violates partition constraint\nDETAIL:  Failing row contains {s}.", .{ stripSchema(t.name), fr });
+        const fr = try api.runtime_ops.fmtKeyVals(self, t, names.items, row);
+        api.setDiag("new row for relation \"{s}\" violates partition constraint\nDETAIL:  Failing row contains {s}.", .{ stripSchema(t.name), fr });
         return error.RawDdlError;
     }
 }
-pub fn execDetachPartition(self: *Engine, parent: []const u8, child: []const u8) EngineError!Result {
+pub fn execDetachPartition(self: *Engine, parent: []const u8, child: []const u8) api.EngineError!api.Result {
     _ = parent;
     var lb: [256]u8 = undefined;
     const cl = std.ascii.lowerString(lb[0..@min(child.len, lb.len)], child[0..@min(child.len, lb.len)]);
@@ -2505,10 +2480,10 @@ pub fn execDetachPartition(self: *Engine, parent: []const u8, child: []const u8)
         self.gpa.free(old.key);
         self.gpa.free(old.value);
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAttachIndexPartition(self: *Engine, a: anytype) EngineError!Result {
+pub fn execAttachIndexPartition(self: *Engine, a: anytype) api.EngineError!api.Result {
     var lb: [256]u8 = undefined;
     const cl = std.ascii.lowerString(lb[0..@min(a.child.len, lb.len)], a.child[0..@min(a.child.len, lb.len)]);
     const ck = self.gpa.dupe(u8, cl) catch return error.OutOfMemory;
@@ -2521,7 +2496,7 @@ pub fn execAttachIndexPartition(self: *Engine, a: anytype) EngineError!Result {
     var pb: [256]u8 = undefined;
     const pl = std.ascii.lowerString(pb[0..@min(a.parent.len, pb.len)], a.parent[0..@min(a.parent.len, pb.len)]);
     if (self.idx_invalid.fetchRemove(pl)) |kv2| self.gpa.free(kv2.key);
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
 pub fn partParentOf(self: *Engine, name: []const u8) ?[]const u8 {
@@ -2537,8 +2512,8 @@ pub fn partTreeMember(self: *Engine, name: []const u8) bool {
     const base = if (std.mem.lastIndexOfScalar(u8, nl, '.')) |d| nl[d + 1 ..] else nl;
     if (self.part_parent.contains(base)) return true;
     if (self.idx_parent.contains(base)) return true;
-    if (self.isPartitionedRel(base)) return true;
-    if (self.index_names.get(base)) |tbl| return self.isPartitionedRel(tbl);
+    if (isPartitionedRel(self, base)) return true;
+    if (self.index_names.get(base)) |tbl| return isPartitionedRel(self, tbl);
     return false;
 }
 pub fn isPartitionedRel(self: *Engine, name: []const u8) bool {
@@ -2564,10 +2539,10 @@ pub fn partChildren(self: *Engine, alloc: std.mem.Allocator, parent: []const u8,
 }
 pub fn relOidByName(self: *Engine, name: []const u8) i64 {
     const pc = self.find("pg_class") orelse return 0;
-    const cn = findCol(pc, "relname") orelse return 0;
-    const co = findCol(pc, "oid") orelse return 0;
+    const cn = api.core_ops.findCol(pc, "relname") orelse return 0;
+    const co = api.core_ops.findCol(pc, "oid") orelse return 0;
     for (pc.rows.items, 0..) |row, ri| {
-        if (isRowDeleted(pc, ri)) continue;
+        if (api.core_ops.isRowDeleted(pc, ri)) continue;
         if (cn >= row.len or co >= row.len) continue;
         if (row[cn] == .text and std.ascii.eqlIgnoreCase(row[cn].text, name)) return if (row[co] == .int) row[co].int else 0;
     }
@@ -2575,38 +2550,38 @@ pub fn relOidByName(self: *Engine, name: []const u8) i64 {
 }
 pub fn relNameByOid(self: *Engine, oid: i64) ?[]const u8 {
     const pc = self.find("pg_class") orelse return null;
-    const cn = findCol(pc, "relname") orelse return null;
-    const co = findCol(pc, "oid") orelse return null;
+    const cn = api.core_ops.findCol(pc, "relname") orelse return null;
+    const co = api.core_ops.findCol(pc, "oid") orelse return null;
     for (pc.rows.items, 0..) |row, ri| {
-        if (isRowDeleted(pc, ri)) continue;
+        if (api.core_ops.isRowDeleted(pc, ri)) continue;
         if (cn >= row.len or co >= row.len) continue;
         if (row[co] == .int and row[co].int == oid and row[cn] == .text) return row[cn].text;
     }
     return null;
 }
-pub fn regclassText(self: *Engine, alloc: std.mem.Allocator, c: Column, v: Value) EngineError!Value {
+pub fn regclassText(self: *Engine, alloc: std.mem.Allocator, c: api.Column, v: api.Value) api.EngineError!api.Value {
     if (v != .int) return v;
     const by_name = std.ascii.eqlIgnoreCase(c.name, "relid") or std.ascii.eqlIgnoreCase(c.name, "parentrelid");
     if (!by_name and !std.ascii.eqlIgnoreCase(c.type_name, "regclass") and !std.ascii.eqlIgnoreCase(c.type_name, "regtype")) return v;
-    if (self.relNameByOid(v.int)) |nm| return .{ .text = try alloc.dupe(u8, nm) };
+    if (relNameByOid(self, v.int)) |nm| return .{ .text = try alloc.dupe(u8, nm) };
     return v;
 }
 pub fn partRoot(self: *Engine, name: []const u8) []const u8 {
     var cur = name;
     var guard: usize = 0;
     while (guard < 32) : (guard += 1) {
-        const p = self.partParentOf(cur) orelse break;
+        const p = partParentOf(self, cur) orelse break;
         cur = p;
     }
     return cur;
 }
-pub fn materializeFromFunction(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError![]const u8 {
+pub fn materializeFromFunction(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) api.EngineError![]const u8 {
     const alias = sel.alias;
     if (sel.from) |fr| if (fr == .function and std.ascii.eqlIgnoreCase(fr.function.name, "pg_get_sequence_data")) {
-        const name = try std.fmt.allocPrint(alloc, "__srf_{d}", .{engine_mod.tls_join_seq});
-        engine_mod.tls_join_seq += 1;
+        const name = try std.fmt.allocPrint(alloc, "__srf_{d}", .{api.tls_join_seq});
+        api.tls_join_seq += 1;
         const defs = [_]sql.ColumnDef{ .{ .name = "last_value", .type_name = "int" }, .{ .name = "is_called", .type_name = "bool" } };
-        const t = try Table.create(self.gpa, name, &defs);
+        const t = try api.Table.create(self.gpa, name, &defs);
         t.cols[0].source = alias orelse "";
         t.cols[1].source = alias orelse "";
         try self.tables.put(t.name, t);
@@ -2617,9 +2592,9 @@ pub fn materializeFromFunction(self: *Engine, alloc: std.mem.Allocator, sel: *sq
     const st = try alloc.create(sql.Expr);
     st.* = .star;
     sub.items[0] = .{ .expr = st, .alias = null };
-    const res = try self.execSelect(alloc, &sub, false);
-    const name = try std.fmt.allocPrint(alloc, "__srf_{d}", .{engine_mod.tls_join_seq});
-    engine_mod.tls_join_seq += 1;
+    const res = try api.exec_ops.execSelect(self, alloc, &sub, false);
+    const name = try std.fmt.allocPrint(alloc, "__srf_{d}", .{api.tls_join_seq});
+    api.tls_join_seq += 1;
     const defs = try alloc.alloc(sql.ColumnDef, res.columns.len);
     for (res.columns, 0..) |cn, i| {
         var tn: []const u8 = "text";
@@ -2633,43 +2608,43 @@ pub fn materializeFromFunction(self: *Engine, alloc: std.mem.Allocator, sel: *sq
         }
         defs[i] = .{ .name = cn, .type_name = tn };
     }
-    const t = try Table.create(self.gpa, name, defs);
+    const t = try api.Table.create(self.gpa, name, defs);
     for (0..t.cols.len) |i| {
         t.cols[i].source = alias orelse "";
         t.cols[i].table_name = name;
         if (std.ascii.eqlIgnoreCase(t.cols[i].name, "relid") or std.ascii.eqlIgnoreCase(t.cols[i].name, "parentrelid")) t.cols[i].type_name = "regclass";
     }
-    if (self.inTxn()) t.created_by = self.curTxid();
+    if (api.runtime_ops.inTxn(self)) t.created_by = api.runtime_ops.curTxid(self);
     try self.tables.put(t.name, t);
     for (res.rows) |row| {
-        const nr = try self.gpa.alloc(Value, t.cols.len);
+        const nr = try self.gpa.alloc(api.Value, t.cols.len);
         for (0..t.cols.len) |ci| {
-            var v: Value = if (ci < row.len) row[ci] else .null;
-            if (v == .text and (std.ascii.eqlIgnoreCase(t.cols[ci].name, "relid") or std.ascii.eqlIgnoreCase(t.cols[ci].name, "parentrelid"))) v = .{ .int = self.relOidByName(v.text) };
+            var v: api.Value = if (ci < row.len) row[ci] else .null;
+            if (v == .text and (std.ascii.eqlIgnoreCase(t.cols[ci].name, "relid") or std.ascii.eqlIgnoreCase(t.cols[ci].name, "parentrelid"))) v = .{ .int = relOidByName(self, v.text) };
             nr[ci] = v;
         }
-        _ = engine_mod.appendStoredRow(self.gpa, t, nr) catch {};
+        _ = api.core_ops.appendStoredRow(self.gpa, t, nr) catch {};
         self.gpa.free(nr);
     }
     return name;
 }
-pub fn execCreatePartition(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineError!Result {
+pub fn execCreatePartition(self: *Engine, alloc: std.mem.Allocator, cp: anytype) api.EngineError!api.Result {
     _ = cp.modulus;
     _ = cp.remainder;
     const parent = self.find(cp.parent) orelse {
-        setDiag("relation \"{s}\" does not exist", .{cp.parent});
+        api.setDiag("relation \"{s}\" does not exist", .{cp.parent});
         return error.TableNotFound;
     };
     const defs = try alloc.alloc(sql.ColumnDef, parent.cols.len);
-    for (parent.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = if (c.type_name.len > 0) c.type_name else engine_mod.typeName(c.ty), .compression = c.compression, .storage = c.storage };
-    const t = try Table.create(self.gpa, cp.name, defs);
-    self.noteTable(t.name);
-    if (self.inTxn()) t.created_by = self.curTxid();
+    for (parent.cols, 0..) |c, i| defs[i] = .{ .name = c.name, .type_name = if (c.type_name.len > 0) c.type_name else api.core_ops.typeName(c.ty), .compression = c.compression, .storage = c.storage };
+    const t = try api.Table.create(self.gpa, cp.name, defs);
+    api.ddl_ops.noteTable(self, t.name);
+    if (api.runtime_ops.inTxn(self)) t.created_by = api.runtime_ops.curTxid(self);
     try self.tables.put(t.name, t);
-    self.setOwner("table", cp.name);
-    self.recordPartParent(cp.name, cp.parent);
+    setOwner(self, "table", cp.name);
+    recordPartParent(self, cp.name, cp.parent);
     if (cp.bound.len > 0) {
-        const ck = self.lowerDup(stripSchema(cp.name)) catch "";
+        const ck = api.runtime_ops.lowerDup(self, stripSchema(cp.name)) catch "";
         const bv = self.gpa.dupe(u8, cp.bound) catch "";
         if (self.part_bound.fetchRemove(ck)) |old| {
             self.gpa.free(old.key);
@@ -2678,7 +2653,7 @@ pub fn execCreatePartition(self: *Engine, alloc: std.mem.Allocator, cp: anytype)
         self.part_bound.put(ck, bv) catch {};
     }
     if (cp.part_key.len > 0) {
-        const kb2 = self.lowerDup(stripSchema(cp.name)) catch "";
+        const kb2 = api.runtime_ops.lowerDup(self, stripSchema(cp.name)) catch "";
         const kv2 = self.gpa.dupe(u8, cp.part_key) catch "";
         if (self.part_key.fetchRemove(kb2)) |old| {
             self.gpa.free(old.key);
@@ -2687,17 +2662,17 @@ pub fn execCreatePartition(self: *Engine, alloc: std.mem.Allocator, cp: anytype)
         self.part_key.put(kb2, kv2) catch {};
     }
     if (cp.nested) {
-        const k = self.lowerDup(cp.name) catch "";
+        const k = api.runtime_ops.lowerDup(self, cp.name) catch "";
         self.partitioned.put(k, {}) catch {};
     }
-    self.bumpTableVer(cp.name);
-    self.invalidateCatalogs();
+    api.query_ops.bumpTableVer(self, cp.name);
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
 pub fn hashCombine(a: u64, b: u64) u64 {
     return a ^ (b +% 0x49a0f4dd15e5a8e3 +% (a << 54) +% (a >> 7));
 }
-pub fn satisfiesHashPartition(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Value, cols: []Column, group: ?[]const []Value) EngineError!Value {
+pub fn satisfiesHashPartition(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]api.Value, cols: []api.Column, group: ?[]const []api.Value) api.EngineError!api.Value {
     if (c.args.len < 3) return .null;
     const rel = try self.eval(alloc, c.args[0], row, cols, group);
     const modv = try self.eval(alloc, c.args[1], row, cols, group);
@@ -2712,28 +2687,28 @@ pub fn satisfiesHashPartition(self: *Engine, alloc: std.mem.Allocator, c: sql.Ca
         else => 0,
     };
     if (modulus <= 0) {
-        setDiag("modulus for hash partition must be an integer value greater than zero", .{});
+        api.setDiag("modulus for hash partition must be an integer value greater than zero", .{});
         return error.RawDdlError;
     }
     if (remainder < 0) {
-        setDiag("remainder for hash partition must be an integer value greater than or equal to zero", .{});
+        api.setDiag("remainder for hash partition must be an integer value greater than or equal to zero", .{});
         return error.RawDdlError;
     }
     if (remainder >= modulus) {
-        setDiag("remainder for hash partition must be less than modulus", .{});
+        api.setDiag("remainder for hash partition must be less than modulus", .{});
         return error.RawDdlError;
     }
     var tname: []const u8 = "";
     if (rel == .int) {
         if (rel.int == 0) {
-            setDiag("could not open relation with OID 0", .{});
+            api.setDiag("could not open relation with OID 0", .{});
             return error.RawDdlError;
         }
         if (self.find("pg_class")) |pc| {
-            const ci_name = findCol(pc, "relname");
-            const ci_oid = findCol(pc, "oid");
+            const ci_name = api.core_ops.findCol(pc, "relname");
+            const ci_oid = api.core_ops.findCol(pc, "oid");
             for (pc.rows.items, 0..) |r2, ri2| {
-                if (isRowDeleted(pc, ri2)) continue;
+                if (api.core_ops.isRowDeleted(pc, ri2)) continue;
                 if (ci_name != null and ci_oid != null and ci_name.? < r2.len and ci_oid.? < r2.len and
                     r2[ci_oid.?] == .int and r2[ci_oid.?].int == rel.int and r2[ci_name.?] == .text)
                 {
@@ -2744,28 +2719,28 @@ pub fn satisfiesHashPartition(self: *Engine, alloc: std.mem.Allocator, c: sql.Ca
         }
     } else if (rel == .text) tname = rel.text;
     if (tname.len == 0) return .{ .boolean = false };
-    const tl = self.lowerDup(tname) catch "";
+    const tl = api.runtime_ops.lowerDup(self, tname) catch "";
     defer self.gpa.free(tl);
     const hp = self.hash_parts.get(tl) orelse {
-        setDiag("\"{s}\" is not a hash partitioned table", .{tname});
+        api.setDiag("\"{s}\" is not a hash partitioned table", .{tname});
         return error.RawDdlError;
     };
     if (c.variadic) {
         if (c.args.len < 4) return .{ .boolean = false };
         const av = try self.eval(alloc, c.args[3], row, cols, group);
         if (av == .null) return .{ .boolean = false };
-        const elems = (try self.arrayStrings(alloc, c.args[3])) orelse return .{ .boolean = false };
+        const elems = (try api.runtime_ops.arrayStrings(self, alloc, c.args[3])) orelse return .{ .boolean = false };
         if (elems.len != hp.keys.len) {
-            setDiag("number of partitioning columns ({d}) does not match number of partition keys provided ({d})", .{ hp.keys.len, elems.len });
+            api.setDiag("number of partitioning columns ({d}) does not match number of partition keys provided ({d})", .{ hp.keys.len, elems.len });
             return error.RawDdlError;
         }
-        const etype = self.arrayElemSqlType(c.args[3]);
+        const etype = arrayElemSqlType(self, c.args[3]);
         const t0 = self.find(tname) orelse return .{ .boolean = false };
         for (hp.keys, 0..) |k, i| {
-            const ci = findCol(t0, k.col) orelse continue;
-            const want = normSqlType(if (t0.cols[ci].type_name.len > 0) t0.cols[ci].type_name else engine_mod.typeName(t0.cols[ci].ty));
+            const ci = api.core_ops.findCol(t0, k.col) orelse continue;
+            const want = normSqlType(if (t0.cols[ci].type_name.len > 0) t0.cols[ci].type_name else api.core_ops.typeName(t0.cols[ci].ty));
             if (!std.ascii.eqlIgnoreCase(etype, "unknown") and !std.ascii.eqlIgnoreCase(etype, want)) {
-                setDiag("column {d} of the partition key has type \"{s}\", but supplied value is of type \"{s}\"", .{ i + 1, want, etype });
+                api.setDiag("column {d} of the partition key has type \"{s}\", but supplied value is of type \"{s}\"", .{ i + 1, want, etype });
                 return error.RawDdlError;
             }
         }
@@ -2774,23 +2749,23 @@ pub fn satisfiesHashPartition(self: *Engine, alloc: std.mem.Allocator, c: sql.Ca
             const s = elems[i];
             const hv: u64 = if (k.int_hash) blk: {
                 const iv = std.fmt.parseInt(i64, s, 10) catch 0;
-                break :blk @as(u64, @bitCast(iv)) +% engine_mod.HASH_SEED;
+                break :blk @as(u64, @bitCast(iv)) +% api.HASH_SEED;
             } else @intCast(s.len);
             h = hashCombine(h, hv);
         }
         return .{ .boolean = @as(i64, @intCast(h % @as(u64, @intCast(modulus)))) == remainder };
     }
     if (c.args.len - 3 != hp.keys.len) {
-        setDiag("number of partitioning columns ({d}) does not match number of partition keys provided ({d})", .{ hp.keys.len, c.args.len - 3 });
+        api.setDiag("number of partitioning columns ({d}) does not match number of partition keys provided ({d})", .{ hp.keys.len, c.args.len - 3 });
         return error.RawDdlError;
     }
     const t = self.find(tname) orelse return .{ .boolean = false };
     for (hp.keys, 0..) |k, i| {
-        const ci = findCol(t, k.col) orelse continue;
-        const want = normSqlType(if (t.cols[ci].type_name.len > 0) t.cols[ci].type_name else engine_mod.typeName(t.cols[ci].ty));
-        const at = self.exprSqlType(c.args[i + 3]);
+        const ci = api.core_ops.findCol(t, k.col) orelse continue;
+        const want = normSqlType(if (t.cols[ci].type_name.len > 0) t.cols[ci].type_name else api.core_ops.typeName(t.cols[ci].ty));
+        const at = exprSqlType(self, c.args[i + 3]);
         if (!std.ascii.eqlIgnoreCase(at, "unknown") and !std.ascii.eqlIgnoreCase(at, want)) {
-            setDiag("column {d} of the partition key has type {s}, but supplied value is of type {s}", .{ i + 1, want, at });
+            api.setDiag("column {d} of the partition key has type {s}, but supplied value is of type {s}", .{ i + 1, want, at });
             return error.RawDdlError;
         }
     }
@@ -2804,10 +2779,10 @@ pub fn satisfiesHashPartition(self: *Engine, alloc: std.mem.Allocator, c: sql.Ca
                 .text => |s2| std.fmt.parseInt(i64, s2, 10) catch 0,
                 else => 0,
             };
-            break :blk @as(u64, @bitCast(iv)) +% engine_mod.HASH_SEED;
+            break :blk @as(u64, @bitCast(iv)) +% api.HASH_SEED;
         } else switch (v) {
             .text => |s2| @intCast(s2.len),
-            else => @intCast((try formatValue(alloc, v)).len),
+            else => @intCast((try api.formatValue(alloc, v)).len),
         };
         h = hashCombine(h, hv);
     }
@@ -2845,7 +2820,7 @@ pub fn registerExclude(self: *Engine, table: []const u8, ex: sql.ExclDef) !void 
     self.next_index_oid += 1;
     const okey2 = try self.gpa.dupe(u8, nl);
     self.index_oids.put(okey2, oid) catch {};
-    const mcols = try self.gpa.alloc(engine_mod.IdxColMeta, 1 + ex.include.len);
+    const mcols = try self.gpa.alloc(api.IdxColMeta, 1 + ex.include.len);
     mcols[0] = .{ .name = try self.gpa.dupe(u8, ex.col) };
     for (ex.include, 0..) |ic, i| mcols[i + 1] = .{ .name = try self.gpa.dupe(u8, ic), .include = true };
     if (self.index_meta.fetchRemove(nl)) |old| {
@@ -2869,30 +2844,30 @@ pub fn registerExclude(self: *Engine, table: []const u8, ex: sql.ExclDef) !void 
         self.constraints.put(ck, .{ .kind = .exclude, .table = try self.gpa.dupe(u8, table), .col = try self.gpa.dupe(u8, ex.col), .cols = kcols, .include = icols, .am = try self.gpa.dupe(u8, ex.am), .op = try self.gpa.dupe(u8, ex.op) }) catch {};
     }
 }
-pub fn execAlterColumnCompression(self: *Engine, a: anytype) EngineError!Result {
+pub fn execAlterColumnCompression(self: *Engine, a: anytype) api.EngineError!api.Result {
     const t = self.find(a.table) orelse return error.TableNotFound;
-    const ci = findCol(t, a.col) orelse return error.UnknownColumn;
+    const ci = api.core_ops.findCol(t, a.col) orelse return error.UnknownColumn;
     var b: [64]u8 = undefined;
     const l = std.ascii.lowerString(b[0..@min(a.value.len, b.len)], a.value[0..@min(a.value.len, b.len)]);
     if (!std.mem.eql(u8, l, "pglz") and !std.mem.eql(u8, l, "lz4") and !std.mem.eql(u8, l, "default")) {
-        setDiag("invalid compression method \"{s}\"", .{l});
+        api.setDiag("invalid compression method \"{s}\"", .{l});
         return error.RawDdlError;
     }
     t.cols[ci].compression = if (std.mem.eql(u8, l, "default")) "" else try self.gpa.dupe(u8, l);
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAlterColumnStorage(self: *Engine, a: anytype) EngineError!Result {
+pub fn execAlterColumnStorage(self: *Engine, a: anytype) api.EngineError!api.Result {
     const t = self.find(a.table) orelse return error.TableNotFound;
-    const ci = findCol(t, a.col) orelse return error.UnknownColumn;
+    const ci = api.core_ops.findCol(t, a.col) orelse return error.UnknownColumn;
     var b: [64]u8 = undefined;
     const l = std.ascii.lowerString(b[0..@min(a.value.len, b.len)], a.value[0..@min(a.value.len, b.len)]);
     if (!std.mem.eql(u8, l, "plain") and !std.mem.eql(u8, l, "external") and !std.mem.eql(u8, l, "extended") and !std.mem.eql(u8, l, "main") and !std.mem.eql(u8, l, "default")) {
-        setDiag("invalid storage type \"{s}\"", .{l});
+        api.setDiag("invalid storage type \"{s}\"", .{l});
         return error.RawDdlError;
     }
     t.cols[ci].storage = if (std.mem.eql(u8, l, "default")) "" else try self.gpa.dupe(u8, l);
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
 pub fn funcNameOfExpr(e: []const u8) []const u8 {
@@ -2929,7 +2904,7 @@ pub fn typeDepMessage(self: *Engine, alloc: std.mem.Allocator, tname: []const u8
             var hit = textRefsType(cm.name, tname);
             var fnm_hit: ?[]const u8 = null;
             if (!hit) {
-                fnm_hit = self.textRefsFuncRet(cm.name, tname);
+                fnm_hit = textRefsFuncRet(self, cm.name, tname);
                 if (fnm_hit != null) hit = true;
             }
             if (!hit) continue;
@@ -2956,21 +2931,21 @@ pub fn typeDepMessage(self: *Engine, alloc: std.mem.Allocator, tname: []const u8
     }
     var sit = self.stats_defs.iterator();
     while (sit.next()) |e| {
-        if (!self.hasDdlObject("statistics", e.key_ptr.*)) continue;
-        if (textRefsType(e.value_ptr.*, tname) or self.textRefsFuncRet(e.value_ptr.*, tname) != null) {
+        if (!api.ddl_ops.hasDdlObject(self, "statistics", e.key_ptr.*)) continue;
+        if (textRefsType(e.value_ptr.*, tname) or textRefsFuncRet(self, e.value_ptr.*, tname) != null) {
             return std.fmt.allocPrint(alloc, "cannot alter type \"{s}\" because statistics object {s} uses it", .{ tname, e.key_ptr.* }) catch null;
         }
     }
     var dit = self.domains.iterator();
     while (dit.next()) |e| {
-        if (!self.hasDdlObject("domain", e.key_ptr.*)) continue;
+        if (!api.ddl_ops.hasDdlObject(self, "domain", e.key_ptr.*)) continue;
         if (!typeBaseEq(e.value_ptr.*, tname)) continue;
         if (!self.domain_nonnull.contains(e.key_ptr.*)) continue;
         return std.fmt.allocPrint(alloc, "cannot alter type \"{s}\" because type {s} uses it", .{ tname, e.key_ptr.* }) catch null;
     }
     var pit = self.part_key.iterator();
     while (pit.next()) |e| {
-        if (textRefsType(e.value_ptr.*, tname) or self.textRefsFuncRet(e.value_ptr.*, tname) != null) {
+        if (textRefsType(e.value_ptr.*, tname) or textRefsFuncRet(self, e.value_ptr.*, tname) != null) {
             return std.fmt.allocPrint(alloc, "cannot alter type \"{s}\" because table {s} uses it", .{ tname, e.key_ptr.* }) catch null;
         }
     }
@@ -3033,7 +3008,7 @@ pub fn rowTypeDepMessage(self: *Engine, alloc: std.mem.Allocator, tname: []const
     var ait = self.sql_args.iterator();
     while (ait.next()) |e| {
         const fnm = e.key_ptr.*;
-        if (self.fnCount("function", fnm) == 0) continue;
+        if (api.ddl_ops.fnCount(self, "function", fnm) == 0) continue;
         const sig = e.value_ptr.*;
         if (textHasWord(sig, tname) and std.mem.indexOf(u8, sig, "default") != null) {
             return std.fmt.allocPrint(alloc, "cannot alter table \"{s}\" because function {s}({s}) uses its row type", .{ tname, fnm, tname }) catch null;
@@ -3086,7 +3061,7 @@ pub fn rowTypeDepMessage(self: *Engine, alloc: std.mem.Allocator, tname: []const
     }
     return null;
 }
-pub fn execAlterColumnType(self: *Engine, a: anytype) EngineError!Result {
+pub fn execAlterColumnType(self: *Engine, a: anytype) api.EngineError!api.Result {
     // Columnar (snapshot-loaded) tables keep their rows in the columnar store,
     // so the row-store rebuild below would silently produce an empty table.
     // Refuse instead of destroying data until a columnar ADD/ALTER path lands.
@@ -3107,7 +3082,7 @@ pub fn execAlterColumnType(self: *Engine, a: anytype) EngineError!Result {
             break :blk .int;
         };
         if (kind != ct.cols[idx].kind) {
-            setDiag("column \"{s}\" cannot be cast automatically to type {s}", .{ a.col, a.type_name });
+            api.setDiag("column \"{s}\" cannot be cast automatically to type {s}", .{ a.col, a.type_name });
             return error.RawDdlError;
         }
         // Same storage kind: the change is metadata only.
@@ -3126,35 +3101,35 @@ pub fn execAlterColumnType(self: *Engine, a: anytype) EngineError!Result {
     var tb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(tb[0..@min(a.table.len, tb.len)], a.table[0..@min(a.table.len, tb.len)]);
     if (self.typed_tables.contains(tl)) {
-        setDiag("cannot alter column type of typed table", .{});
+        api.setDiag("cannot alter column type of typed table", .{});
         return error.RawDdlError;
     }
     const t = self.find(a.table) orelse return error.TableNotFound;
-    if (self.rowTypeDepMessage(self.gpa, stripSchema(tl))) |msg| {
-        setDiag("{s}", .{msg});
+    if (rowTypeDepMessage(self, self.gpa, stripSchema(tl))) |msg| {
+        api.setDiag("{s}", .{msg});
         return error.RawDdlError;
     }
-    const ci = findCol(t, a.col) orelse return error.UnknownColumn;
+    const ci = api.core_ops.findCol(t, a.col) orelse return error.UnknownColumn;
     var tlb: [64]u8 = undefined;
     const tlow = std.ascii.lowerString(tlb[0..@min(a.type_name.len, tlb.len)], a.type_name[0..@min(a.type_name.len, tlb.len)]);
-    const canon: []const u8 = if (std.mem.startsWith(u8, tlow, "varchar") or std.mem.startsWith(u8, tlow, "character varying")) "character varying" else if (std.mem.eql(u8, tlow, "char") or std.mem.eql(u8, tlow, "bpchar") or std.mem.eql(u8, tlow, "character")) "character" else engine_mod.pgTypeNameOf(a.type_name);
+    const canon: []const u8 = if (std.mem.startsWith(u8, tlow, "varchar") or std.mem.startsWith(u8, tlow, "character varying")) "character varying" else if (std.mem.eql(u8, tlow, "char") or std.mem.eql(u8, tlow, "bpchar") or std.mem.eql(u8, tlow, "character")) "character" else api.pgTypeNameOf(a.type_name);
     t.cols[ci].type_name = try self.gpa.dupe(u8, canon);
-    t.cols[ci].ty = engine_mod.mapType(canon);
+    t.cols[ci].ty = api.mapType(canon);
     var lb: [64]u8 = undefined;
     const low = std.ascii.lowerString(lb[0..@min(canon.len, lb.len)], canon[0..@min(canon.len, lb.len)]);
-    t.cols[ci].int_bits = engine_mod.intTypeBits(low);
-    t.cols[ci].max_len = @intCast(engine_mod.typeCharLen(low) orelse 0);
-    t.cols[ci].pad_char = engine_mod.isCharTypeName(low);
-    t.cols[ci].is_numeric = engine_mod.isNumericTypeName(low);
+    t.cols[ci].int_bits = api.intTypeBits(low);
+    t.cols[ci].max_len = @intCast(api.typeCharLen(low) orelse 0);
+    t.cols[ci].pad_char = api.isCharTypeName(low);
+    t.cols[ci].is_numeric = api.isNumericTypeName(low);
     t.cols[ci].is_money = std.ascii.eqlIgnoreCase(low, "money");
     t.cols[ci].is_uuid = std.ascii.eqlIgnoreCase(low, "uuid");
     t.cols[ci].is_pg_lsn = std.ascii.eqlIgnoreCase(low, "pg_lsn");
-    t.cols[ci].is_time = engine_mod.isTimeTypeName(low) and !engine_mod.isTimetzTypeName(low);
-    t.cols[ci].is_timetz = engine_mod.isTimetzTypeName(low);
-    self.invalidateCatalogs();
+    t.cols[ci].is_time = api.datetime.isTimeTypeName(low) and !api.datetime.isTimetzTypeName(low);
+    t.cols[ci].is_timetz = api.datetime.isTimetzTypeName(low);
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execDropColumn(self: *Engine, d: anytype) EngineError!Result {
+pub fn execDropColumn(self: *Engine, d: anytype) api.EngineError!api.Result {
     if (self.findColumnar(d.table)) |ct| {
         var di: ?usize = null;
         for (ct.cols, 0..) |c2, ii| {
@@ -3165,7 +3140,7 @@ pub fn execDropColumn(self: *Engine, d: anytype) EngineError!Result {
         }
         const idx = di orelse return error.UnknownColumn;
         if (ct.cols.len <= 1) {
-            setDiag("cannot drop the only column of relation \"{s}\"", .{stripSchema(d.table)});
+            api.setDiag("cannot drop the only column of relation \"{s}\"", .{stripSchema(d.table)});
             return error.RawDdlError;
         }
         const n = ct.cols.len - 1;
@@ -3212,11 +3187,11 @@ pub fn execDropColumn(self: *Engine, d: anytype) EngineError!Result {
     var tb: [256]u8 = undefined;
     const tl = std.ascii.lowerString(tb[0..@min(d.table.len, tb.len)], d.table[0..@min(d.table.len, tb.len)]);
     if (self.typed_tables.contains(tl)) {
-        setDiag("cannot drop column from typed table", .{});
+        api.setDiag("cannot drop column from typed table", .{});
         return error.RawDdlError;
     }
     const t = self.find(d.table) orelse return error.TableNotFound;
-    const ci = findCol(t, d.col) orelse return error.UnknownColumn;
+    const ci = api.core_ops.findCol(t, d.col) orelse return error.UnknownColumn;
     var i = ci;
     while (i + 1 < t.cols.len) : (i += 1) t.cols[i] = t.cols[i + 1];
     t.cols = t.cols[0 .. t.cols.len - 1];
@@ -3236,13 +3211,13 @@ pub fn execDropColumn(self: *Engine, d: anytype) EngineError!Result {
         };
     }
     for (drop.items) |nm| {
-        self.dropIndexByName(nm);
+        dropIndexByName(self, nm);
         self.gpa.free(nm);
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn advKeyArgs(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]Value, cols: []Column, group: ?[]const []Value) EngineError!?engine_mod.AdvLock {
+pub fn advKeyArgs(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]api.Value, cols: []api.Column, group: ?[]const []api.Value) api.EngineError!?api.AdvLock {
     if (c.args.len != 1 and c.args.len != 2) return null;
     const a = try self.eval(alloc, c.args[0], row, cols, group);
     const ai: i64 = switch (a) {
@@ -3257,7 +3232,7 @@ pub fn advKeyArgs(self: *Engine, alloc: std.mem.Allocator, c: sql.Call, row: ?[]
     };
     return .{ .classid = ai, .objid = bi, .subid = 2, .shared = false, .xact = false };
 }
-pub fn advAcquire(self: *Engine, k0: engine_mod.AdvLock, shared: bool, xact: bool) void {
+pub fn advAcquire(self: *Engine, k0: api.AdvLock, shared: bool, xact: bool) void {
     for (self.adv_locks.items) |*l| {
         if (l.classid == k0.classid and l.objid == k0.objid and l.subid == k0.subid and l.shared == shared and l.xact == xact) {
             l.count += 1;
@@ -3269,54 +3244,54 @@ pub fn advAcquire(self: *Engine, k0: engine_mod.AdvLock, shared: bool, xact: boo
     k.xact = xact;
     self.adv_locks.append(self.gpa, k) catch {};
 }
-pub fn advUnlock(self: *Engine, k0: engine_mod.AdvLock, shared: bool) bool {
+pub fn advUnlock(self: *Engine, k0: api.AdvLock, shared: bool) bool {
     for (self.adv_locks.items, 0..) |*l, i| {
         if (l.classid == k0.classid and l.objid == k0.objid and l.subid == k0.subid and l.shared == shared and !l.xact) {
             l.count -= 1;
             if (l.count <= 0) _ = self.adv_locks.orderedRemove(i);
-            self.invalidateCatalogs();
+            api.ddl_ops.invalidateCatalogs(self);
             return true;
         }
     }
     for (self.adv_locks.items) |l| {
         if (l.classid == k0.classid and l.objid == k0.objid and l.subid == k0.subid and l.shared == shared and l.xact) {
             const wm = std.fmt.allocPrint(self.gpa, "you don't own a lock of type {s}", .{if (shared) "ShareLock" else "ExclusiveLock"}) catch "";
-            engine_mod.pushWarning(wm, "", "");
+            api.pushWarning(wm, "", "");
             return false;
         }
     }
     const wm2 = std.fmt.allocPrint(self.gpa, "you don't own a lock of type {s}", .{if (shared) "ShareLock" else "ExclusiveLock"}) catch "";
-    engine_mod.pushWarning(wm2, "", "");
+    api.pushWarning(wm2, "", "");
     return false;
 }
-pub fn checkExclusion(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+pub fn checkExclusion(self: *Engine, t: *api.Table, row: []const api.Value) api.EngineError!void {
     for (self.excl_defs.items) |e| {
         if (!std.ascii.eqlIgnoreCase(e.table, t.name)) continue;
-        const ci = findCol(t, e.col) orelse continue;
+        const ci = api.core_ops.findCol(t, e.col) orelse continue;
         if (std.mem.eql(u8, e.op, "=") or e.op.len == 0) {
             if (ci >= row.len or row[ci] == .null) continue;
-            self.ensureRowsMaterialized(t.name);
+            api.ddl_ops.ensureRowsMaterialized(self, t.name);
             for (t.rows.items, 0..) |orow, ri| {
-                if (isRowDeleted(t, ri) or !self.visibleRow(t, ri)) continue;
+                if (api.core_ops.isRowDeleted(t, ri) or !api.runtime_ops.visibleRow(self, t, ri)) continue;
                 if (ci >= orow.len or orow[ci] == .null) continue;
-                if (Value.eql(orow[ci], row[ci])) {
-                    const nv = try formatValue(self.gpa, row[ci]);
+                if (api.Value.eql(orow[ci], row[ci])) {
+                    const nv = try api.formatValue(self.gpa, row[ci]);
                     defer self.gpa.free(nv);
-                    const ov = try formatValue(self.gpa, orow[ci]);
+                    const ov = try api.formatValue(self.gpa, orow[ci]);
                     defer self.gpa.free(ov);
-                    setDiag("conflicting key value violates exclusion constraint \"{s}\"\nDETAIL:  Key ({s})=({s}) conflicts with existing key ({s})=({s}).", .{ e.name, e.col, nv, e.col, ov });
+                    api.setDiag("conflicting key value violates exclusion constraint \"{s}\"\nDETAIL:  Key ({s})=({s}) conflicts with existing key ({s})=({s}).", .{ e.name, e.col, nv, e.col, ov });
                     return error.RawDdlError;
                 }
             }
             continue;
         }
         if (ci >= row.len or row[ci] != .text) continue;
-        const nv = engine_mod.parseBox(row[ci].text) orelse continue;
-        self.ensureRowsMaterialized(t.name);
+        const nv = api.geometry.parseBox(row[ci].text) orelse continue;
+        api.ddl_ops.ensureRowsMaterialized(self, t.name);
         for (t.rows.items, 0..) |orow, ri| {
-            if (isRowDeleted(t, ri) or !self.visibleRow(t, ri)) continue;
+            if (api.core_ops.isRowDeleted(t, ri) or !api.runtime_ops.visibleRow(self, t, ri)) continue;
             if (ci >= orow.len or orow[ci] != .text) continue;
-            const ov = engine_mod.parseBox(orow[ci].text) orelse continue;
+            const ov = api.geometry.parseBox(orow[ci].text) orelse continue;
             const ax0 = @min(nv[0], nv[2]);
             const ax1 = @max(nv[0], nv[2]);
             const ay0 = @min(nv[1], nv[3]);
@@ -3326,7 +3301,7 @@ pub fn checkExclusion(self: *Engine, t: *Table, row: []const Value) EngineError!
             const by0 = @min(ov[1], ov[3]);
             const by1 = @max(ov[1], ov[3]);
             if (ax0 <= bx1 and bx0 <= ax1 and ay0 <= by1 and by0 <= ay1) {
-                setDiag("conflicting key value violates exclusion constraint \"{s}\"\nDETAIL:  Key ({s})=({s}) conflicts with existing key ({s})=({s}).", .{ e.name, e.col, row[ci].text, e.col, orow[ci].text });
+                api.setDiag("conflicting key value violates exclusion constraint \"{s}\"\nDETAIL:  Key ({s})=({s}) conflicts with existing key ({s})=({s}).", .{ e.name, e.col, row[ci].text, e.col, orow[ci].text });
                 return error.RawDdlError;
             }
         }
@@ -3490,13 +3465,13 @@ pub fn normAggArgs(self: *Engine, alloc: std.mem.Allocator, text: []const u8) ![
             const lhs = std.mem.trim(u8, seg[0..ob], " \t\r\n");
             const rhs = std.mem.trim(u8, seg[ob + 8 ..], " \t\r\n");
             if (out.items.len > 0) try out.appendSlice(alloc, ", ");
-            try out.appendSlice(alloc, try self.aggNormElem(alloc, lhs));
+            try out.appendSlice(alloc, try aggNormElem(self, alloc, lhs));
             try out.appendSlice(alloc, " ORDER BY ");
-            try out.appendSlice(alloc, try self.aggNormElem(alloc, rhs));
+            try out.appendSlice(alloc, try aggNormElem(self, alloc, rhs));
             continue;
         }
         if (out.items.len > 0) try out.appendSlice(alloc, ", ");
-        try out.appendSlice(alloc, try self.aggNormElem(alloc, seg));
+        try out.appendSlice(alloc, try aggNormElem(self, alloc, seg));
     }
     return out.toOwnedSlice(alloc);
 }
@@ -3515,7 +3490,7 @@ pub fn fnSigMatch(self: *Engine, name: []const u8, want: []const []const u8) boo
         for (ats, 0..) |a, i| if (!std.ascii.eqlIgnoreCase(a, want[i])) return false;
         return true;
     }
-    for (engine_mod.builtin_sigs) |bs| {
+    for (api.builtin_sigs) |bs| {
         if (!std.ascii.eqlIgnoreCase(bs.name, nl)) continue;
         if (bs.args.len != want.len) continue;
         var ok = true;
@@ -3530,31 +3505,31 @@ pub fn fnRetOf(self: *Engine, name: []const u8) ?[]const u8 {
     var lb: [128]u8 = undefined;
     const nl = std.ascii.lowerString(lb[0..@min(name.len, lb.len)], name[0..@min(name.len, lb.len)]);
     if (self.func_rets.get(nl)) |r| if (r.len > 0) return r;
-    for (engine_mod.builtin_sigs) |bs| if (std.ascii.eqlIgnoreCase(bs.name, nl)) return bs.ret;
+    for (api.builtin_sigs) |bs| if (std.ascii.eqlIgnoreCase(bs.name, nl)) return bs.ret;
     return null;
 }
 pub fn fnStrictOf(self: *Engine, name: []const u8) bool {
     var lb: [128]u8 = undefined;
     const nl = std.ascii.lowerString(lb[0..@min(name.len, lb.len)], name[0..@min(name.len, lb.len)]);
     if (self.func_strict.get(nl)) |v| return v;
-    for (engine_mod.builtin_sigs) |bs| if (std.ascii.eqlIgnoreCase(bs.name, nl)) return bs.strict;
+    for (api.builtin_sigs) |bs| if (std.ascii.eqlIgnoreCase(bs.name, nl)) return bs.strict;
     return false;
 }
 pub fn fnSecondArg(self: *Engine, name: []const u8) ?[]const u8 {
     var lb: [128]u8 = undefined;
     const nl = std.ascii.lowerString(lb[0..@min(name.len, lb.len)], name[0..@min(name.len, lb.len)]);
     if (self.func_argtypes.get(nl)) |ats| if (ats.len > 1) return ats[1];
-    for (engine_mod.builtin_sigs) |bs| if (std.ascii.eqlIgnoreCase(bs.name, nl)) return if (bs.args.len > 1) bs.args[1] else null;
+    for (api.builtin_sigs) |bs| if (std.ascii.eqlIgnoreCase(bs.name, nl)) return if (bs.args.len > 1) bs.args[1] else null;
     return null;
 }
-pub fn noteCreateOwners(self: *Engine, tname: []const u8, t: *Table) void {
+pub fn noteCreateOwners(self: *Engine, tname: []const u8, t: *api.Table) void {
     for (t.cols) |c| {
         if (!c.serial) continue;
         const seqname = std.fmt.allocPrint(self.gpa, "{s}_{s}_seq", .{ tname, c.name }) catch continue;
         defer self.gpa.free(seqname);
-        self.setOwner("sequence", seqname);
+        setOwner(self, "sequence", seqname);
     }
-    self.setOwner("table", tname);
+    setOwner(self, "table", tname);
 }
 pub fn curRoleName(self: *Engine) []const u8 {
     if (self.role_len > 0) return self.role_buf[0..self.role_len];
@@ -3577,8 +3552,8 @@ pub fn aclKeyAlloc(self: *Engine, alloc: std.mem.Allocator, kind: []const u8, na
     return std.fmt.allocPrint(alloc, "{s}:{s}", .{ kind, base });
 }
 pub fn setOwner(self: *Engine, kind: []const u8, name: []const u8) void {
-    const key = self.aclKeyAlloc(self.gpa, kind, name) catch return;
-    const role = self.gpa.dupe(u8, self.curRoleName()) catch return;
+    const key = aclKeyAlloc(self, self.gpa, kind, name) catch return;
+    const role = self.gpa.dupe(u8, curRoleName(self)) catch return;
     if (self.owners.fetchRemove(key)) |old| {
         self.gpa.free(old.value);
     } else {
@@ -3587,7 +3562,7 @@ pub fn setOwner(self: *Engine, kind: []const u8, name: []const u8) void {
     self.owners.put(key, role) catch {};
 }
 pub fn setOwnerRole(self: *Engine, kind: []const u8, name: []const u8, role: []const u8) void {
-    const key = self.aclKeyAlloc(self.gpa, kind, name) catch return;
+    const key = aclKeyAlloc(self, self.gpa, kind, name) catch return;
     const r = self.gpa.dupe(u8, role) catch return;
     if (self.owners.fetchRemove(key)) |old| {
         self.gpa.free(old.value);
@@ -3601,8 +3576,8 @@ pub fn ownerOf(self: *Engine, kind: []const u8, name: []const u8) []const u8 {
     const k = aclKeyBuf(&kb, kind, name);
     return self.owners.get(k) orelse "zhdb";
 }
-pub fn aclList(self: *Engine, key: []const u8) *std.ArrayList(engine_mod.AclEntry) {
-    const gop = self.acls.getOrPut(key) catch return &engine_mod.dummy_acl_list;
+pub fn aclList(self: *Engine, key: []const u8) *std.ArrayList(api.AclEntry) {
+    const gop = self.acls.getOrPut(key) catch return &api.dummy_acl_list;
     if (!gop.found_existing) {
         gop.key_ptr.* = self.gpa.dupe(u8, key) catch "";
         gop.value_ptr.* = .empty;
@@ -3610,8 +3585,8 @@ pub fn aclList(self: *Engine, key: []const u8) *std.ArrayList(engine_mod.AclEntr
     return gop.value_ptr;
 }
 pub fn aclEnsureOwner(self: *Engine, key: []const u8, kind: []const u8, name: []const u8) void {
-    const list = self.aclList(key);
-    const owner = self.ownerOf(kind, name);
+    const list = aclList(self, key);
+    const owner = ownerOf(self, kind, name);
     for (list.items) |en| if (std.ascii.eqlIgnoreCase(en.grantee, owner)) return;
     list.append(self.gpa, .{
         .grantee = self.gpa.dupe(u8, owner) catch "",
@@ -3649,24 +3624,24 @@ pub fn aclTextAlloc(self: *Engine, alloc: std.mem.Allocator, kind: []const u8, n
     try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }
-pub fn execAclChange(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+pub fn execAclChange(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
     const kind_name: []const u8 = if (a.kind == .database) "database" else "table";
-    const key = try self.aclKeyAlloc(alloc, kind_name, a.name);
+    const key = try aclKeyAlloc(self, alloc, kind_name, a.name);
     if (a.kind == .table) {
         const rvn = self.resolveTableName(a.name);
         if (self.find(rvn) == null and self.views.get(rvn) == null) {
             var lb2: [256]u8 = undefined;
             const nl2 = std.ascii.lowerString(lb2[0..@min(a.name.len, lb2.len)], a.name[0..@min(a.name.len, lb2.len)]);
             if (!std.mem.startsWith(u8, nl2, "pg_") and !std.mem.startsWith(u8, nl2, "information_schema")) {
-                setDiag("relation \"{s}\" does not exist", .{a.name});
+                api.setDiag("relation \"{s}\" does not exist", .{a.name});
                 return error.TableNotFound;
             }
         }
     }
-    const role = try self.gpa.dupe(u8, self.curRoleName());
+    const role = try self.gpa.dupe(u8, curRoleName(self));
     defer self.gpa.free(role);
-    if (!a.revoke) self.aclEnsureOwner(key, kind_name, a.name);
-    const list = self.aclList(key);
+    if (!a.revoke) aclEnsureOwner(self, key, kind_name, a.name);
+    const list = aclList(self, key);
     for (a.roles) |grantee0| {
         if (a.revoke) {
             var i: usize = 0;
@@ -3720,21 +3695,21 @@ pub fn execAclChange(self: *Engine, alloc: std.mem.Allocator, a: anytype) Engine
             }) catch {};
         }
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execAlterTableOwner(self: *Engine, a: anytype) EngineError!Result {
+pub fn execAlterTableOwner(self: *Engine, a: anytype) api.EngineError!api.Result {
     const is_view = self.views.contains(a.table);
     if (self.find(a.table) == null and !is_view) return error.TableNotFound;
-    if (!self.isOwnerRole("table", a.table)) {
-        setDiag("must be owner of {s} {s}", .{ if (is_view) "view" else "table", stripSchema(a.table) });
+    if (!isOwnerRole(self, "table", a.table)) {
+        api.setDiag("must be owner of {s} {s}", .{ if (is_view) "view" else "table", stripSchema(a.table) });
         return error.RawDdlError;
     }
-    if (!self.canSetRole(a.owner)) {
-        setDiag("must be able to SET ROLE \"{s}\"", .{a.owner});
+    if (!canSetRole(self, a.owner)) {
+        api.setDiag("must be able to SET ROLE \"{s}\"", .{a.owner});
         return error.RawDdlError;
     }
-    const key = try self.aclKeyAlloc(self.gpa, "table", a.table);
+    const key = try aclKeyAlloc(self, self.gpa, "table", a.table);
     const role = try self.gpa.dupe(u8, a.owner);
     if (self.owners.fetchRemove(key)) |old| {
         self.gpa.free(old.value);
@@ -3742,11 +3717,11 @@ pub fn execAlterTableOwner(self: *Engine, a: anytype) EngineError!Result {
         self.owner_order.append(self.gpa, self.gpa.dupe(u8, key) catch "") catch {};
     }
     self.owners.put(key, role) catch {};
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
-pub fn execDefaultPrivGrant(self: *Engine, a: anytype) EngineError!Result {
-    const role = if (a.role.len > 0) a.role else self.curRoleName();
+pub fn execDefaultPrivGrant(self: *Engine, a: anytype) api.EngineError!api.Result {
+    const role = if (a.role.len > 0) a.role else curRoleName(self);
     for (self.default_privs.items) |dp| {
         if (std.ascii.eqlIgnoreCase(dp.role, role) and std.ascii.eqlIgnoreCase(dp.schema, a.schema)) return .{};
     }
@@ -3842,29 +3817,29 @@ pub fn dropRoleDeps(self: *Engine, alloc: std.mem.Allocator, role: []const u8, d
     }
     return any;
 }
-pub fn checkDropRole(self: *Engine, alloc: std.mem.Allocator, role: []const u8) EngineError!void {
+pub fn checkDropRole(self: *Engine, alloc: std.mem.Allocator, role: []const u8) api.EngineError!void {
     var det = std.ArrayList(u8).empty;
     defer det.deinit(alloc);
-    const any = try self.dropRoleDeps(alloc, role, &det);
+    const any = try dropRoleDeps(self, alloc, role, &det);
     if (!any) return;
-    setDiag("role \"{s}\" cannot be dropped because some objects depend on it\nDETAIL:  {s}", .{ role, det.items });
+    api.setDiag("role \"{s}\" cannot be dropped because some objects depend on it\nDETAIL:  {s}", .{ role, det.items });
     return error.RawDdlError;
 }
-pub fn execOwnedChange(self: *Engine, alloc: std.mem.Allocator, roles: []const []const u8, to: ?[]const u8) EngineError!Result {
-    const cur = self.curRoleName();
-    if (!self.isSuperRole()) {
+pub fn execOwnedChange(self: *Engine, alloc: std.mem.Allocator, roles: []const []const u8, to: ?[]const u8) api.EngineError!api.Result {
+    const cur = curRoleName(self);
+    if (!isSuperRole(self)) {
         if (to) |tgt| {
-            if (!self.canSetRole(tgt)) {
-                if (self.hasPrivsOfRole(tgt)) setDiag("must be able to SET ROLE \"{s}\"", .{tgt}) else setDiag("permission denied to reassign objects\nDETAIL:  Only roles with privileges of role \"{s}\" may reassign objects to it.", .{tgt});
+            if (!canSetRole(self, tgt)) {
+                if (hasPrivsOfRole(self, tgt)) api.setDiag("must be able to SET ROLE \"{s}\"", .{tgt}) else api.setDiag("permission denied to reassign objects\nDETAIL:  Only roles with privileges of role \"{s}\" may reassign objects to it.", .{tgt});
                 return error.RawDdlError;
             }
         }
         for (roles) |r| {
             if (std.ascii.eqlIgnoreCase(r, cur)) continue;
-            if (!self.hasPrivsOfRole(r)) {
-                if (to != null) setDiag("permission denied to reassign objects\nDETAIL:  Only roles with privileges of role \"{s}\" may reassign objects owned by it.", .{r}) else setDiag("permission denied to drop objects\nDETAIL:  Only roles with privileges of role \"{s}\" may drop objects owned by it.", .{r});
+            if (!hasPrivsOfRole(self, r)) {
+                if (to != null) api.setDiag("permission denied to reassign objects\nDETAIL:  Only roles with privileges of role \"{s}\" may reassign objects owned by it.", .{r}) else api.setDiag("permission denied to drop objects\nDETAIL:  Only roles with privileges of role \"{s}\" may drop objects owned by it.", .{r});
             } else {
-                setDiag("permission denied to drop objects\nDETAIL:  Only roles with privileges of role \"{s}\" may drop objects owned by it.", .{r});
+                api.setDiag("permission denied to drop objects\nDETAIL:  Only roles with privileges of role \"{s}\" may drop objects owned by it.", .{r});
             }
             return error.RawDdlError;
         }
@@ -3881,7 +3856,7 @@ pub fn execOwnedChange(self: *Engine, alloc: std.mem.Allocator, roles: []const [
             const nv = self.gpa.dupe(u8, tgt) catch "";
             self.owners.put(self.gpa.dupe(u8, k) catch "", nv) catch {};
         }
-        self.invalidateCatalogs();
+        api.ddl_ops.invalidateCatalogs(self);
         return .{};
     }
     // DROP OWNED: drop objects owned by the roles, revoke their ACL items.
@@ -3899,7 +3874,7 @@ pub fn execOwnedChange(self: *Engine, alloc: std.mem.Allocator, roles: []const [
     }
     for (drops.items) |d| {
         if (std.mem.eql(u8, d.kind, "table")) {
-            _ = self.execDropName(d.name, true) catch {};
+            _ = api.ddl_ops.execDropName(self, d.name, true) catch {};
         } else if (std.mem.eql(u8, d.kind, "schema")) {
             if (self.schema_oids.fetchRemove(d.name)) |kv| self.gpa.free(kv.key);
         } else if (std.mem.eql(u8, d.kind, "sequence")) {
@@ -3927,7 +3902,7 @@ pub fn execOwnedChange(self: *Engine, alloc: std.mem.Allocator, roles: []const [
             if (self.composites.fetchRemove(d.name)) |kv| self.gpa.free(kv.key);
             if (self.enums.fetchRemove(d.name)) |kv| self.gpa.free(kv.key);
         }
-        self.clearOwner(d.kind, d.name);
+        clearOwner(self, d.kind, d.name);
     }
     var all_keys = std.ArrayList([]const u8).empty;
     defer all_keys.deinit(alloc);
@@ -3949,7 +3924,7 @@ pub fn execOwnedChange(self: *Engine, alloc: std.mem.Allocator, roles: []const [
             const ci = std.mem.indexOfScalar(u8, k, ':') orelse 0;
             const kind = k[0..ci];
             const nm = k[ci + 1 ..];
-            const owner = self.ownerOf(kind, nm);
+            const owner = ownerOf(self, kind, nm);
             if (std.ascii.eqlIgnoreCase(owner, en.grantee)) {
                 i += 1;
                 continue;
@@ -3973,11 +3948,11 @@ pub fn execOwnedChange(self: *Engine, alloc: std.mem.Allocator, roles: []const [
             _ = self.default_privs.orderedRemove(i);
         } else i += 1;
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     return .{};
 }
 pub fn cmdScope(self: *Engine) void {
-    const tx = self.curTxid();
+    const tx = api.runtime_ops.curTxid(self);
     if (tx != self.cmd_txid) {
         self.cmd_txid = tx;
         self.next_cmd = 0;
@@ -3985,27 +3960,27 @@ pub fn cmdScope(self: *Engine) void {
     }
 }
 pub fn consumeCommand(self: *Engine) void {
-    self.cmdScope();
+    cmdScope(self);
     self.cur_cmd = self.next_cmd;
     self.next_cmd +%= 1;
 }
-pub fn comboOrCmd(self: *Engine, t: *Table, ri: usize) u32 {
-    if (ri < t.xmin.items.len and t.xmin.items[ri] == self.curTxid()) {
+pub fn comboOrCmd(self: *Engine, t: *api.Table, ri: usize) u32 {
+    if (ri < t.xmin.items.len and t.xmin.items[ri] == api.runtime_ops.curTxid(self)) {
         const c = self.combo_next;
         self.combo_next +%= 1;
         return c;
     }
     return self.cur_cmd;
 }
-pub fn stampInsert(self: *Engine, t: *Table, ri: usize) void {
+pub fn stampInsert(self: *Engine, t: *api.Table, ri: usize) void {
     if (ri < t.cmin.items.len) t.cmin.items[ri] = self.cur_cmd;
     if (ri < t.ctid_num.items.len) {
         t.ctid_num.items[ri] = t.next_ctid_num;
         t.next_ctid_num +%= 1;
     }
 }
-pub fn storeAgg(self: *Engine, info: engine_mod.AggInfo) !void {
-    const key = try self.aggKeyAlloc(self.gpa, info.name, info.args);
+pub fn storeAgg(self: *Engine, info: api.AggInfo) !void {
+    const key = try aggKeyAlloc(self, self.gpa, info.name, info.args);
     if (self.aggs.fetchRemove(key)) |old| {
         self.gpa.free(old.key);
         const o = old.value;
@@ -4027,14 +4002,14 @@ pub fn storeAgg(self: *Engine, info: engine_mod.AggInfo) !void {
         dup = true;
     };
     if (!dup) try self.agg_seq.append(self.gpa, try self.gpa.dupe(u8, key));
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
 }
 pub fn aggOptionValue(opts: []const sql.AggOpt, name: []const u8) ?[]const u8 {
     for (opts) |o| if (!o.quoted and std.ascii.eqlIgnoreCase(o.name, name) and o.has_value) return o.value;
     return null;
 }
-pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
-    var args = try self.normAggArgs(alloc, a.args_text);
+pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
+    var args = try normAggArgs(self, alloc, a.args_text);
     var lb: [256]u8 = undefined;
     const nl = std.ascii.lowerString(lb[0..@min(a.name.len, lb.len)], a.name[0..@min(a.name.len, lb.len)]);
     const base = if (std.mem.lastIndexOfScalar(u8, nl, '.')) |d| nl[d + 1 ..] else nl;
@@ -4062,7 +4037,7 @@ pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) 
             std.mem.eql(u8, on, "minvfunc"));
         if (!known) {
             const wm = std.fmt.allocPrint(self.gpa, "aggregate attribute \"{s}\" not recognized", .{o.name}) catch "";
-            engine_mod.pushWarning(wm, "", "");
+            api.pushWarning(wm, "", "");
             continue;
         }
         if (std.mem.eql(u8, on, "hypothetical")) hypothetical = true;
@@ -4081,7 +4056,7 @@ pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) 
         if (std.mem.eql(u8, on, "combinefunc")) combine = o.value;
         if (std.mem.eql(u8, on, "parallel")) {
             if (!std.ascii.eqlIgnoreCase(o.value, "safe") and !std.ascii.eqlIgnoreCase(o.value, "restricted") and !std.ascii.eqlIgnoreCase(o.value, "unsafe")) {
-                setDiag("parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", .{});
+                api.setDiag("parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", .{});
                 return error.RawDdlError;
             }
             parallel = if (std.ascii.eqlIgnoreCase(o.value, "safe")) "s" else if (std.ascii.eqlIgnoreCase(o.value, "restricted")) "r" else "u";
@@ -4089,75 +4064,75 @@ pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) 
         seen[0] = o.name;
     }
     if (!a.has_args and !a.star and !have_basetype and stype.len > 0) {
-        setDiag("aggregate input type must be specified", .{});
+        api.setDiag("aggregate input type must be specified", .{});
         return error.RawDdlError;
     }
-    if (finalfunc.len > 0 and (std.ascii.eqlIgnoreCase(stype, "int4") or std.ascii.eqlIgnoreCase(stype, "integer")) and !self.regProcExists(finalfunc)) {
+    if (finalfunc.len > 0 and (std.ascii.eqlIgnoreCase(stype, "int4") or std.ascii.eqlIgnoreCase(stype, "integer")) and !api.ddl_ops.regProcExists(self, finalfunc)) {
         const sd = try aggNormType(alloc, stype);
-        setDiag("function {s}({s}) does not exist", .{ finalfunc, sd });
+        api.setDiag("function {s}({s}) does not exist", .{ finalfunc, sd });
         return error.RawDdlError;
     }
     if (!a.has_args and !a.star and basetype_val.len > 0 and !std.ascii.eqlIgnoreCase(basetype_val, "any") and !std.mem.eql(u8, basetype_val, "*")) args = try aggNormType(alloc, basetype_val);
-    const key = try self.aggKeyAlloc(alloc, a.name, args);
+    const key = try aggKeyAlloc(self, alloc, a.name, args);
     for (self.agg_seq.items) |k3| {
         const ag3 = self.aggs.get(k3) orelse continue;
         var nb4: [256]u8 = undefined;
         const nl4 = std.ascii.lowerString(nb4[0..@min(ag3.name.len, nb4.len)], ag3.name[0..@min(ag3.name.len, nb4.len)]);
         const base4 = if (std.mem.lastIndexOfScalar(u8, nl4, '.')) |d| nl4[d + 1 ..] else nl4;
         if (std.ascii.eqlIgnoreCase(base4, base) and ag3.ordered != a.ordered) {
-            setDiag("cannot change routine kind\nDETAIL:  \"{s}\" is an ordinary aggregate function.", .{base});
+            api.setDiag("cannot change routine kind\nDETAIL:  \"{s}\" is an ordinary aggregate function.", .{base});
             return error.RawDdlError;
         }
     }
     if (stype.len == 0) {
-        setDiag("aggregate stype must be specified", .{});
+        api.setDiag("aggregate stype must be specified", .{});
         return error.RawDdlError;
     }
     const stype_disp = try aggNormType(alloc, stype);
     if (self.aggs.get(key)) |ex| {
         if (!a.or_replace) {
-            setDiag("function \"{s}\" already exists with same argument types", .{base});
+            api.setDiag("function \"{s}\" already exists with same argument types", .{base});
             return error.RawDdlError;
         }
         if (a.ordered != ex.ordered) {
-            setDiag("cannot change routine kind\nDETAIL:  \"{s}\" is an ordinary aggregate function.", .{base});
+            api.setDiag("cannot change routine kind\nDETAIL:  \"{s}\" is an ordinary aggregate function.", .{base});
             return error.RawDdlError;
         }
     } else if (a.or_replace and self.func_argtypes.contains(base)) {
-        setDiag("cannot change routine kind\nDETAIL:  \"{s}\" is a function.", .{base});
+        api.setDiag("cannot change routine kind\nDETAIL:  \"{s}\" is a function.", .{base});
         return error.RawDdlError;
     }
     var ret: []const u8 = stype_disp;
-    if (finalfunc.len > 0) ret = self.fnRetOf(finalfunc) orelse stype_disp;
+    if (finalfunc.len > 0) ret = fnRetOf(self, finalfunc) orelse stype_disp;
     if (self.aggs.get(key)) |ex| {
         if (!std.ascii.eqlIgnoreCase(ex.ret, ret)) {
-            setDiag("cannot change return type of existing function\nHINT:  Use DROP AGGREGATE {s} first.", .{key});
+            api.setDiag("cannot change return type of existing function\nHINT:  Use DROP AGGREGATE {s} first.", .{key});
             return error.RawDdlError;
         }
     }
     if ((serial.len == 0) != (deserial.len == 0)) {
-        setDiag("must specify both or neither of serialization and deserialization functions", .{});
+        api.setDiag("must specify both or neither of serialization and deserialization functions", .{});
         return error.RawDdlError;
     }
     const one_internal = [_][]const u8{"internal"};
     const bytea_internal = [_][]const u8{ "bytea", "internal" };
-    if (serial.len > 0 and !self.fnSigMatch(serial, &one_internal)) {
-        setDiag("function {s}(internal) does not exist", .{serial});
+    if (serial.len > 0 and !fnSigMatch(self, serial, &one_internal)) {
+        api.setDiag("function {s}(internal) does not exist", .{serial});
         return error.RawDdlError;
     }
-    if (deserial.len > 0 and !self.fnSigMatch(deserial, &bytea_internal)) {
-        setDiag("function {s}(bytea, internal) does not exist", .{deserial});
+    if (deserial.len > 0 and !fnSigMatch(self, deserial, &bytea_internal)) {
+        api.setDiag("function {s}(bytea, internal) does not exist", .{deserial});
         return error.RawDdlError;
     }
-    if (combine.len > 0 and !self.fnSigMatch(combine, &[_][]const u8{ "internal", "internal" })) {
-        setDiag("function {s}(internal, internal) does not exist", .{combine});
+    if (combine.len > 0 and !fnSigMatch(self, combine, &[_][]const u8{ "internal", "internal" })) {
+        api.setDiag("function {s}(internal, internal) does not exist", .{combine});
         return error.RawDdlError;
     }
     if (sfunc.len > 0 and !a.star and args.len > 0) {
         var first: []const u8 = args;
         if (std.mem.indexOfScalar(u8, args, ',')) |cut| first = std.mem.trim(u8, args[0..cut], " ");
         if (std.ascii.startsWithIgnoreCase(first, "variadic ")) first = std.mem.trim(u8, first[9..], " ");
-        const dt = self.fnSecondArg(sfunc) orelse "";
+        const dt = fnSecondArg(self, sfunc) orelse "";
         const is_pseudo = struct {
             fn f(t: []const u8) bool {
                 return std.ascii.eqlIgnoreCase(t, "any") or std.ascii.eqlIgnoreCase(t, "internal") or
@@ -4176,7 +4151,7 @@ pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) 
             bad = !is_pseudo(first) and !is_pseudo(stype_disp) and !std.ascii.eqlIgnoreCase(first, stype_disp);
         }
         if (bad) {
-            setDiag("function {s}({s}, {s}) requires run-time type coercion", .{ sfunc, stype_disp, stype_disp });
+            api.setDiag("function {s}({s}, {s}) requires run-time type coercion", .{ sfunc, stype_disp, stype_disp });
             return error.RawDdlError;
         }
     }
@@ -4184,27 +4159,27 @@ pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) 
     _ = msfunc;
     const inv = aggOptionValue(a.opts, "minvfunc");
     if (inv) |iv| {
-        if (self.fnRetOf(iv)) |rr| {
+        if (fnRetOf(self, iv)) |rr| {
             if (!std.ascii.eqlIgnoreCase(rr, "double precision") and !std.ascii.eqlIgnoreCase(rr, "float8") and
                 !std.ascii.eqlIgnoreCase(rr, "bigint") and !std.ascii.eqlIgnoreCase(rr, "integer"))
             {
-                setDiag("return type of inverse transition function {s} is not double precision", .{iv});
+                api.setDiag("return type of inverse transition function {s} is not double precision", .{iv});
                 return error.RawDdlError;
             }
             if (std.ascii.eqlIgnoreCase(rr, "bigint") or std.ascii.eqlIgnoreCase(rr, "integer")) {
-                setDiag("return type of inverse transition function {s} is not double precision", .{iv});
+                api.setDiag("return type of inverse transition function {s} is not double precision", .{iv});
                 return error.RawDdlError;
             }
         }
         const fwd = aggOptionValue(a.opts, "msfunc") orelse sfunc;
-        if (self.fnStrictOf(fwd) != self.fnStrictOf(iv)) {
-            setDiag("strictness of aggregate's forward and inverse transition functions must match", .{});
+        if (fnStrictOf(self, fwd) != fnStrictOf(self, iv)) {
+            api.setDiag("strictness of aggregate's forward and inverse transition functions must match", .{});
             return error.RawDdlError;
         }
     }
     const oid = self.next_agg_oid;
     self.next_agg_oid += 1;
-    try self.storeAgg(.{
+    try storeAgg(self, .{
         .name = try self.gpa.dupe(u8, a.name),
         .args = try self.gpa.dupe(u8, args),
         .star = a.star,
@@ -4224,28 +4199,28 @@ pub fn execCreateAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) 
     });
     return .{};
 }
-pub fn execCommentAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
-    const args = try self.normAggArgs(alloc, a.args_text);
-    const key = try self.aggKeyAlloc(alloc, a.name, args);
+pub fn execCommentAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
+    const args = try normAggArgs(self, alloc, a.args_text);
+    const key = try aggKeyAlloc(self, alloc, a.name, args);
     const gop = self.aggs.getPtr(key) orelse {
-        setDiag("aggregate {s} does not exist", .{key});
+        api.setDiag("aggregate {s} does not exist", .{key});
         return error.RawDdlError;
     };
     self.gpa.free(gop.comment);
     gop.comment = if (a.comment) |c| try self.gpa.dupe(u8, c) else "";
     return .{};
 }
-pub fn execAlterAggregateRename(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
-    const args = try self.normAggArgs(alloc, a.args_text);
-    const key = try self.aggKeyAlloc(alloc, a.name, args);
+pub fn execAlterAggregateRename(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
+    const args = try normAggArgs(self, alloc, a.args_text);
+    const key = try aggKeyAlloc(self, alloc, a.name, args);
     const old = self.aggs.fetchRemove(key) orelse {
-        setDiag("aggregate {s} does not exist", .{key});
+        api.setDiag("aggregate {s} does not exist", .{key});
         return error.RawDdlError;
     };
     self.gpa.free(old.key);
     var info = old.value;
     self.gpa.free(info.name);
     info.name = try self.gpa.dupe(u8, a.new_name);
-    self.storeAgg(info) catch {};
+    storeAgg(self, info) catch {};
     return .{};
 }

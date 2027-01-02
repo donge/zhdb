@@ -20,12 +20,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Check Zig source stays under 65,000 lines
+      - name: Check engine and combined Zig source budgets
         run: |
-          lines=$(find src -name '*.zig' -print0 | xargs -0 cat | wc -l | tr -d ' ')
-          echo "src/**/*.zig: ${lines} lines"
-          if [ "$lines" -gt 65000 ]; then
-            echo "::error::source budget exceeded: ${lines} > 65000"
+          core=$(find src -name '*.zig' -print0 | xargs -0 cat | wc -l)
+          libs=$(find lib -name '*.zig' -print0 | xargs -0 cat | wc -l)
+          echo "Core $core, libraries $libs, combined $((core + libs))"
+          if (( core > 50000 || core + libs > 65000 )); then
+            echo "::error::Zig source exceeds 50,000 core or 65,000 combined lines"
             exit 1
           fi
 

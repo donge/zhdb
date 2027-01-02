@@ -1,38 +1,23 @@
 const std = @import("std");
-const engine_mod = @import("../engine.zig");
-const Engine = engine_mod.Engine;
-const sql = @import("../sql.zig");
-const columnar = @import("../columnar.zig");
-const Table = engine_mod.Table;
-const Column = engine_mod.Column;
-const Value = engine_mod.Value;
-const Result = engine_mod.Result;
-const EngineError = engine_mod.EngineError;
-const ColumnDef = engine_mod.ColumnDef;
-const findCol = engine_mod.findCol;
-const findColSlice = engine_mod.findColSlice;
-const formatValue = engine_mod.formatValue;
-const setDiag = engine_mod.setDiag;
-const oneText = engine_mod.oneText;
-const materializeRow = engine_mod.materializeRow;
-const isRowDeleted = engine_mod.isRowDeleted;
-const stripSchema = Engine.stripSchema;
-const exprName = engine_mod.exprName;
+const api = @import("../engine.zig");
+const Engine = api.Engine;
+const sql = @import("zhdb-sql");
+const columnar = @import("zhdb-columnar");
 
-pub fn execDropAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) EngineError!Result {
+pub fn execDropAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) api.EngineError!api.Result {
     if (!a.if_exists) {
     var ait = std.mem.splitScalar(u8, a.args_text, ',');
     while (ait.next()) |raw| {
         const t = std.mem.trim(u8, raw, " \t\r\n");
         if (t.len == 0 or std.mem.eql(u8, t, "*")) continue;
-        if (!self.regTypeKnown(t)) {
-            setDiag("type \"{s}\" does not exist", .{t});
+        if (!api.ddl_ops.regTypeKnown(self, t)) {
+            api.setDiag("type \"{s}\" does not exist", .{t});
             return error.RawDdlError;
         }
     }
     }
-    const args = try self.normAggArgs(alloc, a.args_text);
-    const key = try self.aggKeyAlloc(alloc, a.name, args);
+    const args = try api.catalog_ops.normAggArgs(self, alloc, a.args_text);
+    const key = try api.catalog_ops.aggKeyAlloc(self, alloc, a.name, args);
     if (self.aggs.fetchRemove(key)) |old| {
         self.gpa.free(old.key);
         const o = old.value;
@@ -54,15 +39,15 @@ pub fn execDropAggregate(self: *Engine, alloc: std.mem.Allocator, a: anytype) En
                 _ = self.agg_seq.orderedRemove(si);
             } else si += 1;
         }
-        self.invalidateCatalogs();
+        api.ddl_ops.invalidateCatalogs(self);
         return .{};
     }
     if (a.if_exists) return .{};
-    setDiag("aggregate {s} does not exist", .{key});
+    api.setDiag("aggregate {s} does not exist", .{key});
     return error.RawDdlError;
 }
 pub fn recordRule(self: *Engine, txt: []const u8, name: []const u8, rel: []const u8) void {
-    const on_i = Engine.ciIndex(txt, " on ") orelse return;
+    const on_i = api.ddl_ops.ciIndex(txt, " on ") orelse return;
     var rest = std.mem.trim(u8, txt[on_i + 4 ..], " \t\r\n");
     var ev_end: usize = 0;
     while (ev_end < rest.len and !std.ascii.isWhitespace(rest[ev_end])) ev_end += 1;
@@ -70,9 +55,9 @@ pub fn recordRule(self: *Engine, txt: []const u8, name: []const u8, rel: []const
     const event = rest[0..ev_end];
     rest = rest[ev_end..];
     var cond = false;
-    const do_i = Engine.ciIndex(rest, " do ") orelse return;
+    const do_i = api.ddl_ops.ciIndex(rest, " do ") orelse return;
     const before_do = rest[0..do_i];
-    if (Engine.ciIndex(before_do, " where ") != null) cond = true;
+    if (api.ddl_ops.ciIndex(before_do, " where ") != null) cond = true;
     var tail = std.mem.trim(u8, rest[do_i + 4 ..], " \t\r\n");
     var also = false;
     if (std.ascii.startsWithIgnoreCase(tail, "also")) {
@@ -101,20 +86,20 @@ pub fn recordRule(self: *Engine, txt: []const u8, name: []const u8, rel: []const
     self.rules.put(key, .{ .name = nm, .event = ev, .table = tb2, .also = also, .nothing = nothing, .multi = multi, .conditional = cond, .utility = util }) catch {};
 }
 pub fn recordTrigger(self: *Engine, txt: []const u8, name: []const u8, rel: []const u8) void {
-    const on_i = Engine.ciIndex(txt, " on ") orelse return;
+    const on_i = api.ddl_ops.ciIndex(txt, " on ") orelse return;
     const head = txt[0..on_i];
-    const before = Engine.ciIndex(head, " before ") != null;
-    const ins = Engine.ciIndex(head, "insert") != null;
-    const upd = Engine.ciIndex(head, "update") != null;
-    const del = Engine.ciIndex(head, "delete") != null;
+    const before = api.ddl_ops.ciIndex(head, " before ") != null;
+    const ins = api.ddl_ops.ciIndex(head, "insert") != null;
+    const upd = api.ddl_ops.ciIndex(head, "update") != null;
+    const del = api.ddl_ops.ciIndex(head, "delete") != null;
     var rest = std.mem.trim(u8, txt[on_i + 4 ..], " \t\r\n");
     var te: usize = 0;
     while (te < rest.len and !std.ascii.isWhitespace(rest[te])) te += 1;
     rest = rest[te..];
     var func: []const u8 = "";
-    if (Engine.ciIndex(rest, "execute")) |ex| {
+    if (api.ddl_ops.ciIndex(rest, "execute")) |ex| {
         var tail = rest[ex + 7 ..];
-        if (Engine.ciIndex(tail, "procedure")) |pp| tail = tail[pp + 9 ..] else if (Engine.ciIndex(tail, "function")) |pf| tail = tail[pf + 8 ..];
+        if (api.ddl_ops.ciIndex(tail, "procedure")) |pp| tail = tail[pp + 9 ..] else if (api.ddl_ops.ciIndex(tail, "function")) |pf| tail = tail[pf + 8 ..];
         var ft = std.mem.trim(u8, tail, " \t\r\n");
         var fe: usize = 0;
         while (fe < ft.len and (std.ascii.isAlphanumeric(ft[fe]) or ft[fe] == '_' or ft[fe] == '.')) fe += 1;
@@ -134,7 +119,7 @@ pub fn recordTrigger(self: *Engine, txt: []const u8, name: []const u8, rel: []co
     self.triggers.put(key, .{ .name = nm, .table = tb, .func = fnm, .before = before, .insert = ins, .update = upd, .delete = del }) catch {};
 }
 pub fn dropRuleTrigger(self: *Engine, kind: []const u8, rel: []const u8, nm: []const u8) void {
-    if (engine_mod.eqi(kind, "rule")) {
+    if (api.eqi(kind, "rule")) {
         var it = self.rules.iterator();
         var victim: ?[]const u8 = null;
         while (it.next()) |e| {
@@ -174,24 +159,24 @@ pub fn dropRuleTrigger(self: *Engine, kind: []const u8, rel: []const u8, nm: []c
         }
     }
 }
-pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur, text: []const u8) EngineError!Result {
+pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *api.RawCur, text: []const u8) api.EngineError!api.Result {
     var w = c.next() orelse return .{};
-    if (engine_mod.eqi(w, "tuple") or engine_mod.eqi(w, "instance") or engine_mod.eqi(w, "rewrite")) {
-        setDiag("syntax error at or near \"{s}\"", .{w});
+    if (api.eqi(w, "tuple") or api.eqi(w, "instance") or api.eqi(w, "rewrite")) {
+        api.setDiag("syntax error at or near \"{s}\"", .{w});
         return error.RawDdlError;
     }
-    if (engine_mod.eqi(w, "index")) {
+    if (api.eqi(w, "index")) {
         var ifx = false;
         var nm = c.next() orelse {
-            setDiag("syntax error at or near \";\"", .{});
+            api.setDiag("syntax error at or near \";\"", .{});
             return error.RawDdlError;
         };
         if (nm.len > 0 and std.ascii.isDigit(nm[0])) {
-            setDiag("syntax error at or near \"{s}\"", .{nm});
+            api.setDiag("syntax error at or near \"{s}\"", .{nm});
             return error.RawDdlError;
         }
-        if (engine_mod.eqi(nm, "concurrently")) nm = c.next() orelse return .{};
-        if (engine_mod.eqi(nm, "if")) {
+        if (api.eqi(nm, "concurrently")) nm = c.next() orelse return .{};
+        if (api.eqi(nm, "if")) {
             _ = c.next();
             ifx = true;
             nm = c.next() orelse return .{};
@@ -202,55 +187,55 @@ pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur
         const il = std.ascii.lowerString(ilb[0..@min(full.len, ilb.len)], full[0..@min(full.len, ilb.len)]);
         if (self.index_names.get(il) != null) {
             const tbl = self.index_names.get(il).?;
-            if (!self.isOwnerRole("table", tbl)) {
-                setDiag("must be owner of index {s}", .{stripSchema(full)});
+            if (!api.catalog_ops.isOwnerRole(self, "table", tbl)) {
+                api.setDiag("must be owner of index {s}", .{api.catalog_ops.stripSchema(full)});
                 return error.RawDdlError;
             }
-            self.dropIndexByName(full);
-            self.invalidateCatalogs();
+            api.catalog_ops.dropIndexByName(self, full);
+            api.ddl_ops.invalidateCatalogs(self);
             return .{};
         }
         if (!ifx) {
-            setDiag("index \"{s}\" does not exist", .{stripSchema(full)});
+            api.setDiag("index \"{s}\" does not exist", .{api.catalog_ops.stripSchema(full)});
             return error.TableNotFound;
         }
         return .{};
     }
-    if (engine_mod.eqi(w, "materialized")) {
+    if (api.eqi(w, "materialized")) {
         _ = c.next();
         w = "view";
-    } else if (engine_mod.eqi(w, "foreign")) {
+    } else if (api.eqi(w, "foreign")) {
         const n = c.next() orelse return .{};
-        if (engine_mod.eqi(n, "data")) {
+        if (api.eqi(n, "data")) {
             _ = c.next();
             w = "fdw";
         } else w = "foreign table";
-    } else if (engine_mod.eqi(w, "text")) {
+    } else if (api.eqi(w, "text")) {
         _ = c.next();
         const sub = c.next() orelse return .{};
         w = try std.fmt.allocPrint(alloc, "text search {s}", .{sub});
-    } else if (engine_mod.eqi(w, "operator")) {
+    } else if (api.eqi(w, "operator")) {
         const rest0 = std.mem.trim(u8, c.s[c.i..], " \t\r\n;");
         const n = c.next() orelse {
-            setDiag("syntax error at or near \";\"", .{});
+            api.setDiag("syntax error at or near \";\"", .{});
             return error.RawDdlError;
         };
-        if (engine_mod.eqi(n, "class") or engine_mod.eqi(n, "family")) {
+        if (api.eqi(n, "class") or api.eqi(n, "family")) {
             var ifx = false;
             var nm = c.next() orelse return .{};
-            if (engine_mod.eqi(nm, "if")) {
+            if (api.eqi(nm, "if")) {
                 _ = c.next();
                 ifx = true;
                 nm = c.next() orelse return .{};
             }
             var am: []const u8 = "";
-            while (c.next()) |x| if (engine_mod.eqi(x, "using")) {
+            while (c.next()) |x| if (api.eqi(x, "using")) {
                 am = c.next() orelse "";
                 break;
             };
-            const builtin = engine_mod.eqi(am, "btree") or engine_mod.eqi(am, "hash") or engine_mod.eqi(am, "gist") or engine_mod.eqi(am, "spgist") or engine_mod.eqi(am, "gin") or engine_mod.eqi(am, "brin");
+            const builtin = api.eqi(am, "btree") or api.eqi(am, "hash") or api.eqi(am, "gist") or api.eqi(am, "spgist") or api.eqi(am, "gin") or api.eqi(am, "brin");
             if (!builtin) {
-                setDiag("access method \"{s}\" does not exist", .{am});
+                api.setDiag("access method \"{s}\" does not exist", .{am});
                 return error.RawDdlError;
             }
             var nb: [64]u8 = undefined;
@@ -258,44 +243,44 @@ pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur
             const nlow = std.ascii.lowerString(nb[0..@min(n.len, nb.len)], n[0..@min(n.len, nb.len)]);
             const alow = std.ascii.lowerString(ab[0..@min(am.len, ab.len)], am[0..@min(am.len, ab.len)]);
             const kind = try std.fmt.allocPrint(alloc, "operator {s}:{s}", .{ nlow, alow });
-            if (!self.removeDdlObject(kind, nm)) {
+            if (!api.ddl_ops.removeDdlObject(self, kind, nm)) {
                 if (!ifx) {
                     var nb2: [64]u8 = undefined;
                     const nlow2 = std.ascii.lowerString(nb2[0..@min(n.len, nb2.len)], n[0..@min(n.len, nb2.len)]);
-                    setDiag("operator {s} \"{s}\" does not exist for access method \"{s}\"", .{ nlow2, nm, am });
+                    api.setDiag("operator {s} \"{s}\" does not exist for access method \"{s}\"", .{ nlow2, nm, am });
                     return error.RawDdlError;
                 }
             }
             return .{};
         }
-        if (!engine_mod.eqi(n, "class") and !engine_mod.eqi(n, "family") and !engine_mod.eqi(n, "if")) {
-            if (rest0.len == 0) { setDiag("syntax error at or near \";\"", .{}); return error.RawDdlError; }
-            if (rest0[0] == '(') { setDiag("syntax error at or near \"(\"", .{}); return error.RawDdlError; }
+        if (!api.eqi(n, "class") and !api.eqi(n, "family") and !api.eqi(n, "if")) {
+            if (rest0.len == 0) { api.setDiag("syntax error at or near \";\"", .{}); return error.RawDdlError; }
+            if (rest0[0] == '(') { api.setDiag("syntax error at or near \"(\"", .{}); return error.RawDdlError; }
             const opar = std.mem.indexOfScalar(u8, rest0, '(');
             if (opar == null) {
                 const cpos = std.mem.indexOfScalar(u8, rest0, ',');
-                setDiag("syntax error at or near \"{s}\"", .{if (cpos != null) "," else ";"});
+                api.setDiag("syntax error at or near \"{s}\"", .{if (cpos != null) "," else ";"});
                 return error.RawDdlError;
             }
             const op = opar.?;
             const close = std.mem.indexOfScalarPos(u8, rest0, op + 1, ')') orelse rest0.len;
             const inside = std.mem.trim(u8, rest0[op + 1 .. close], " \t\r\n");
-            if (inside.len == 0) { setDiag("syntax error at or near \")\"", .{}); return error.RawDdlError; }
+            if (inside.len == 0) { api.setDiag("syntax error at or near \")\"", .{}); return error.RawDdlError; }
             if (std.mem.indexOfScalar(u8, inside, ',') == null) {
-                setDiag("missing argument\nHINT:  Use NONE to denote the missing argument of a unary operator.", .{});
+                api.setDiag("missing argument\nHINT:  Use NONE to denote the missing argument of a unary operator.", .{});
                 return error.RawDdlError;
             }
             var pit = std.mem.splitScalar(u8, inside, ',');
             const p1 = std.mem.trim(u8, pit.next() orelse "", " \t\r\n");
             const p2 = std.mem.trim(u8, pit.next() orelse "", " \t\r\n");
-            if (p1.len == 0) { setDiag("syntax error at or near \",\"", .{}); return error.RawDdlError; }
-            if (p2.len == 0) { setDiag("syntax error at or near \")\"", .{}); return error.RawDdlError; }
-            if (!std.ascii.eqlIgnoreCase(p1, "NONE") and !self.regTypeKnown(p1)) { setDiag("type \"{s}\" does not exist", .{p1}); return error.RawDdlError; }
-            if (!std.ascii.eqlIgnoreCase(p2, "NONE") and !self.regTypeKnown(p2)) { setDiag("type \"{s}\" does not exist", .{p2}); return error.RawDdlError; }
+            if (p1.len == 0) { api.setDiag("syntax error at or near \",\"", .{}); return error.RawDdlError; }
+            if (p2.len == 0) { api.setDiag("syntax error at or near \")\"", .{}); return error.RawDdlError; }
+            if (!std.ascii.eqlIgnoreCase(p1, "NONE") and !api.ddl_ops.regTypeKnown(self, p1)) { api.setDiag("type \"{s}\" does not exist", .{p1}); return error.RawDdlError; }
+            if (!std.ascii.eqlIgnoreCase(p2, "NONE") and !api.ddl_ops.regTypeKnown(self, p2)) { api.setDiag("type \"{s}\" does not exist", .{p2}); return error.RawDdlError; }
         }
         var ifx = false;
         var sym = n;
-        if (engine_mod.eqi(sym, "if")) {
+        if (api.eqi(sym, "if")) {
             _ = c.next();
             ifx = true;
             sym = c.next() orelse return .{};
@@ -308,41 +293,41 @@ pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur
             lt = std.mem.trim(u8, it.next() orelse "none", " \t\r\n");
             rt = std.mem.trim(u8, it.next() orelse "none", " \t\r\n");
         }
-        const key = try std.fmt.allocPrint(alloc, "{s}:{s}:{s}", .{ try engine_mod.canonType(alloc, lt), try engine_mod.canonType(alloc, rt), sym });
-        if (!self.removeDdlObject("operator", key)) {
+        const key = try std.fmt.allocPrint(alloc, "{s}:{s}:{s}", .{ try api.canonType(alloc, lt), try api.canonType(alloc, rt), sym });
+        if (!api.ddl_ops.removeDdlObject(self, "operator", key)) {
             if (!ifx) {
                 if (std.ascii.eqlIgnoreCase(lt, "none")) {
-                    setDiag("operator does not exist: {s} {s}", .{ sym, try engine_mod.canonType(alloc, rt) });
+                    api.setDiag("operator does not exist: {s} {s}", .{ sym, try api.canonType(alloc, rt) });
                 } else if (std.ascii.eqlIgnoreCase(rt, "none")) {
-                    setDiag("postfix operators are not supported", .{});
+                    api.setDiag("postfix operators are not supported", .{});
                 } else {
-                    setDiag("operator does not exist: {s} {s} {s}", .{ try engine_mod.canonType(alloc, lt), sym, try engine_mod.canonType(alloc, rt) });
+                    api.setDiag("operator does not exist: {s} {s} {s}", .{ try api.canonType(alloc, lt), sym, try api.canonType(alloc, rt) });
                 }
                 return error.RawDdlError;
             }
         }
         return .{};
-    } else if (engine_mod.eqi(w, "access")) {
+    } else if (api.eqi(w, "access")) {
         _ = c.next();
         var ifx = false;
         var name = c.next() orelse return .{};
-        if (engine_mod.eqi(name, "if")) {
+        if (api.eqi(name, "if")) {
             _ = c.next();
             ifx = true;
             name = c.next() orelse return .{};
         }
         if (ifx) return .{};
-        if (engine_mod.eqi(name, "btree") or engine_mod.eqi(name, "hash") or engine_mod.eqi(name, "gist") or engine_mod.eqi(name, "spgist") or engine_mod.eqi(name, "gin") or engine_mod.eqi(name, "brin")) return .{};
-        if (!self.removeDdlObject("access method", name)) {
-            setDiag("access method \"{s}\" does not exist", .{name});
+        if (api.eqi(name, "btree") or api.eqi(name, "hash") or api.eqi(name, "gist") or api.eqi(name, "spgist") or api.eqi(name, "gin") or api.eqi(name, "brin")) return .{};
+        if (!api.ddl_ops.removeDdlObject(self, "access method", name)) {
+            api.setDiag("access method \"{s}\" does not exist", .{name});
             return error.RawDdlError;
         }
         return .{};
-    } else if (engine_mod.eqi(w, "cast")) {
+    } else if (api.eqi(w, "cast")) {
         var ifx = false;
         var paren = c.parens() orelse "";
         if (paren.len == 0) {
-            if (engine_mod.eqi(c.next() orelse "", "if")) {
+            if (api.eqi(c.next() orelse "", "if")) {
                 _ = c.next();
                 ifx = true;
             }
@@ -357,85 +342,85 @@ pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur
             src = std.mem.trim(u8, paren[0..p], " ");
             dst = std.mem.trim(u8, paren[p + 4 ..], " ");
         }
-        const sc = try engine_mod.canonType(alloc, src);
-        const dc = try engine_mod.canonType(alloc, dst);
+        const sc = try api.canonType(alloc, src);
+        const dc = try api.canonType(alloc, dst);
         if (!ifx) {
-            setDiag("cast from type {s} to type {s} does not exist", .{ sc, dc });
+            api.setDiag("cast from type {s} to type {s} does not exist", .{ sc, dc });
             return error.RawDdlError;
         }
         return .{};
-    } else if (engine_mod.eqi(w, "trigger") or engine_mod.eqi(w, "rule")) {
-        const kind = if (engine_mod.eqi(w, "trigger")) "trigger" else "rule";
+    } else if (api.eqi(w, "trigger") or api.eqi(w, "rule")) {
+        const kind = if (api.eqi(w, "trigger")) "trigger" else "rule";
         var ifx = false;
         var nm = c.next() orelse {
-            setDiag("syntax error at or near \";\"", .{});
+            api.setDiag("syntax error at or near \";\"", .{});
             return error.RawDdlError;
         };
         if (nm.len > 0 and std.ascii.isDigit(nm[0])) {
-            setDiag("syntax error at or near \"{s}\"", .{nm});
+            api.setDiag("syntax error at or near \"{s}\"", .{nm});
             return error.RawDdlError;
         }
-        if (engine_mod.eqi(nm, "if")) {
+        if (api.eqi(nm, "if")) {
             _ = c.next();
             ifx = true;
             nm = c.next() orelse return .{};
         }
         var rel: []const u8 = "";
-        while (c.next()) |x| if (engine_mod.eqi(x, "on")) {
+        while (c.next()) |x| if (api.eqi(x, "on")) {
             rel = c.next() orelse "";
             break;
         };
         if (std.mem.indexOfScalar(u8, rel, '.')) |_| {
             if (!ifx) {
                 const sp = std.mem.indexOfScalar(u8, rel, '.').?;
-                setDiag("schema \"{s}\" does not exist", .{rel[0..sp]});
+                api.setDiag("schema \"{s}\" does not exist", .{rel[0..sp]});
                 return error.RawDdlError;
             }
             return .{};
         }
         if (self.find(rel) == null) {
             if (!ifx) {
-                setDiag("relation \"{s}\" does not exist", .{rel});
+                api.setDiag("relation \"{s}\" does not exist", .{rel});
                 return error.RawDdlError;
             }
             return .{};
         }
         const key = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ rel, nm });
-        if (!self.removeDdlObject(kind, key)) {
+        if (!api.ddl_ops.removeDdlObject(self, kind, key)) {
             if (!ifx) {
-                setDiag("{s} \"{s}\" for {s} \"{s}\" does not exist", .{ kind, nm, if (engine_mod.eqi(kind, "trigger")) "table" else "relation", rel });
+                api.setDiag("{s} \"{s}\" for {s} \"{s}\" does not exist", .{ kind, nm, if (api.eqi(kind, "trigger")) "table" else "relation", rel });
                 return error.RawDdlError;
             }
         }
-        self.dropRuleTrigger(kind, rel, nm);
+        dropRuleTrigger(self, kind, rel, nm);
         return .{};
-    } else if (engine_mod.eqi(w, "function") or engine_mod.eqi(w, "procedure") or engine_mod.eqi(w, "routine") or engine_mod.eqi(w, "aggregate")) {
-        const kind0 = if (engine_mod.eqi(w, "function")) "function" else if (engine_mod.eqi(w, "procedure")) "procedure" else if (engine_mod.eqi(w, "routine")) "routine" else "aggregate";
+    } else if (api.eqi(w, "function") or api.eqi(w, "procedure") or api.eqi(w, "routine") or api.eqi(w, "aggregate")) {
+        const kind0 = if (api.eqi(w, "function")) "function" else if (api.eqi(w, "procedure")) "procedure" else if (api.eqi(w, "routine")) "routine" else "aggregate";
         const restf = std.mem.trim(u8, c.s[c.i..], " \t\r\n;");
         if (restf.len > 0 and restf[0] == '(') {
-            setDiag("syntax error at or near \"(\"", .{});
+            api.setDiag("syntax error at or near \"(\"", .{});
             return error.RawDdlError;
         }
         var ifx = false;
         var nm = c.next() orelse {
-            setDiag("syntax error at or near \";\"", .{});
+            api.setDiag("syntax error at or near \";\"", .{});
             return error.RawDdlError;
         };
         if (nm.len > 0 and (std.ascii.isDigit(nm[0]) or nm[0] == '(')) {
-            setDiag("syntax error at or near \"{s}\"", .{if (nm[0] == '(') "(" else nm});
+            api.setDiag("syntax error at or near \"{s}\"", .{if (nm[0] == '(') "(" else nm});
             return error.RawDdlError;
         }
-        if (engine_mod.eqi(nm, "if")) {
+        if (api.eqi(nm, "if")) {
             _ = c.next();
             ifx = true;
             nm = c.next() orelse return .{};
         }
         const args = c.parens() orelse "";
-        const sig = try engine_mod.canonSig(alloc, args);
-        const label = if (engine_mod.eqi(kind0, "aggregate")) "aggregate" else if (engine_mod.eqi(kind0, "function")) "function" else if (engine_mod.eqi(kind0, "procedure")) "procedure" else "routine";
-        if (engine_mod.eqi(kind0, "aggregate")) {
+        const sig = try api.canonSig(alloc, args);
+        const label = if (api.eqi(kind0, "aggregate")) "aggregate" else if (api.eqi(kind0, "function")) "function" else if (api.eqi(kind0, "procedure")) "procedure" else "routine";
+        if (api.eqi(kind0, "aggregate")) {
             if (!ifx) {
-                if (sig.len == 0) setDiag("aggregate {s}(*) does not exist", .{nm}) else setDiag("aggregate {s}({s}) does not exist", .{ nm, sig });
+                if (sig.len == 0) api.setDiag("aggregate {s}(*) does not exist", .{nm}) else api.setDiag("aggregate {s}({s}) does not exist", .{ nm, sig });
                 return error.RawDdlError;
             }
             return .{};
@@ -460,12 +445,12 @@ pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur
                 }
             }
             if (fdep_disp != null) {
-                const cascade = if (Engine.ciIndex(text, "cascade")) |_| true else false;
+                const cascade = if (api.ddl_ops.ciIndex(text, "cascade")) |_| true else false;
                 if (!cascade) {
-                    setDiag("cannot drop function {s} because other objects depend on it\nDETAIL:  function {s} depends on function {s}\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.", .{ nm, fdep_disp.?, nm });
+                    api.setDiag("cannot drop function {s} because other objects depend on it\nDETAIL:  function {s} depends on function {s}\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.", .{ nm, fdep_disp.?, nm });
                     return error.RawDdlError;
                 }
-                engine_mod.pushNotice("drop cascades to function {s}", .{fdep_disp.?});
+                api.pushNotice("drop cascades to function {s}", .{fdep_disp.?});
                 if (fdep_key) |fk| {
                     if (self.aggs.fetchRemove(fk)) |old2| {
                         self.gpa.free(old2.key);
@@ -484,66 +469,66 @@ pub fn rawDropDdl(self: *Engine, alloc: std.mem.Allocator, c: *engine_mod.RawCur
                     }
                 }
             }
-            var removed_fn = self.removeFnExact(kind0, nm, sig);
-            if (!removed_fn and self.fnCount(kind0, nm) == 1) {
-                _ = self.removeFnAny(kind0, nm);
+            var removed_fn = api.ddl_ops.removeFnExact(self, kind0, nm, sig);
+            if (!removed_fn and api.ddl_ops.fnCount(self, kind0, nm) == 1) {
+                _ = api.ddl_ops.removeFnAny(self, kind0, nm);
                 removed_fn = true;
             }
             if (!removed_fn) {
                 if (!ifx) {
-                    setDiag("{s} {s}({s}) does not exist", .{ label, nm, sig });
+                    api.setDiag("{s} {s}({s}) does not exist", .{ label, nm, sig });
                     return error.RawDdlError;
                 }
-            } else self.bumpFnCount(kind0, nm, -1);
+            } else api.ddl_ops.bumpFnCount(self, kind0, nm, -1);
             return .{};
         }
-        var cnt = self.fnCount(kind0, nm);
-        if (engine_mod.eqi(kind0, "routine")) cnt = self.fnCount("function", nm) + self.fnCount("procedure", nm);
+        var cnt = api.ddl_ops.fnCount(self, kind0, nm);
+        if (api.eqi(kind0, "routine")) cnt = api.ddl_ops.fnCount(self, "function", nm) + api.ddl_ops.fnCount(self, "procedure", nm);
         if (cnt > 1) {
-            setDiag("{s} name \"{s}\" is not unique\nHINT:  Specify the argument list to select the {s} unambiguously.", .{ label, nm, label });
+            api.setDiag("{s} name \"{s}\" is not unique\nHINT:  Specify the argument list to select the {s} unambiguously.", .{ label, nm, label });
             return error.RawDdlError;
         }
         if (cnt == 1) {
-            const k = if (engine_mod.eqi(kind0, "routine")) (if (self.fnCount("function", nm) == 1) "function" else "procedure") else kind0;
-            _ = self.removeFnAny(k, nm);
-            self.bumpFnCount(k, nm, -1);
+            const k = if (api.eqi(kind0, "routine")) (if (api.ddl_ops.fnCount(self, "function", nm) == 1) "function" else "procedure") else kind0;
+            _ = api.ddl_ops.removeFnAny(self, k, nm);
+            api.ddl_ops.bumpFnCount(self, k, nm, -1);
             return .{};
         }
         if (!ifx) {
-            setDiag("{s} {s}() does not exist", .{ label, nm });
+            api.setDiag("{s} {s}() does not exist", .{ label, nm });
             return error.RawDdlError;
         }
         return .{};
     }
     var ifx = false;
     var nm = c.next() orelse return .{};
-    if (engine_mod.eqi(nm, "if")) {
+    if (api.eqi(nm, "if")) {
         _ = c.next();
         ifx = true;
         nm = c.next() orelse return .{};
     }
     var lb: [128]u8 = undefined;
-    const kind = if (engine_mod.eqi(w, "user") or engine_mod.eqi(w, "role") or engine_mod.eqi(w, "group")) "role" else std.ascii.lowerString(lb[0..@min(w.len, lb.len)], w[0..@min(w.len, lb.len)]);
+    const kind = if (api.eqi(w, "user") or api.eqi(w, "role") or api.eqi(w, "group")) "role" else std.ascii.lowerString(lb[0..@min(w.len, lb.len)], w[0..@min(w.len, lb.len)]);
     if (std.mem.eql(u8, kind, "schema")) {
-        self.clearOwner("schema", nm);
+        api.catalog_ops.clearOwner(self, "schema", nm);
         if (self.schema_oids.fetchRemove(nm)) |kv| self.gpa.free(kv.key);
     }
-    if (engine_mod.eqi(kind, "role") and self.hasDdlObject("role", nm)) try self.checkDropRole(alloc, nm);
-    var missing = !self.removeDdlObject(kind, nm);
-    if (engine_mod.eqi(kind, "role")) {
+    if (api.eqi(kind, "role") and api.ddl_ops.hasDdlObject(self, "role", nm)) try api.catalog_ops.checkDropRole(self, alloc, nm);
+    var missing = !api.ddl_ops.removeDdlObject(self, kind, nm);
+    if (api.eqi(kind, "role")) {
         while (c.next()) |more| {
-            if (engine_mod.eqi(more, "cascade") or engine_mod.eqi(more, "restrict")) break;
-            _ = self.removeDdlObject("role", more);
+            if (api.eqi(more, "cascade") or api.eqi(more, "restrict")) break;
+            _ = api.ddl_ops.removeDdlObject(self, "role", more);
         }
     }
     if (missing and !ifx) {
-        setDiag("{s} \"{s}\" does not exist", .{ Engine.ddlLabel(kind), nm });
+        api.setDiag("{s} \"{s}\" does not exist", .{ api.catalog_ops.ddlLabel(kind), nm });
         return error.RawDdlError;
     }
     _ = &missing;
     return .{};
 }
-pub fn execCreateIndex(self: *Engine, name: []const u8, table: []const u8, col: []const u8, unique: bool, fillfactor: ?i64, expr_func: []const u8, if_not_exists: bool) EngineError!Result {
+pub fn execCreateIndex(self: *Engine, name: []const u8, table: []const u8, col: []const u8, unique: bool, fillfactor: ?i64, expr_func: []const u8, if_not_exists: bool) api.EngineError!api.Result {
     if (if_not_exists) {
         var ib: [256]u8 = undefined;
         const il = std.ascii.lowerString(ib[0..@min(name.len, ib.len)], name[0..@min(name.len, ib.len)]);
@@ -551,11 +536,11 @@ pub fn execCreateIndex(self: *Engine, name: []const u8, table: []const u8, col: 
     }
     if (fillfactor) |ff| {
         if (ff < 10 or ff > 100) {
-            setDiag("value {d} out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are between \"10\" and \"100\".", .{ff});
+            api.setDiag("value {d} out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are between \"10\" and \"100\".", .{ff});
             return error.RawDdlError;
         }
     }
-    self.registerDdlObject("index", name);
+    api.ddl_ops.registerDdlObject(self, "index", name);
     if (expr_func.len > 0) {
         var tb: [256]u8 = undefined;
         const tl = std.ascii.lowerString(tb[0..@min(table.len, tb.len)], table[0..@min(table.len, tb.len)]);
@@ -567,7 +552,7 @@ pub fn execCreateIndex(self: *Engine, name: []const u8, table: []const u8, col: 
         }
         self.index_expr_funcs.put(ek, ev) catch {};
     }
-    if (expr_func.len > 0) self.execMaintenance(table, 1);
+    if (expr_func.len > 0) api.ddl_ops.execMaintenance(self, table, 1);
     {
         var nb: [256]u8 = undefined;
         const nlow = std.ascii.lowerString(nb[0..@min(name.len, nb.len)], name[0..@min(name.len, nb.len)]);
@@ -607,7 +592,7 @@ pub fn execCreateIndex(self: *Engine, name: []const u8, table: []const u8, col: 
             return error.OutOfMemory;
         };
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
     if (col.len == 0) return .{};
     const ct = self.findColumnar(table) orelse {
         if (self.find(table) == null) return error.TableNotFound;
@@ -630,7 +615,7 @@ pub fn splitOnConjuncts(
     e: *sql.Expr,
     eqs: *std.ArrayList(*sql.Expr),
     others: *std.ArrayList(*sql.Expr),
-) EngineError!void {
+) api.EngineError!void {
     if (e.* == .binary and e.binary.op == .and_op) {
         try splitOnConjuncts(alloc, e.binary.lhs, eqs, others);
         try splitOnConjuncts(alloc, e.binary.rhs, eqs, others);
@@ -659,7 +644,7 @@ pub fn appendColKey(
         },
         .floats => |v| {
             var b: [8]u8 = undefined;
-            std.mem.writeInt(i64, &b, engine_mod.f64Key(v[row]), .little);
+            std.mem.writeInt(i64, &b, api.f64Key(v[row]), .little);
             buf.appendSlice(alloc, &b) catch return false;
         },
         .strs => |sd| {
@@ -674,8 +659,8 @@ pub fn appendColKey(
 }
 pub fn exactExtraRatio(
     self: *Engine,
-    lt: *Table,
-    rt: *Table,
+    lt: *api.Table,
+    rt: *api.Table,
     keys: []const [2]usize,
 ) ?f64 {
     if (keys.len == 0 or keys.len > 8) return null;
@@ -714,7 +699,7 @@ pub fn exactExtraRatio(
         if (!ok) continue;
         buf.clearRetainingCapacity();
         for (keys) |k| {
-            if (!self.appendColKey(&buf, rct, k[1], ri, self.gpa)) return null;
+            if (!appendColKey(self, &buf, rct, k[1], ri, self.gpa)) return null;
         }
         const gop = all_map.getOrPut(buf.items) catch return null;
         if (!gop.found_existing) {
@@ -726,7 +711,7 @@ pub fn exactExtraRatio(
         }
         gop.value_ptr.* += 1;
         buf.clearRetainingCapacity();
-        if (!self.appendColKey(&buf, rct, keys[0][1], ri, self.gpa)) return null;
+        if (!appendColKey(self, &buf, rct, keys[0][1], ri, self.gpa)) return null;
         const gp2 = prim_map.getOrPut(buf.items) catch return null;
         if (!gp2.found_existing) {
             gp2.key_ptr.* = self.gpa.dupe(u8, buf.items) catch {
@@ -753,11 +738,11 @@ pub fn exactExtraRatio(
         if (!ok) continue;
         buf.clearRetainingCapacity();
         for (keys) |k| {
-            if (!self.appendColKey(&buf, lct, k[0], ri, self.gpa)) return null;
+            if (!appendColKey(self, &buf, lct, k[0], ri, self.gpa)) return null;
         }
         if (all_map.get(buf.items)) |c| total += @floatFromInt(c);
         buf.clearRetainingCapacity();
-        if (!self.appendColKey(&buf, lct, keys[0][0], ri, self.gpa)) return null;
+        if (!appendColKey(self, &buf, lct, keys[0][0], ri, self.gpa)) return null;
         if (prim_map.get(buf.items)) |c| prim += @floatFromInt(c);
     }
     if (prim <= 0) return null;
@@ -767,24 +752,24 @@ pub fn extraRowOk(
     self: *Engine,
     alloc: std.mem.Allocator,
     p: Engine.ExtraPlan,
-    lrow: []Value,
-    rrow: []Value,
-    combined: []Value,
-) EngineError!bool {
+    lrow: []api.Value,
+    rrow: []api.Value,
+    combined: []api.Value,
+) api.EngineError!bool {
     var qi: usize = 0;
     while (qi < p.nlf) : (qi += 1) {
-        if (!engine_mod.evalPredRow(p.lf[qi], lrow)) return false;
+        if (!api.evalPredRow(p.lf[qi], lrow)) return false;
     }
     qi = 0;
     while (qi < p.nrf) : (qi += 1) {
-        if (!engine_mod.evalPredRow(p.rf[qi], rrow)) return false;
+        if (!api.evalPredRow(p.rf[qi], rrow)) return false;
     }
     qi = 0;
     while (qi < p.nx) : (qi += 1) {
         const a = lrow[p.xl[qi]];
         const b2 = rrow[p.xr[qi]];
         if (a == .null or b2 == .null) return false;
-        if (!Value.eql(a, b2)) return false;
+        if (!api.Value.eql(a, b2)) return false;
     }
     if (p.npc > 0) {
         if (p.nl + rrow.len > combined.len or lrow.len > p.nl) return error.UnsupportedJoin;
@@ -792,41 +777,41 @@ pub fn extraRowOk(
         @memcpy(combined[p.nl .. p.nl + rrow.len], rrow);
         qi = 0;
         while (qi < p.npc) : (qi += 1) {
-            const v = try self.eval(alloc, p.pc[qi], combined, &[_]Column{}, null);
-            if (!engine_mod.truthy(v)) return false;
+            const v = try self.eval(alloc, p.pc[qi], combined, &[_]api.Column{}, null);
+            if (!api.core_ops.truthy(v)) return false;
         }
     }
     return true;
 }
-pub fn firstColIn(self: *Engine, side: engine_mod.ExprSide, e: *sql.Expr) ?usize {
+pub fn firstColIn(self: *Engine, side: api.ExprSide, e: *sql.Expr) ?usize {
     switch (e.*) {
         .column, .column_idx => return side.colAt(e),
-        .binary => |b| return self.firstColIn(side, b.lhs) orelse self.firstColIn(side, b.rhs),
-        .negate => |x| return self.firstColIn(side, x),
-        .not => |x| return self.firstColIn(side, x),
-        .cast => |c| return self.firstColIn(side, c.operand),
-        .is_null => |x| return self.firstColIn(side, x.operand),
-        .like => |x| return self.firstColIn(side, x.operand),
-        .between => |x| return self.firstColIn(side, x.operand) orelse self.firstColIn(side, x.low),
-        .in_list => |x| return self.firstColIn(side, x.operand),
+        .binary => |b| return firstColIn(self, side, b.lhs) orelse firstColIn(self, side, b.rhs),
+        .negate => |x| return firstColIn(self, side, x),
+        .not => |x| return firstColIn(self, side, x),
+        .cast => |c| return firstColIn(self, side, c.operand),
+        .is_null => |x| return firstColIn(self, side, x.operand),
+        .like => |x| return firstColIn(self, side, x.operand),
+        .between => |x| return firstColIn(self, side, x.operand) orelse firstColIn(self, side, x.low),
+        .in_list => |x| return firstColIn(self, side, x.operand),
         .call => |c| {
             for (c.args) |a| {
-                if (self.firstColIn(side, a)) |v| return v;
+                if (firstColIn(self, side, a)) |v| return v;
             }
             return null;
         },
         .case_expr => |c| {
             for (c.whens) |w| {
-                if (self.firstColIn(side, w.cond)) |v| return v;
-                if (self.firstColIn(side, w.then)) |v| return v;
+                if (firstColIn(self, side, w.cond)) |v| return v;
+                if (firstColIn(self, side, w.then)) |v| return v;
             }
-            if (c.else_expr) |x| return self.firstColIn(side, x);
+            if (c.else_expr) |x| return firstColIn(self, side, x);
             return null;
         },
         else => return null,
     }
 }
-pub fn colPairSameSel(self: *Engine, t: *Table, ca: usize, cb: usize) ?f64 {
+pub fn colPairSameSel(self: *Engine, t: *api.Table, ca: usize, cb: usize) ?f64 {
     const ct = self.findColumnar(t.name) orelse return null;
     const n = ct.nrows;
     if (n == 0 or n > 2_000_000) return null;
@@ -858,7 +843,7 @@ pub fn colPairSameSel(self: *Engine, t: *Table, ca: usize, cb: usize) ?f64 {
     if (total == 0) return null;
     return @as(f64, @floatFromInt(matched)) / @as(f64, @floatFromInt(total));
 }
-pub fn colEqLitSel(self: *Engine, t: *Table, ci: usize, lit: *sql.Expr) ?f64 {
+pub fn colEqLitSel(self: *Engine, t: *api.Table, ci: usize, lit: *sql.Expr) ?f64 {
     const ct = self.findColumnar(t.name) orelse return null;
     const n = ct.nrows;
     if (n == 0 or n > 2_000_000) return null;
@@ -893,20 +878,20 @@ pub fn colEqLitSel(self: *Engine, t: *Table, ci: usize, lit: *sql.Expr) ?f64 {
 }
 pub fn extraConjunctSel(
     self: *Engine,
-    t: *Table,
+    t: *api.Table,
     name: []const u8,
     alias: ?[]const u8,
-    quals: ?[]const engine_mod.ChainQual,
+    quals: ?[]const api.ChainQual,
     e: *sql.Expr,
 ) f64 {
     if (e.* == .binary and e.binary.op == .eq) {
-        const side = engine_mod.ExprSide{ .t = t, .name = name, .alias = alias, .quals = quals };
+        const side = api.ExprSide{ .t = t, .name = name, .alias = alias, .quals = quals };
         const a = side.colAt(e.binary.lhs);
         const b = side.colAt(e.binary.rhs);
         if (a != null and b != null) {
-            if (self.colPairSameSel(t, a.?, b.?)) |sel| return std.math.clamp(sel, 1e-9, 1.0);
-            _ = self.ensureColStatQuick(t, a.?);
-            _ = self.ensureColStatQuick(t, b.?);
+            if (colPairSameSel(self, t, a.?, b.?)) |sel| return std.math.clamp(sel, 1e-9, 1.0);
+            _ = api.query_ops.ensureColStatQuick(self, t, a.?);
+            _ = api.query_ops.ensureColStatQuick(self, t, b.?);
             var na: usize = 0;
             var nb: usize = 0;
             if (a.? < t.stats.len) na = t.stats[a.?].ndv;
@@ -914,17 +899,17 @@ pub fn extraConjunctSel(
             const m = @max(na, nb);
             if (m > 0) return 1.0 / @as(f64, @floatFromInt(m));
         }
-        if (a != null and Engine.isLiteral(e.binary.rhs)) {
-            if (self.colEqLitSel(t, a.?, e.binary.rhs)) |sel| {
+        if (a != null and api.query_ops.isLiteral(e.binary.rhs)) {
+            if (colEqLitSel(self, t, a.?, e.binary.rhs)) |sel| {
                 return std.math.clamp(sel, 1e-9, 1.0);
             }
-        } else if (b != null and Engine.isLiteral(e.binary.lhs)) {
-            if (self.colEqLitSel(t, b.?, e.binary.lhs)) |sel| {
+        } else if (b != null and api.query_ops.isLiteral(e.binary.lhs)) {
+            if (colEqLitSel(self, t, b.?, e.binary.lhs)) |sel| {
                 return std.math.clamp(sel, 1e-9, 1.0);
             }
         }
     }
-    return self.whereSelectivityAlias(name, e, alias);
+    return api.query_ops.whereSelectivityAlias(self, name, e, alias);
 }
 pub fn compareDefaultSel(self: *Engine, e: *sql.Expr) f64 {
     _ = self;
@@ -945,43 +930,43 @@ pub fn extraEstimate(
     self: *Engine,
     alloc: std.mem.Allocator,
     j: sql.Join,
-    lt: *Table,
+    lt: *api.Table,
     lname: []const u8,
     lalias: ?[]const u8,
-    lquals: ?[]const engine_mod.ChainQual,
-    rt: *Table,
+    lquals: ?[]const api.ChainQual,
+    rt: *api.Table,
     rname: []const u8,
     ralias: ?[]const u8,
 ) f64 {
     if (j.extra_eqs.len == 0) return 1.0;
-    const lside = engine_mod.ExprSide{ .t = lt, .name = lname, .alias = lalias, .quals = lquals };
-    const rside = engine_mod.ExprSide{ .t = rt, .name = rname, .alias = ralias };
+    const lside = api.ExprSide{ .t = lt, .name = lname, .alias = lalias, .quals = lquals };
+    const rside = api.ExprSide{ .t = rt, .name = rname, .alias = ralias };
     var sel: f64 = 1.0;
     var pair_keys: [8][2]usize = undefined;
     var np: usize = 0;
     for (j.extra_eqs) |e| {
         if (e.* != .binary or e.binary.op != .eq) {
-            if (engine_mod.rebindExprSide(alloc, e, lside) != null) {
-                sel *= self.extraConjunctSel(lt, lname, lalias, lquals, e);
+            if (api.rebindExprSide(alloc, e, lside) != null) {
+                sel *= extraConjunctSel(self, lt, lname, lalias, lquals, e);
                 continue;
             }
-            if (engine_mod.rebindExprSide(alloc, e, rside) != null) {
-                sel *= self.extraConjunctSel(rt, rname, ralias, null, e);
+            if (api.rebindExprSide(alloc, e, rside) != null) {
+                sel *= extraConjunctSel(self, rt, rname, ralias, null, e);
                 continue;
             }
-            if (engine_mod.rebindCombined(alloc, e, lside, rside, lt.cols.len) != null) {
-                sel *= self.compareDefaultSel(e);
+            if (api.rebindCombined(alloc, e, lside, rside, lt.cols.len) != null) {
+                sel *= compareDefaultSel(self, e);
                 continue;
             }
             sel *= 1e-9;
             continue;
         }
-        if (engine_mod.rebindExprSide(alloc, e, lside) != null) {
-            sel *= self.extraConjunctSel(lt, lname, lalias, lquals, e);
+        if (api.rebindExprSide(alloc, e, lside) != null) {
+            sel *= extraConjunctSel(self, lt, lname, lalias, lquals, e);
             continue;
         }
-        if (engine_mod.rebindExprSide(alloc, e, rside) != null) {
-            sel *= self.extraConjunctSel(rt, rname, ralias, null, e);
+        if (api.rebindExprSide(alloc, e, rside) != null) {
+            sel *= extraConjunctSel(self, rt, rname, ralias, null, e);
             continue;
         }
         const ll = lside.colAt(e.binary.lhs);
@@ -1002,23 +987,23 @@ pub fn extraEstimate(
         }
         var el_expr: ?*sql.Expr = null;
         var er_expr: ?*sql.Expr = null;
-        if (engine_mod.rebindExprSide(alloc, e.binary.lhs, lside) != null) {
-            if (engine_mod.rebindExprSide(alloc, e.binary.rhs, rside) != null) {
+        if (api.rebindExprSide(alloc, e.binary.lhs, lside) != null) {
+            if (api.rebindExprSide(alloc, e.binary.rhs, rside) != null) {
                 el_expr = e.binary.lhs;
                 er_expr = e.binary.rhs;
             }
-        } else if (engine_mod.rebindExprSide(alloc, e.binary.rhs, lside) != null) {
-            if (engine_mod.rebindExprSide(alloc, e.binary.lhs, rside) != null) {
+        } else if (api.rebindExprSide(alloc, e.binary.rhs, lside) != null) {
+            if (api.rebindExprSide(alloc, e.binary.lhs, rside) != null) {
                 el_expr = e.binary.rhs;
                 er_expr = e.binary.lhs;
             }
         }
         if (el_expr != null and er_expr != null) {
-            const cl = self.firstColIn(lside, el_expr.?);
-            const cr = self.firstColIn(rside, er_expr.?);
+            const cl = firstColIn(self, lside, el_expr.?);
+            const cr = firstColIn(self, rside, er_expr.?);
             if (cl != null and cr != null) {
-                _ = self.ensureColStatQuick(lt, cl.?);
-                _ = self.ensureColStatQuick(rt, cr.?);
+                _ = api.query_ops.ensureColStatQuick(self, lt, cl.?);
+                _ = api.query_ops.ensureColStatQuick(self, rt, cr.?);
                 var na: usize = 0;
                 var nb: usize = 0;
                 if (cl.? < lt.stats.len) na = lt.stats[cl.?].ndv;
@@ -1050,12 +1035,12 @@ pub fn extraEstimate(
         }
         if (have_primary) {
             for (pair_keys[0..np], 0..) |pk, i| all[i + 1] = pk;
-            if (self.exactExtraRatio(lt, rt, all[0 .. np + 1])) |ratio| {
+            if (exactExtraRatio(self, lt, rt, all[0 .. np + 1])) |ratio| {
                 sel *= ratio;
             } else {
                 for (pair_keys[0..np]) |pk| {
-                    _ = self.ensureColStatQuick(lt, pk[0]);
-                    _ = self.ensureColStatQuick(rt, pk[1]);
+                    _ = api.query_ops.ensureColStatQuick(self, lt, pk[0]);
+                    _ = api.query_ops.ensureColStatQuick(self, rt, pk[1]);
                     var na: usize = 0;
                     var nb: usize = 0;
                     if (pk[0] < lt.stats.len) na = lt.stats[pk[0]].ndv;
@@ -1068,7 +1053,7 @@ pub fn extraEstimate(
     }
     return sel;
 }
-pub fn flattenAnd(alloc: std.mem.Allocator, e: *sql.Expr, out: *std.ArrayList(*sql.Expr)) EngineError!void {
+pub fn flattenAnd(alloc: std.mem.Allocator, e: *sql.Expr, out: *std.ArrayList(*sql.Expr)) api.EngineError!void {
     if (e.* == .binary and e.binary.op == .and_op) {
         try flattenAnd(alloc, e.binary.lhs, out);
         try flattenAnd(alloc, e.binary.rhs, out);
@@ -1087,17 +1072,17 @@ pub fn foldWhereEq(
     if (w.* != .binary or w.binary.op != .eq) return false;
     const lt = self.find(lname) orelse return false;
     const rt = self.find(j.table) orelse return false;
-    const a1 = engine_mod.colOfSide(lt, lname, lalias, w.binary.lhs);
-    const b1 = engine_mod.colOfSide(rt, j.table, j.alias, w.binary.lhs);
-    const a2 = engine_mod.colOfSide(lt, lname, lalias, w.binary.rhs);
-    const b2 = engine_mod.colOfSide(rt, j.table, j.alias, w.binary.rhs);
+    const a1 = api.colOfSide(lt, lname, lalias, w.binary.lhs);
+    const b1 = api.colOfSide(rt, j.table, j.alias, w.binary.lhs);
+    const a2 = api.colOfSide(lt, lname, lalias, w.binary.rhs);
+    const b2 = api.colOfSide(rt, j.table, j.alias, w.binary.rhs);
     if ((a1 != null and b2 != null) or (a2 != null and b1 != null)) {
         extra.append(self.gpa, w) catch return false;
         return true;
     }
     return false;
 }
-pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!*sql.Select {
+pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) api.EngineError!*sql.Select {
     var changed = false;
     var extra_where = std.ArrayList(*sql.Expr).empty;
     defer extra_where.deinit(alloc);
@@ -1127,10 +1112,10 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
             if (eqs.items.len >= 1) {
                 j.on = eqs.items[0];
                 for (eqs.items[1..]) |e| {
-                    if (engine_mod.exprHasSubquery(e)) try deferred.append(alloc, e) else try more_extra[i].append(alloc, e);
+                    if (api.exprHasSubquery(e)) try deferred.append(alloc, e) else try more_extra[i].append(alloc, e);
                 }
                 for (others.items) |o| {
-                    if (engine_mod.exprHasSubquery(o)) try deferred.append(alloc, o) else try more_extra[i].append(alloc, o);
+                    if (api.exprHasSubquery(o)) try deferred.append(alloc, o) else try more_extra[i].append(alloc, o);
                 }
                 changed = true;
             }
@@ -1147,10 +1132,10 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
         if (eqs.items.len >= 1) {
             first.on = eqs.items[0];
             for (eqs.items[1..]) |e| {
-                if (engine_mod.exprHasSubquery(e)) try deferred.append(alloc, e) else try first_extra.append(alloc, e);
+                if (api.exprHasSubquery(e)) try deferred.append(alloc, e) else try first_extra.append(alloc, e);
             }
             for (others.items) |o| {
-                if (engine_mod.exprHasSubquery(o)) try deferred.append(alloc, o) else try first_extra.append(alloc, o);
+                if (api.exprHasSubquery(o)) try deferred.append(alloc, o) else try first_extra.append(alloc, o);
             }
             changed = true;
         }
@@ -1162,7 +1147,7 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
         if (j.extra_eqs.len == 0 or j.left or j.right) continue;
         var kept = std.ArrayList(*sql.Expr).empty;
         for (j.extra_eqs) |e| {
-            if (engine_mod.exprHasSubquery(e)) {
+            if (api.exprHasSubquery(e)) {
                 try deferred.append(alloc, e);
                 changed = true;
             } else try kept.append(alloc, e);
@@ -1173,7 +1158,7 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
     if (first.extra_eqs.len > 0 and !first.left and !first.right) {
         var kept = std.ArrayList(*sql.Expr).empty;
         for (first.extra_eqs) |e| {
-            if (engine_mod.exprHasSubquery(e)) {
+            if (api.exprHasSubquery(e)) {
                 try deferred.append(alloc, e);
                 changed = true;
             } else try kept.append(alloc, e);
@@ -1189,12 +1174,12 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
         defer kept.deinit(alloc);
         for (parts.items) |part| {
             var folded = false;
-            if (self.foldWhereEq(part, lname, sel.alias, &first, &first_extra)) {
+            if (foldWhereEq(self, part, lname, sel.alias, &first, &first_extra)) {
                 folded = true;
             } else {
                 var mi: usize = 0;
                 while (mi < new_more.len) : (mi += 1) {
-                    if (self.foldWhereEq(part, lname, sel.alias, &new_more[mi], &more_extra[mi])) {
+                    if (foldWhereEq(self, part, lname, sel.alias, &new_more[mi], &more_extra[mi])) {
                         folded = true;
                         break;
                     }
@@ -1222,12 +1207,12 @@ pub fn normalizeMultiKeyJoins(self: *Engine, alloc: std.mem.Allocator, sel: *sql
     n.more_joins = new_more;
     n.join = first;
     var where: ?*sql.Expr = null;
-    for (extra_where.items) |w| where = try engine_mod.andAll(alloc, &.{ where orelse w, w });
-    for (deferred.items) |w| where = try engine_mod.andAll(alloc, &.{ where orelse w, w });
+    for (extra_where.items) |w| where = try api.andAll(alloc, &.{ where orelse w, w });
+    for (deferred.items) |w| where = try api.andAll(alloc, &.{ where orelse w, w });
     n.where = where;
     return n;
 }
-pub fn expandUsingStar(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!void {
+pub fn expandUsingStar(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) api.EngineError!void {
     const j = sel.join orelse return;
     if (j.using_cols.len == 0) return;
     var has_star = false;
@@ -1265,40 +1250,40 @@ pub fn expandUsingStar(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select
     }
     sel.items = try items.toOwnedSlice(alloc);
 }
-pub fn execJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) EngineError!Result {
-    if (j.cross) return self.execCrossJoin(alloc, sel, j);
+pub fn execJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) api.EngineError!api.Result {
+    if (j.cross) return execCrossJoin(self, alloc, sel, j);
     const lname = switch (sel.from.?) {
         .table => |n| n,
         else => return error.UnsupportedJoin,
     };
     var names = [_][]const u8{ lname, j.table };
-    const filters = try self.buildJoinFilters(alloc, sel, &names);
-    if (j.left or j.right) return self.execJoinImpl(alloc, sel, j, true, null, null, null);
-    return self.execJoinImpl(alloc, sel, j, true, filters[0], filters[1], null);
+    const filters = try api.query_ops.buildJoinFilters(self, alloc, sel, &names);
+    if (j.left or j.right) return execJoinImpl(self, alloc, sel, j, true, null, null, null);
+    return execJoinImpl(self, alloc, sel, j, true, filters[0], filters[1], null);
 }
-pub fn execCrossJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) EngineError!Result {
+pub fn execCrossJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) api.EngineError!api.Result {
     const lname = switch (sel.from.?) {
         .table => |n| n,
         else => return error.UnsupportedJoin,
     };
     const lt = self.find(lname) orelse return error.TableNotFound;
     const rt = self.find(j.table) orelse return error.TableNotFound;
-    self.ensureRowsMaterialized(lname);
-    self.ensureRowsMaterialized(j.table);
-    var out_rows = std.ArrayList([]Value).empty;
+    api.ddl_ops.ensureRowsMaterialized(self, lname);
+    api.ddl_ops.ensureRowsMaterialized(self, j.table);
+    var out_rows = std.ArrayList([]api.Value).empty;
     for (lt.rows.items, 0..) |_, lri| {
-        if (isRowDeleted(lt, lri) or !self.visibleRow(lt, lri)) continue;
+        if (api.core_ops.isRowDeleted(lt, lri) or !api.runtime_ops.visibleRow(self, lt, lri)) continue;
         for (rt.rows.items, 0..) |_, rri| {
-            if (isRowDeleted(rt, rri) or !self.visibleRow(rt, rri)) continue;
-            try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, rri));
+            if (api.core_ops.isRowDeleted(rt, rri) or !api.runtime_ops.visibleRow(self, rt, rri)) continue;
+            try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri, rt, rri));
         }
     }
-    const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{engine_mod.tls_join_seq});
-    engine_mod.tls_join_seq += 1;
+    const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{api.tls_join_seq});
+    api.tls_join_seq += 1;
     const defs = try self.gpa.alloc(sql.ColumnDef, lt.cols.len + rt.cols.len);
-    for (0..lt.cols.len) |i| defs[i] = .{ .name = lt.cols[i].name, .type_name = engine_mod.typeName(lt.cols[i].ty) };
-    for (0..rt.cols.len) |i| defs[lt.cols.len + i] = .{ .name = rt.cols[i].name, .type_name = engine_mod.typeName(rt.cols[i].ty) };
-    const tmp = try Table.create(self.gpa, name, defs);
+    for (0..lt.cols.len) |i| defs[i] = .{ .name = lt.cols[i].name, .type_name = api.core_ops.typeName(lt.cols[i].ty) };
+    for (0..rt.cols.len) |i| defs[lt.cols.len + i] = .{ .name = rt.cols[i].name, .type_name = api.core_ops.typeName(rt.cols[i].ty) };
+    const tmp = try api.Table.create(self.gpa, name, defs);
     for (0..lt.cols.len) |i| {
         tmp.cols[i].source = if (std.mem.startsWith(u8, lname, "__join_")) lt.cols[i].source else (sel.alias orelse lname);
         tmp.cols[i].table_name = if (lt.cols[i].table_name.len > 0) lt.cols[i].table_name else lname;
@@ -1308,32 +1293,32 @@ pub fn execCrossJoin(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, 
         tmp.cols[lt.cols.len + i].table_name = if (rt.cols[i].table_name.len > 0) rt.cols[i].table_name else j.table;
     }
     tmp.rows = out_rows;
-    engine_mod.syncNullsFromRows(self.gpa, tmp);
-    try self.tempTables().put(name, tmp);
+    api.core_ops.syncNullsFromRows(self.gpa, tmp);
+    try api.runtime_ops.tempTables(self).put(name, tmp);
     self.buildColumnar(name) catch {};
-    defer self.dropJoinTemp(name);
+    defer api.query_ops.dropJoinTemp(self, name);
     var sel2 = sel.*;
     sel2.from = .{ .table = name };
     sel2.join = null;
     sel2.more_joins = &.{};
     sel2.alias = null;
     sel2.alias_cols = &.{};
-    return self.execSelect(alloc, &sel2, true);
+    return api.exec_ops.execSelect(self, alloc, &sel2, true);
 }
 fn joinEqCrosses(
-    lt: *Table,
+    lt: *api.Table,
     lname: []const u8,
     lalias: ?[]const u8,
-    rt: *Table,
+    rt: *api.Table,
     rname: []const u8,
     ralias: ?[]const u8,
     e: *sql.Expr,
 ) bool {
     if (e.* != .binary or e.binary.op != .eq) return false;
-    const lhs_l = engine_mod.colOfSide(lt, lname, lalias, e.binary.lhs);
-    const lhs_r = engine_mod.colOfSide(rt, rname, ralias, e.binary.lhs);
-    const rhs_l = engine_mod.colOfSide(lt, lname, lalias, e.binary.rhs);
-    const rhs_r = engine_mod.colOfSide(rt, rname, ralias, e.binary.rhs);
+    const lhs_l = api.colOfSide(lt, lname, lalias, e.binary.lhs);
+    const lhs_r = api.colOfSide(rt, rname, ralias, e.binary.lhs);
+    const rhs_l = api.colOfSide(lt, lname, lalias, e.binary.rhs);
+    const rhs_r = api.colOfSide(rt, rname, ralias, e.binary.rhs);
     return (lhs_l != null and rhs_r != null and !(rhs_l != null and lhs_r != null)) or
         (rhs_l != null and lhs_r != null and !(lhs_l != null and rhs_r != null));
 }
@@ -1345,8 +1330,8 @@ pub fn execJoinImpl(
     finalize: bool,
     lfilt: ?*sql.Expr,
     rfilt: ?*sql.Expr,
-    lquals: ?[]const engine_mod.ChainQual,
-) EngineError!Result {
+    lquals: ?[]const api.ChainQual,
+) api.EngineError!api.Result {
     var j = j_in;
     if (std.c.getenv("ZHDB_DBG_JOIN2") != null) std.debug.print("[join] enter table={s} on={any} left={}\n", .{ j.table, j.on.*, j.left });
     const lname = switch (sel.from.?) {
@@ -1355,12 +1340,12 @@ pub fn execJoinImpl(
     };
     const lt = self.find(lname) orelse return error.TableNotFound;
     const rt = self.find(j.table) orelse return error.TableNotFound;
-    self.ensureRowsMaterialized(lname);
-    self.ensureRowsMaterialized(j.table);
-    self.noteScan(lname);
-    self.noteScan(j.table);
+    api.ddl_ops.ensureRowsMaterialized(self, lname);
+    api.ddl_ops.ensureRowsMaterialized(self, j.table);
+    api.runtime_ops.noteScan(self, lname);
+    api.runtime_ops.noteScan(self, j.table);
     if (j.on.* != .binary) return error.UnsupportedJoin;
-    if (j.on.binary.op != .eq) return self.execRangeJoin(alloc, sel, j);
+    if (j.on.binary.op != .eq) return api.query_ops.execRangeJoin(self, alloc, sel, j);
     // The parser keeps the first ON conjunct as j.on. If that conjunct is not
     // a cross-side equality (e.g. `a.x = 1 AND a.y = b.y`), promote a real join
     // key from extra_eqs and keep the old conjunct as an extra predicate.
@@ -1391,14 +1376,14 @@ pub fn execJoinImpl(
     // once the join key has been resolved above.
     if (j.left and !j.right and rt.rows.items.len == 0) j.extra_eqs = &.{};
     if (finalize and !j.left and !j.right) {
-        if (try self.joinAggregate(alloc, sel, j, lname, lt, rt)) |res| return res;
+        if (try api.query_ops.joinAggregate(self, alloc, sel, j, lname, lt, rt)) |res| return res;
     }
     const lhs = j.on.binary.lhs;
     const rhs = j.on.binary.rhs;
-    const lhs_l = engine_mod.colOfSide(lt, lname, sel.alias, lhs);
-    const lhs_r = engine_mod.colOfSide(rt, j.table, j.alias, lhs);
-    const rhs_l = engine_mod.colOfSide(lt, lname, sel.alias, rhs);
-    const rhs_r = engine_mod.colOfSide(rt, j.table, j.alias, rhs);
+    const lhs_l = api.colOfSide(lt, lname, sel.alias, lhs);
+    const lhs_r = api.colOfSide(rt, j.table, j.alias, lhs);
+    const rhs_l = api.colOfSide(lt, lname, sel.alias, rhs);
+    const rhs_r = api.colOfSide(rt, j.table, j.alias, rhs);
     var lcol: usize = undefined;
     var rcol: usize = undefined;
     if (lhs_l != null and rhs_r != null and !(rhs_l != null and lhs_r != null)) {
@@ -1416,23 +1401,23 @@ pub fn execJoinImpl(
     } else {
         return error.UnknownColumn;
     }
-    const join_ndv = self.joinNdvAlias(j, lname, sel.where, null, sel.alias, j.alias);
+    const join_ndv = api.query_ops.joinNdvAlias(self, j, lname, sel.where, null, sel.alias, j.alias);
     const self_join = std.ascii.eqlIgnoreCase(lname, j.table);
     var cross_union: ?f64 = null;
     var cross_pairs: ?f64 = null;
-    if (self_join and sel.where != null and Engine.crossAliasOr(sel.where.?, sel.alias, j.alias, lname)) {
+    if (self_join and sel.where != null and api.query_ops.crossAliasOr(sel.where.?, sel.alias, j.alias, lname)) {
         var lk: ?usize = null;
-        if (j.on.* == .binary) lk = engine_mod.keyCol(lt, j.on.binary.lhs) orelse engine_mod.keyCol(lt, j.on.binary.rhs);
-        if (lk) |kc| cross_pairs = self.selfJoinUnionPairs(lt, sel.where.?, kc);
-        if (cross_pairs == null) cross_union = self.orUnionOnTable(lt, sel.where.?);
+        if (j.on.* == .binary) lk = api.core_ops.keyCol(lt, j.on.binary.lhs) orelse api.core_ops.keyCol(lt, j.on.binary.rhs);
+        if (lk) |kc| cross_pairs = api.query_ops.selfJoinUnionPairs(self, lt, sel.where.?, kc);
+        if (cross_pairs == null) cross_union = api.query_ops.orUnionOnTable(self, lt, sel.where.?);
     }
-    const lsel = if (cross_union != null or cross_pairs != null) 1.0 else self.whereSelectivityAlias(lname, sel.where, sel.alias);
-    const rsel = if (cross_union != null or cross_pairs != null) 1.0 else self.whereSelectivityAlias(j.table, sel.where, j.alias);
+    const lsel = if (cross_union != null or cross_pairs != null) 1.0 else api.query_ops.whereSelectivityAlias(self, lname, sel.where, sel.alias);
+    const rsel = if (cross_union != null or cross_pairs != null) 1.0 else api.query_ops.whereSelectivityAlias(self, j.table, sel.where, j.alias);
     if (std.c.getenv("ZHDB_EXPLAIN") != null and sel.where != null) {
         const lrows: f64 = @floatFromInt(lt.rows.items.len);
         const rrows: f64 = @floatFromInt(rt.rows.items.len);
         const jsel: f64 = if (join_ndv > 0) 1.0 / join_ndv else 0.1;
-        const extra_sel = self.extraEstimate(alloc, j, lt, lname, sel.alias, null, rt, j.table, j.alias);
+        const extra_sel = extraEstimate(self, alloc, j, lt, lname, sel.alias, null, rt, j.table, j.alias);
         const est_rows = if (cross_pairs) |cp| cp else lrows * lsel * rrows * rsel * jsel * (cross_union orelse 1.0) * extra_sel;
         std.debug.print("[plan] join est_rows={d:.0} ndv={d:.1} cross_union={?d:.4} cross_pairs={?d:.0} (filters applied in the final SELECT)\n", .{
             est_rows,
@@ -1476,16 +1461,16 @@ pub fn execJoinImpl(
     var nrf: usize = 0;
     var pc: [8]*sql.Expr = undefined;
     var npc: usize = 0;
-    const lside = engine_mod.ExprSide{ .t = lt, .name = lname, .alias = sel.alias, .quals = lquals };
-    const rside = engine_mod.ExprSide{ .t = rt, .name = j.table, .alias = j.alias };
+    const lside = api.ExprSide{ .t = lt, .name = lname, .alias = sel.alias, .quals = lquals };
+    const rside = api.ExprSide{ .t = rt, .name = j.table, .alias = j.alias };
     for (j.extra_eqs) |e| {
-        if (engine_mod.rebindExprSide(alloc, e, lside)) |bx| {
+        if (api.rebindExprSide(alloc, e, lside)) |bx| {
             if (nlf >= lf.len) return error.UnsupportedJoin;
             lf[nlf] = bx;
             nlf += 1;
             continue;
         }
-        if (engine_mod.rebindExprSide(alloc, e, rside)) |bx| {
+        if (api.rebindExprSide(alloc, e, rside)) |bx| {
             if (nrf >= rf.len) return error.UnsupportedJoin;
             rf[nrf] = bx;
             nrf += 1;
@@ -1513,7 +1498,7 @@ pub fn execJoinImpl(
                 continue;
             }
         }
-        if (engine_mod.rebindCombined(alloc, e, lside, rside, lt.cols.len)) |ce| {
+        if (api.rebindCombined(alloc, e, lside, rside, lt.cols.len)) |ce| {
             if (npc >= pc.len) return error.UnsupportedJoin;
             pc[npc] = ce;
             npc += 1;
@@ -1534,8 +1519,8 @@ pub fn execJoinImpl(
         .npc = npc,
         .nl = lt.cols.len,
     };
-    var combined: []Value = &.{};
-    if (npc > 0) combined = try self.gpa.alloc(Value, lt.cols.len + rt.cols.len);
+    var combined: []api.Value = &.{};
+    if (npc > 0) combined = try self.gpa.alloc(api.Value, lt.cols.len + rt.cols.len);
     defer if (combined.len > 0) self.gpa.free(combined);
     const build_t = if (build_left) lt else rt;
     const build_col = if (build_left) lcol else rcol;
@@ -1565,43 +1550,43 @@ pub fn execJoinImpl(
     }
     for (pparts) |*l| l.* = .empty;
     for (build_t.rows.items, 0..) |row, ri| {
-        if (isRowDeleted(build_t, ri)) continue;
-        if (!self.visibleRow(build_t, ri)) continue;
-        if (engine_mod.tableIsNull(build_t, build_col, ri)) continue;
+        if (api.core_ops.isRowDeleted(build_t, ri)) continue;
+        if (!api.runtime_ops.visibleRow(self, build_t, ri)) continue;
+        if (api.core_ops.tableIsNull(build_t, build_col, ri)) continue;
         if (build_filter) |f| {
-            if (!engine_mod.truthy(try self.eval(alloc, f, row, build_t.cols, null))) continue;
+            if (!api.core_ops.truthy(try self.eval(alloc, f, row, build_t.cols, null))) continue;
         }
-        try bparts[engine_mod.keyHash(row[build_col]) & part_mask].append(self.gpa, @intCast(ri));
+        try bparts[api.core_ops.keyHash(row[build_col]) & part_mask].append(self.gpa, @intCast(ri));
     }
     var null_probe = std.ArrayList(u32).empty;
     defer null_probe.deinit(self.gpa);
     for (probe_t.rows.items, 0..) |row, ri| {
-        if (isRowDeleted(probe_t, ri)) continue;
-        if (!self.visibleRow(probe_t, ri)) continue;
+        if (api.core_ops.isRowDeleted(probe_t, ri)) continue;
+        if (!api.runtime_ops.visibleRow(self, probe_t, ri)) continue;
         if (probe_filter) |f| {
-            if (!engine_mod.truthy(try self.eval(alloc, f, row, probe_t.cols, null))) continue;
+            if (!api.core_ops.truthy(try self.eval(alloc, f, row, probe_t.cols, null))) continue;
         }
-        if (engine_mod.tableIsNull(probe_t, probe_col, ri)) {
+        if (api.core_ops.tableIsNull(probe_t, probe_col, ri)) {
             try null_probe.append(self.gpa, @intCast(ri));
             continue;
         }
-        try pparts[engine_mod.keyHash(row[probe_col]) & part_mask].append(self.gpa, @intCast(ri));
+        try pparts[api.core_ops.keyHash(row[probe_col]) & part_mask].append(self.gpa, @intCast(ri));
     }
-    var out_rows = std.ArrayList([]Value).empty;
+    var out_rows = std.ArrayList([]api.Value).empty;
     const preserve = std.mem.startsWith(u8, probe_t.name, "__srf_");
     var jc_ndv: f64 = join_ndv;
     if (j.on.* == .binary and j.on.binary.op == .eq) {
-        const jl = engine_mod.colOfSide(lt, lname, sel.alias, j.on.binary.lhs) orelse engine_mod.colOfSide(lt, lname, sel.alias, j.on.binary.rhs);
-        const jr = engine_mod.colOfSide(rt, j.table, j.alias, j.on.binary.lhs) orelse engine_mod.colOfSide(rt, j.table, j.alias, j.on.binary.rhs);
+        const jl = api.colOfSide(lt, lname, sel.alias, j.on.binary.lhs) orelse api.colOfSide(lt, lname, sel.alias, j.on.binary.rhs);
+        const jr = api.colOfSide(rt, j.table, j.alias, j.on.binary.lhs) orelse api.colOfSide(rt, j.table, j.alias, j.on.binary.rhs);
         if (jl != null and jr != null) {
-            _ = self.ensureColStatQuick(lt, jl.?);
-            _ = self.ensureColStatQuick(rt, jr.?);
+            _ = api.query_ops.ensureColStatQuick(self, lt, jl.?);
+            _ = api.query_ops.ensureColStatQuick(self, rt, jr.?);
             const ln: f64 = if (jl.? < lt.stats.len and lt.stats[jl.?].ndv > 0) @floatFromInt(lt.stats[jl.?].ndv) else @max(@as(f64, @floatFromInt(lt.rows.items.len)) / 100.0, 1.0);
             const rn: f64 = if (jr.? < rt.stats.len and rt.stats[jr.?].ndv > 0) @floatFromInt(rt.stats[jr.?].ndv) else @max(@as(f64, @floatFromInt(rt.rows.items.len)) / 100.0, 1.0);
             jc_ndv = @max(@min(ln, rn), 1.0);
         }
     }
-    const jc_exec = self.joinChoice(lt, rt, lsel, rsel, jc_ndv);
+    const jc_exec = api.plan_ops.joinChoice(self, lt, rt, lsel, rsel, jc_ndv);
     const nl_exec = jc_exec.use_nl and !j.left and !j.right and j.extra_eqs.len == 0 and !preserve;
     var nl_done = false;
     if (nl_exec) {
@@ -1610,33 +1595,33 @@ pub fn execJoinImpl(
             std.debug.print("[plan] join method=nested_loop nl={d:.2} hash={d:.2} out={d:.0}\n", .{ jc_exec.nl_total, jc_exec.hj_total, jc_exec.out });
         }
         for (lt.rows.items, 0..) |lrow, lri| {
-            if (isRowDeleted(lt, lri) or !self.visibleRow(lt, lri)) continue;
+            if (api.core_ops.isRowDeleted(lt, lri) or !api.runtime_ops.visibleRow(self, lt, lri)) continue;
             if (lfilt) |f| {
-                if (!engine_mod.truthy(try self.eval(alloc, f, lrow, lt.cols, null))) continue;
+                if (!api.core_ops.truthy(try self.eval(alloc, f, lrow, lt.cols, null))) continue;
             }
-            if (engine_mod.tableIsNull(lt, lcol, lri)) continue;
+            if (api.core_ops.tableIsNull(lt, lcol, lri)) continue;
             for (rt.rows.items, 0..) |rrow, rri| {
-                if (isRowDeleted(rt, rri) or !self.visibleRow(rt, rri)) continue;
+                if (api.core_ops.isRowDeleted(rt, rri) or !api.runtime_ops.visibleRow(self, rt, rri)) continue;
                 if (rfilt) |f| {
-                    if (!engine_mod.truthy(try self.eval(alloc, f, rrow, rt.cols, null))) continue;
+                    if (!api.core_ops.truthy(try self.eval(alloc, f, rrow, rt.cols, null))) continue;
                 }
-                if (engine_mod.tableIsNull(rt, rcol, rri)) continue;
-                if (!Value.eql(lrow[lcol], rrow[rcol])) continue;
-                if (!try self.extraRowOk(alloc, extra_plan, lrow, rrow, combined)) continue;
-                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri, rt, rri));
+                if (api.core_ops.tableIsNull(rt, rcol, rri)) continue;
+                if (!api.Value.eql(lrow[lcol], rrow[rcol])) continue;
+                if (!try extraRowOk(self, alloc, extra_plan, lrow, rrow, combined)) continue;
+                try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri, rt, rri));
             }
         }
     } else if (std.c.getenv("ZHDB_EXPLAIN") != null) {
         std.debug.print("[plan] join method=hash nl={d:.2} hash={d:.2} out={d:.0}\n", .{ jc_exec.nl_total, jc_exec.hj_total, jc_exec.out });
     }
-    var ord_pairs = std.ArrayList(struct { i: u32, row: []Value }).empty;
+    var ord_pairs = std.ArrayList(struct { i: u32, row: []api.Value }).empty;
     defer ord_pairs.deinit(self.gpa);
     if (!nl_done) {
         if (j.left or j.right) {
             for (null_probe.items) |pi| {
                 const lri_j: ?usize = if (build_left) null else @as(usize, pi);
                 const rri_j: ?usize = if (build_left) @as(usize, pi) else null;
-                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri_j, rt, rri_j));
             }
         }
         var build_idx: ?*columnar.KeyIndex = null;
@@ -1662,14 +1647,14 @@ pub fn execJoinImpl(
         }
         if (build_idx) |idx| {
             for (probe_t.rows.items, 0..) |prow, pri| {
-                if (isRowDeleted(probe_t, pri)) continue;
-                if (!self.visibleRow(probe_t, pri)) continue;
-                const kv = if (engine_mod.tableIsNull(probe_t, probe_col, pri)) Value.null else prow[probe_col];
+                if (api.core_ops.isRowDeleted(probe_t, pri)) continue;
+                if (!api.runtime_ops.visibleRow(self, probe_t, pri)) continue;
+                const kv = if (api.core_ops.tableIsNull(probe_t, probe_col, pri)) api.Value.null else prow[probe_col];
                 if (kv == .null) {
                     if (j.left or j.right) {
                         const lri_j: ?usize = if (build_left) null else pri;
                         const rri_j: ?usize = if (build_left) pri else null;
-                        try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                        try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri_j, rt, rri_j));
                     }
                     continue;
                 }
@@ -1680,15 +1665,15 @@ pub fn execJoinImpl(
                     try idx.range(self.gpa, kv.int, kv.int, &rids);
                     for (rids.items) |bi| {
                         if (build_filter) |f| {
-                            if (!engine_mod.truthy(try self.eval(alloc, f, build_t.rows.items[bi], build_t.cols, null))) continue;
+                            if (!api.core_ops.truthy(try self.eval(alloc, f, build_t.rows.items[bi], build_t.cols, null))) continue;
                         }
                         const lrow = if (build_left) build_t.rows.items[bi] else prow;
                         const rrow = if (build_left) prow else build_t.rows.items[bi];
-                        if (!try self.extraRowOk(alloc, extra_plan, lrow, rrow, combined)) continue;
+                        if (!try extraRowOk(self, alloc, extra_plan, lrow, rrow, combined)) continue;
                         matched = true;
                         const lri_j: usize = if (build_left) @as(usize, bi) else pri;
                         const rri_j: usize = if (build_left) pri else @as(usize, bi);
-                        const row = try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j);
+                        const row = try api.core_ops.joinRow(self.gpa, lt, lri_j, rt, rri_j);
                         if (preserve) {
                             try ord_pairs.append(self.gpa, .{ .i = @intCast(pri), .row = row });
                         } else try out_rows.append(self.gpa, row);
@@ -1698,7 +1683,7 @@ pub fn execJoinImpl(
                 if (!matched and (j.left or j.right)) {
                     const lri_j: ?usize = if (build_left) null else pri;
                     const rri_j: ?usize = if (build_left) pri else null;
-                    try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                    try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri_j, rt, rri_j));
                 }
             }
         } else {
@@ -1710,24 +1695,24 @@ pub fn execJoinImpl(
                 if (pparts[p].items.len == 0) continue;
                 for (bparts[p].items) |bi| {
                     const row = build_t.rows.items[bi];
-                    const k = try formatValue(alloc, row[build_col]);
+                    const k = try api.formatValue(alloc, row[build_col]);
                     const gop = try map.getOrPut(k);
                     if (!gop.found_existing) gop.value_ptr.* = .empty;
                     try gop.value_ptr.append(self.gpa, bi);
                 }
                 for (pparts[p].items) |pi| {
                     const prow = probe_t.rows.items[pi];
-                    const k = try formatValue(alloc, prow[probe_col]);
+                    const k = try api.formatValue(alloc, prow[probe_col]);
                     var matched = false;
                     if (map.get(k)) |list| {
                         for (list.items) |bi| {
                             const lrow = if (build_left) build_t.rows.items[bi] else prow;
                             const rrow = if (build_left) prow else build_t.rows.items[bi];
-                            if (!try self.extraRowOk(alloc, extra_plan, lrow, rrow, combined)) continue;
+                            if (!try extraRowOk(self, alloc, extra_plan, lrow, rrow, combined)) continue;
                             matched = true;
                             const lri_j: usize = if (build_left) @as(usize, bi) else pi;
                             const rri_j: usize = if (build_left) pi else @as(usize, bi);
-                            const row = try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j);
+                            const row = try api.core_ops.joinRow(self.gpa, lt, lri_j, rt, rri_j);
                             if (preserve) {
                                 try ord_pairs.append(self.gpa, .{ .i = pi, .row = row });
                             } else try out_rows.append(self.gpa, row);
@@ -1737,7 +1722,7 @@ pub fn execJoinImpl(
                     if (!matched and (j.left or j.right)) {
                         const lri_j: ?usize = if (build_left) null else @as(usize, pi);
                         const rri_j: ?usize = if (build_left) @as(usize, pi) else null;
-                        try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                        try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri_j, rt, rri_j));
                     }
                 }
                 var it = map.valueIterator();
@@ -1748,14 +1733,14 @@ pub fn execJoinImpl(
         if (is_full) {
             for (build_t.rows.items, 0..) |brow, bi| {
                 if (build_matched[bi]) continue;
-                if (isRowDeleted(build_t, bi)) continue;
-                if (!self.visibleRow(build_t, bi)) continue;
+                if (api.core_ops.isRowDeleted(build_t, bi)) continue;
+                if (!api.runtime_ops.visibleRow(self, build_t, bi)) continue;
                 if (build_filter) |f| {
-                    if (!engine_mod.truthy(try self.eval(alloc, f, brow, build_t.cols, null))) continue;
+                    if (!api.core_ops.truthy(try self.eval(alloc, f, brow, build_t.cols, null))) continue;
                 }
                 const lri_j: ?usize = if (build_left) @as(usize, bi) else null;
                 const rri_j: ?usize = if (build_left) null else @as(usize, bi);
-                try out_rows.append(self.gpa, try engine_mod.joinRow(self.gpa, lt, lri_j, rt, rri_j));
+                try out_rows.append(self.gpa, try api.core_ops.joinRow(self.gpa, lt, lri_j, rt, rri_j));
             }
         }
     }
@@ -1767,8 +1752,8 @@ pub fn execJoinImpl(
         }.less);
         for (ord_pairs.items) |pp| try out_rows.append(self.gpa, pp.row);
     }
-    const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{engine_mod.tls_join_seq});
-    engine_mod.tls_join_seq += 1;
+    const name = try std.fmt.allocPrint(self.gpa, "__join_{d}", .{api.tls_join_seq});
+    api.tls_join_seq += 1;
     var rkeep = std.ArrayList(usize).empty;
     defer rkeep.deinit(self.gpa);
     const drop_using = j.using_cols.len > 0 and j.extra_eqs.len == 0;
@@ -1780,9 +1765,9 @@ pub fn execJoinImpl(
             };
             if (!dup) rkeep.append(self.gpa, i) catch {};
         }
-        var compact = std.ArrayList([]Value).empty;
+        var compact = std.ArrayList([]api.Value).empty;
         for (out_rows.items) |row| {
-            const nr = try self.gpa.alloc(Value, lt.cols.len + rkeep.items.len);
+            const nr = try self.gpa.alloc(api.Value, lt.cols.len + rkeep.items.len);
             @memcpy(nr[0..lt.cols.len], row[0..lt.cols.len]);
             for (rkeep.items, 0..) |ri, k| nr[lt.cols.len + k] = row[lt.cols.len + ri];
             compact.append(self.gpa, nr) catch {};
@@ -1794,12 +1779,12 @@ pub fn execJoinImpl(
     const rn = if (drop_using) rkeep.items.len else rt.cols.len;
     const defs = try self.gpa.alloc(sql.ColumnDef, lt.cols.len + rn);
     defer self.gpa.free(defs);
-    for (0..lt.cols.len) |i| defs[i] = .{ .name = lt.cols[i].name, .type_name = engine_mod.typeName(lt.cols[i].ty) };
+    for (0..lt.cols.len) |i| defs[i] = .{ .name = lt.cols[i].name, .type_name = api.core_ops.typeName(lt.cols[i].ty) };
     for (0..rn) |i| {
         const oi = if (drop_using) rkeep.items[i] else i;
-        defs[lt.cols.len + i] = .{ .name = rt.cols[oi].name, .type_name = engine_mod.typeName(rt.cols[oi].ty) };
+        defs[lt.cols.len + i] = .{ .name = rt.cols[oi].name, .type_name = api.core_ops.typeName(rt.cols[oi].ty) };
     }
-    const tmp = try Table.create(self.gpa, name, defs);
+    const tmp = try api.Table.create(self.gpa, name, defs);
     for (0..lt.cols.len) |i| {
         tmp.cols[i].source = if (std.mem.startsWith(u8, lname, "__join_")) lt.cols[i].source else (sel.alias orelse lname);
         tmp.cols[i].table_name = if (lt.cols[i].table_name.len > 0) lt.cols[i].table_name else lname;
@@ -1810,15 +1795,15 @@ pub fn execJoinImpl(
         tmp.cols[lt.cols.len + i].table_name = if (rt.cols[oi].table_name.len > 0) rt.cols[oi].table_name else j.table;
     }
     tmp.rows = out_rows;
-    engine_mod.syncNullsFromRows(self.gpa, tmp);
-    self.computeTempStats(tmp);
-    try self.tempTables().put(name, tmp);
+    api.core_ops.syncNullsFromRows(self.gpa, tmp);
+    computeTempStats(self, tmp);
+    try api.runtime_ops.tempTables(self).put(name, tmp);
     self.buildColumnar(name) catch {};
     if (!finalize) {
-        engine_mod.tls_kept_join = name;
+        api.tls_kept_join = name;
         return .{ .columns = &.{}, .rows = &.{}, .affected = tmp.rows.items.len };
     }
-    defer self.dropJoinTemp(name);
+    defer api.query_ops.dropJoinTemp(self, name);
     var sel2 = sel.*;
     sel2.from = .{ .table = name };
     sel2.join = null;
@@ -1829,10 +1814,10 @@ pub fn execJoinImpl(
         var extra_where = sel.where;
         for (j.extra_eqs) |e| {
             if (e.* != .binary) continue;
-            const el = engine_mod.colOfSide(lt, lname, sel.alias, e.binary.lhs);
-            const er = engine_mod.colOfSide(rt, j.table, j.alias, e.binary.lhs);
-            const fl = engine_mod.colOfSide(lt, lname, sel.alias, e.binary.rhs);
-            const fr = engine_mod.colOfSide(rt, j.table, j.alias, e.binary.rhs);
+            const el = api.colOfSide(lt, lname, sel.alias, e.binary.lhs);
+            const er = api.colOfSide(rt, j.table, j.alias, e.binary.lhs);
+            const fl = api.colOfSide(lt, lname, sel.alias, e.binary.rhs);
+            const fr = api.colOfSide(rt, j.table, j.alias, e.binary.rhs);
             var li: ?usize = null;
             var ri: ?usize = null;
             if (el != null and fr != null) {
@@ -1849,13 +1834,13 @@ pub fn execJoinImpl(
             crhs.* = .{ .column_idx = .{ .idx = @intCast(lt.cols.len + ri.?), .name = "" } };
             const cmp = try alloc.create(sql.Expr);
             cmp.* = .{ .binary = .{ .op = .eq, .lhs = clhs, .rhs = crhs } };
-            extra_where = try engine_mod.andAll(alloc, &.{ extra_where orelse cmp, cmp });
+            extra_where = try api.andAll(alloc, &.{ extra_where orelse cmp, cmp });
         }
         sel2.where = extra_where;
     }
-    return self.execSelect(alloc, &sel2, true);
+    return api.exec_ops.execSelect(self, alloc, &sel2, true);
 }
-pub fn pushKeyCand(d: *engine_mod.KeyDist, sv: []const u8, iv: i64, c: f64) void {
+pub fn pushKeyCand(d: *api.KeyDist, sv: []const u8, iv: i64, c: f64) void {
     var pos: usize = 0;
     while (pos < d.n and d.vals[pos].c >= c) : (pos += 1) {}
     if (pos >= d.vals.len) return;
@@ -1868,7 +1853,7 @@ pub fn pushKeyCand(d: *engine_mod.KeyDist, sv: []const u8, iv: i64, c: f64) void
     d.svals[pos] = sv;
     if (d.n < d.vals.len) d.n += 1;
 }
-pub fn floatKeyCounts(self: *Engine, name: []const u8, ct: *columnar.Table, ci: usize) ?*engine_mod.FloatCountEntry {
+pub fn floatKeyCounts(self: *Engine, name: []const u8, ct: *columnar.Table, ci: usize) ?*api.FloatCountEntry {
     var buf: [256]u8 = undefined;
     const key = std.fmt.bufPrint(&buf, "{s}\t{d}", .{ name, ci }) catch return null;
     if (self.float_counts.getPtr(key)) |e| return e;
@@ -1882,7 +1867,7 @@ pub fn floatKeyCounts(self: *Engine, name: []const u8, ct: *columnar.Table, ci: 
         if (ct.isDeleted(ri) or ct.isNull(ci, ri)) continue;
         const x = v[ri];
         if (std.math.isNan(x)) continue;
-        const gop = m.getOrPut(engine_mod.f64Key(x)) catch {
+        const gop = m.getOrPut(api.f64Key(x)) catch {
             m.deinit();
             return null;
         };
@@ -1923,11 +1908,11 @@ pub fn dropFloatCounts(self: *Engine, name: []const u8) void {
         }
     }
 }
-pub fn exactKeyProduct(self: *Engine, members: []const engine_mod.KeyMember, where: ?*sql.Expr) ?f64 {
+pub fn exactKeyProduct(self: *Engine, members: []const api.KeyMember, where: ?*sql.Expr) ?f64 {
     if (members.len == 0 or members.len > 10) return null;
     const Kind = enum { str, num };
     var kind: ?Kind = null;
-    var tbls: [10]*Table = undefined;
+    var tbls: [10]*api.Table = undefined;
     var cols: [10]usize = undefined;
     var sels: [10]f64 = undefined;
     var scales: [10]f64 = undefined;
@@ -1942,12 +1927,12 @@ pub fn exactKeyProduct(self: *Engine, members: []const engine_mod.KeyMember, whe
     for (members, 0..) |m, i| {
         const t = self.find(m.t) orelse return null;
         if (m.c >= t.cols.len) return null;
-        _ = self.ensureColStatQuick(t, m.c);
+        _ = api.query_ops.ensureColStatQuick(self, t, m.c);
         if (m.c >= t.stats.len) return null;
         const st = t.stats[m.c];
         tbls[i] = t;
         cols[i] = m.c;
-        sels[i] = self.whereSelectivity(m.t, where);
+        sels[i] = api.query_ops.whereSelectivity(self, m.t, where);
         if (st.dict.len > 0) {
             if (kind != null and kind.? != .str) return null;
             kind = .str;
@@ -1969,7 +1954,7 @@ pub fn exactKeyProduct(self: *Engine, members: []const engine_mod.KeyMember, whe
                 const e = ct.enc[m.c].?;
                 if (e.counts.len == e.first.len and e.first.len > 0 and e.first.len <= 20000) {
                     for (e.first, 0..) |row, id| {
-                        const val = engine_mod.numericKeyAt(ct, m.c, row) orelse {
+                        const val = api.numericKeyAt(ct, m.c, row) orelse {
                             mp.deinit();
                             return null;
                         };
@@ -1982,7 +1967,7 @@ pub fn exactKeyProduct(self: *Engine, members: []const engine_mod.KeyMember, whe
                 }
             }
             if (!built and t.cols[m.c].ty == .float) {
-                const cm = self.floatKeyCounts(m.t, ct, m.c) orelse {
+                const cm = floatKeyCounts(self, m.t, ct, m.c) orelse {
                     mp.deinit();
                     return null;
                 };
@@ -2081,7 +2066,7 @@ pub fn encValueCounts(self: *Engine, ct: *columnar.Table, ci: usize) ?std.AutoHa
     if (e.counts.len != e.first.len or e.first.len == 0) return null;
     var m = std.AutoHashMap(i64, f64).init(self.gpa);
     for (e.first, 0..) |row, id| {
-        const val = engine_mod.numericKeyAt(ct, ci, row) orelse {
+        const val = api.numericKeyAt(ct, ci, row) orelse {
             m.deinit();
             return null;
         };
@@ -2102,7 +2087,7 @@ pub fn maskFanoutJoin(
     mask: usize,
     m: usize,
     c_new: usize,
-    bt: *Table,
+    bt: *api.Table,
     bc: usize,
 ) ?Engine.JoinedDist {
     if (std.c.getenv("ZHDB_NO_MASK_FANOUT") != null) return null;
@@ -2111,19 +2096,19 @@ pub fn maskFanoutJoin(
     const ct = self.findColumnar(t.name) orelse return null;
     if (c_new >= ct.data.len) return null;
     const bct = self.findColumnar(bt.name) orelse return null;
-    const bmp = self.exactCountsCached(bt.name, bct, bc) orelse return null;
-    _ = self.ensureColStatQuick(bt, bc);
+    const bmp = exactCountsCached(self, bt.name, bct, bc) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, bt, bc);
     if (bc >= bt.stats.len) return null;
     var tcols: [8]usize = @splat(0);
-    var maps: [8]*engine_mod.FloatCountEntry = undefined;
+    var maps: [8]*api.FloatCountEntry = undefined;
     var nj: usize = 0;
     var kk: usize = 0;
     while (kk < m) : (kk += 1) {
         if (mask & (@as(usize, 1) << @intCast(kk)) == 0) continue;
         const j = pending[kk];
         if (j.on.* != .binary) return null;
-        const tl = engine_mod.colOfSide(t, t.name, center_alias, j.on.binary.lhs);
-        const tr = engine_mod.colOfSide(t, t.name, center_alias, j.on.binary.rhs);
+        const tl = api.colOfSide(t, t.name, center_alias, j.on.binary.lhs);
+        const tr = api.colOfSide(t, t.name, center_alias, j.on.binary.rhs);
         if ((tl != null) == (tr != null)) return null;
         const tside = tl orelse tr.?;
         const other_expr = if (tl != null) j.on.binary.rhs else j.on.binary.lhs;
@@ -2147,9 +2132,9 @@ pub fn maskFanoutJoin(
             if (std.ascii.eqlIgnoreCase(cnm, center_name) and ((cal == null and center_alias == null) or
                 (cal != null and center_alias != null and std.ascii.eqlIgnoreCase(cal.?, center_alias.?)))) continue;
             const jt = self.find(cnm) orelse continue;
-            const jside = engine_mod.colOfSide(jt, cnm, cal, other_expr) orelse continue;
+            const jside = api.colOfSide(jt, cnm, cal, other_expr) orelse continue;
             const jct = self.findColumnar(cnm) orelse continue;
-            maps[nj] = self.exactCountsCached(cnm, jct, jside) orelse continue;
+            maps[nj] = exactCountsCached(self, cnm, jct, jside) orelse continue;
             found_other = true;
             break;
         }
@@ -2176,7 +2161,7 @@ pub fn maskFanoutJoin(
                 factor = 0;
                 break;
             }
-            const v = engine_mod.numericKeyAt(ct, tcols[zi], ri) orelse {
+            const v = api.numericKeyAt(ct, tcols[zi], ri) orelse {
                 factor = 0;
                 break;
             };
@@ -2188,7 +2173,7 @@ pub fn maskFanoutJoin(
         }
         if (factor <= 0) continue;
         if (ct.isNull(c_new, ri)) continue;
-        const vn = engine_mod.numericKeyAt(ct, c_new, ri) orelse continue;
+        const vn = api.numericKeyAt(ct, c_new, ri) orelse continue;
         const cr = bmp.map.get(vn) orelse continue;
         const prod = factor * scale * @as(f64, @floatFromInt(cr));
         pairs += prod;
@@ -2197,7 +2182,7 @@ pub fn maskFanoutJoin(
         gop.value_ptr.* += prod;
     }
     if (pairs <= 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = bt.cols[bc].ty == .float;
     out.scaled = true;
     out.min = bt.stats[bc].min;
@@ -2219,7 +2204,7 @@ pub fn fanResolveNode(nodes: []const Engine.FNode, e: *sql.Expr) ?struct { idx: 
     var found: ?usize = null;
     var col: usize = 0;
     for (nodes, 0..) |nd, i| {
-        if (engine_mod.colOfSide(nd.t, nd.name, nd.alias, e)) |c| {
+        if (api.colOfSide(nd.t, nd.name, nd.alias, e)) |c| {
             if (found != null) return null;
             found = i;
             col = c;
@@ -2238,7 +2223,7 @@ pub fn hubFanoutJoin(
     mask: usize,
     m: usize,
     c_new: usize,
-    bt: *Table,
+    bt: *api.Table,
     bc: usize,
 ) ?Engine.JoinedDist {
     if (std.c.getenv("ZHDB_NO_MASK_FANOUT") != null) return null;
@@ -2319,11 +2304,11 @@ pub fn hubFanoutJoin(
     if (center_col >= nodes[ci].ct.data.len or hu_node.ct.nrows == 0) return null;
     if (self.findColumnar(bt.name) == null) return null;
     const bct = self.findColumnar(bt.name).?;
-    const bmp = self.exactCountsCached(bt.name, bct, bc) orelse return null;
-    _ = self.ensureColStatQuick(bt, bc);
+    const bmp = exactCountsCached(self, bt.name, bct, bc) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, bt, bc);
     if (bc >= bt.stats.len) return null;
     var branch_cols: [8]usize = @splat(0);
-    var branch_maps: [8]*engine_mod.FloatCountEntry = undefined;
+    var branch_maps: [8]*api.FloatCountEntry = undefined;
     var nb: usize = 0;
     for (edges[0..ne], 0..) |e, ei| {
         if (ei == cei) continue;
@@ -2331,7 +2316,7 @@ pub fn hubFanoutJoin(
         const other = if (e.a == hu) e.b else e.a;
         const hcol = if (e.a == hu) e.ca else e.cb;
         const ocol = if (e.a == hu) e.cb else e.ca;
-        const om = self.exactCountsCached(nodes[other].name, nodes[other].ct, ocol) orelse return null;
+        const om = exactCountsCached(self, nodes[other].name, nodes[other].ct, ocol) orelse return null;
         branch_maps[nb] = om;
         branch_cols[nb] = hcol;
         nb += 1;
@@ -2350,7 +2335,7 @@ pub fn hubFanoutJoin(
                 w = 0;
                 break;
             }
-            const v = engine_mod.numericKeyAt(hu_node.ct, branch_cols[bi], ri) orelse {
+            const v = api.numericKeyAt(hu_node.ct, branch_cols[bi], ri) orelse {
                 w = 0;
                 break;
             };
@@ -2362,7 +2347,7 @@ pub fn hubFanoutJoin(
         }
         if (w <= 0) continue;
         if (hu_node.ct.isNull(hub_col, ri)) continue;
-        const hv = engine_mod.numericKeyAt(hu_node.ct, hub_col, ri) orelse continue;
+        const hv = api.numericKeyAt(hu_node.ct, hub_col, ri) orelse continue;
         const gop = acc.getOrPut(hv) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = 0;
         gop.value_ptr.* += w;
@@ -2379,10 +2364,10 @@ pub fn hubFanoutJoin(
     ri = 0;
     while (ri < cn) : (ri += 1) {
         if (ct.isDeleted(ri) or ct.isNull(center_col, ri) or ct.isNull(c_new_col, ri)) continue;
-        const cv = engine_mod.numericKeyAt(ct, center_col, ri) orelse continue;
+        const cv = api.numericKeyAt(ct, center_col, ri) orelse continue;
         const w = acc.get(cv) orelse continue;
         if (w <= 0) continue;
-        const nv = engine_mod.numericKeyAt(ct, c_new_col, ri) orelse continue;
+        const nv = api.numericKeyAt(ct, c_new_col, ri) orelse continue;
         const cr = bmp.map.get(nv) orelse continue;
         const prod = w * @as(f64, @floatFromInt(cr));
         pairs += prod;
@@ -2391,7 +2376,7 @@ pub fn hubFanoutJoin(
         gop.value_ptr.* += prod;
     }
     if (pairs <= 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = bt.cols[bc].ty == .float;
     out.scaled = true;
     out.min = bt.stats[bc].min;
@@ -2409,20 +2394,20 @@ pub fn hubFanoutJoin(
     out.valid = true;
     return .{ .pairs = pairs, .kd = out };
 }
-pub fn classCountsInto(self: *Engine, members: []const engine_mod.KeyMember, out: *std.AutoHashMap(i64, f64)) bool {
+pub fn classCountsInto(self: *Engine, members: []const api.KeyMember, out: *std.AutoHashMap(i64, f64)) bool {
     if (members.len == 0 or members.len > 10) return false;
     var maps: [10]*const std.AutoHashMap(i64, u32) = undefined;
     var smallest: usize = 0;
     for (members, 0..) |m, i| {
         const t = self.find(m.t) orelse return false;
         if (m.c >= t.cols.len) return false;
-        if (self.tempTables().get(m.t) != null) {
-            if (self.exactTempCounts(t, m.c)) |e| {
+        if (api.runtime_ops.tempTables(self).get(m.t) != null) {
+            if (exactTempCounts(self, t, m.c)) |e| {
                 maps[i] = &e.map;
             } else return false;
         } else {
             const ct = self.findColumnar(m.t) orelse return false;
-            if (self.exactCountsCached(m.t, ct, m.c)) |e| {
+            if (exactCountsCached(self, m.t, ct, m.c)) |e| {
                 maps[i] = &e.map;
             } else return false;
         }
@@ -2473,7 +2458,7 @@ pub fn treeMap(
         const e = edges[ei];
         const child = if (e.a == node) e.b else e.a;
         const ncol = if (e.a == node) e.ca else e.cb;
-        const cm = self.treeMap(nodes, edges, adj, adjn, child, ei, depth + 1) orelse {
+        const cm = treeMap(self, nodes, edges, adj, adjn, child, ei, depth + 1) orelse {
             ok = false;
             break;
         };
@@ -2499,7 +2484,7 @@ pub fn treeMap(
                 w = 0;
                 break;
             }
-            const v = engine_mod.numericKeyAt(ct, child_cols[cj], ri) orelse {
+            const v = api.numericKeyAt(ct, child_cols[cj], ri) orelse {
                 w = 0;
                 break;
             };
@@ -2511,7 +2496,7 @@ pub fn treeMap(
         }
         if (w <= 0) continue;
         if (ct.isNull(pcol, ri)) continue;
-        const pv = engine_mod.numericKeyAt(ct, pcol, ri) orelse continue;
+        const pv = api.numericKeyAt(ct, pcol, ri) orelse continue;
         const gop = acc.getOrPut(pv) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = 0;
         gop.value_ptr.* += w;
@@ -2532,7 +2517,7 @@ pub fn treeFanoutJoin(
     mask: usize,
     m: usize,
     c_new: usize,
-    bt: *Table,
+    bt: *api.Table,
     bc: usize,
 ) ?Engine.JoinedDist {
     if (std.c.getenv("ZHDB_NO_MASK_FANOUT") != null) return null;
@@ -2588,8 +2573,8 @@ pub fn treeFanoutJoin(
     const ct = nodes[cidx].ct;
     if (c_new >= ct.data.len) return null;
     const bct = self.findColumnar(bt.name) orelse return null;
-    const bmp = self.exactCountsCached(bt.name, bct, bc) orelse return null;
-    _ = self.ensureColStatQuick(bt, bc);
+    const bmp = exactCountsCached(self, bt.name, bct, bc) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, bt, bc);
     if (bc >= bt.stats.len) return null;
     var root_maps: [8]std.AutoHashMap(i64, f64) = undefined;
     var root_cols: [8]usize = @splat(0);
@@ -2601,7 +2586,7 @@ pub fn treeFanoutJoin(
         const e = edges[ei];
         const child = if (e.a == cidx) e.b else e.a;
         const ncol = if (e.a == cidx) e.ca else e.cb;
-        const cm = self.treeMap(nodes[0..], edges[0..], &adj, &adjn, child, ei, 1) orelse {
+        const cm = treeMap(self, nodes[0..], edges[0..], &adj, &adjn, child, ei, 1) orelse {
             ok = false;
             break;
         };
@@ -2629,7 +2614,7 @@ pub fn treeFanoutJoin(
                 w = 0;
                 break;
             }
-            const v = engine_mod.numericKeyAt(ct, root_cols[cj], ri) orelse {
+            const v = api.numericKeyAt(ct, root_cols[cj], ri) orelse {
                 w = 0;
                 break;
             };
@@ -2640,7 +2625,7 @@ pub fn treeFanoutJoin(
             w *= c;
         }
         if (w <= 0) continue;
-        const nv = engine_mod.numericKeyAt(ct, c_new, ri) orelse continue;
+        const nv = api.numericKeyAt(ct, c_new, ri) orelse continue;
         const cr = bmp.map.get(nv) orelse continue;
         const prod = w * @as(f64, @floatFromInt(cr));
         pairs += prod;
@@ -2649,7 +2634,7 @@ pub fn treeFanoutJoin(
         gop.value_ptr.* += prod;
     }
     if (pairs <= 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = bt.cols[bc].ty == .float;
     out.scaled = true;
     out.min = bt.stats[bc].min;
@@ -2667,19 +2652,19 @@ pub fn treeFanoutJoin(
     out.valid = true;
     return .{ .pairs = pairs, .kd = out };
 }
-pub fn classJoinPairs(self: *Engine, members: []const engine_mod.KeyMember, bt: *Table, bc: usize) ?Engine.JoinedDist {
+pub fn classJoinPairs(self: *Engine, members: []const api.KeyMember, bt: *api.Table, bc: usize) ?Engine.JoinedDist {
     if (std.c.getenv("ZHDB_NO_CLASS_SAMEKEY") != null) return null;
     var cls = std.AutoHashMap(i64, f64).init(self.gpa);
     defer cls.deinit();
-    if (!self.classCountsInto(members, &cls)) return null;
-    var bmp: ?*engine_mod.FloatCountEntry = null;
-    if (self.tempTables().get(bt.name) != null) {
-        bmp = self.exactTempCounts(bt, bc);
+    if (!classCountsInto(self, members, &cls)) return null;
+    var bmp: ?*api.FloatCountEntry = null;
+    if (api.runtime_ops.tempTables(self).get(bt.name) != null) {
+        bmp = exactTempCounts(self, bt, bc);
     } else if (self.findColumnar(bt.name)) |bct| {
-        bmp = self.exactCountsCached(bt.name, bct, bc);
+        bmp = exactCountsCached(self, bt.name, bct, bc);
     }
     const bm = bmp orelse return null;
-    _ = self.ensureColStatQuick(bt, bc);
+    _ = api.query_ops.ensureColStatQuick(self, bt, bc);
     if (bc >= bt.stats.len) return null;
     var acc = std.AutoHashMap(i64, f64).init(self.gpa);
     defer acc.deinit();
@@ -2706,7 +2691,7 @@ pub fn classJoinPairs(self: *Engine, members: []const engine_mod.KeyMember, bt: 
         }
     }
     if (pairs <= 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = bt.cols[bc].ty == .float;
     out.scaled = true;
     out.min = bt.stats[bc].min;
@@ -2748,7 +2733,7 @@ pub fn multiKeyStarFanout(
     mask: usize,
     m: usize,
     c_new: usize,
-    bt: *Table,
+    bt: *api.Table,
     bc: usize,
 ) ?Engine.JoinedDist {
     if (std.c.getenv("ZHDB_NO_MASK_FANOUT") != null) return null;
@@ -2757,8 +2742,8 @@ pub fn multiKeyStarFanout(
     const ct = self.findColumnar(t.name) orelse return null;
     if (c_new >= ct.data.len) return null;
     const bct = self.findColumnar(bt.name) orelse return null;
-    const bmp = self.exactCountsCached(bt.name, bct, bc) orelse return null;
-    _ = self.ensureColStatQuick(bt, bc);
+    const bmp = exactCountsCached(self, bt.name, bct, bc) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, bt, bc);
     if (bc >= bt.stats.len) return null;
     var nb: [8]Engine.NeighborFan = undefined;
     var nn: usize = 0;
@@ -2768,18 +2753,18 @@ pub fn multiKeyStarFanout(
         const j = pending[kk];
         if (j.on.* != .binary) return null;
         const jt = self.find(j.table) orelse return null;
-        const tl = engine_mod.colOfSide(t, t.name, center_alias, j.on.binary.lhs);
-        const tr = engine_mod.colOfSide(t, t.name, center_alias, j.on.binary.rhs);
+        const tl = api.colOfSide(t, t.name, center_alias, j.on.binary.lhs);
+        const tr = api.colOfSide(t, t.name, center_alias, j.on.binary.rhs);
         if ((tl != null) == (tr != null)) return null;
         const tside = tl orelse tr.?;
         const other_expr = if (tl != null) j.on.binary.rhs else j.on.binary.lhs;
         var oname: []const u8 = j.table;
         var oalias: ?[]const u8 = j.alias;
-        var ot: *Table = jt;
-        var ocol: ?usize = engine_mod.colOfSide(jt, j.table, j.alias, other_expr);
+        var ot: *api.Table = jt;
+        var ocol: ?usize = api.colOfSide(jt, j.table, j.alias, other_expr);
         if (ocol == null) {
             if (self.find(lname)) |lt0| {
-                if (engine_mod.colOfSide(lt0, lname, lalias, other_expr)) |c| {
+                if (api.colOfSide(lt0, lname, lalias, other_expr)) |c| {
                     oname = lname;
                     oalias = lalias;
                     ot = lt0;
@@ -2811,10 +2796,10 @@ pub fn multiKeyStarFanout(
         nb[ni].ncols += 1;
         for (j.extra_eqs) |e| {
             if (e.* != .binary or e.binary.op != .eq) return null;
-            const el = engine_mod.colOfSide(t, t.name, center_alias, e.binary.lhs);
-            const er = engine_mod.colOfSide(ot, oname, oalias, e.binary.lhs);
-            const fl = engine_mod.colOfSide(t, t.name, center_alias, e.binary.rhs);
-            const fr = engine_mod.colOfSide(ot, oname, oalias, e.binary.rhs);
+            const el = api.colOfSide(t, t.name, center_alias, e.binary.lhs);
+            const er = api.colOfSide(ot, oname, oalias, e.binary.lhs);
+            const fl = api.colOfSide(t, t.name, center_alias, e.binary.rhs);
+            const fr = api.colOfSide(ot, oname, oalias, e.binary.rhs);
             var ccol: ?usize = null;
             var ocol2: ?usize = null;
             if (el != null and fr != null) {
@@ -2858,7 +2843,7 @@ pub fn multiKeyStarFanout(
             if (any_null) continue;
             buf.clearRetainingCapacity();
             for (nf.other_cols[0..nf.ncols]) |oc| {
-                if (!self.appendColKey(&buf, nct2, oc, ri, self.gpa)) {
+                if (!appendColKey(self, &buf, nct2, oc, ri, self.gpa)) {
                     ok = false;
                     break;
                 }
@@ -2885,10 +2870,10 @@ pub fn multiKeyStarFanout(
         if (!ok) break;
     }
     if (!ok) {
-        self.freeNeighborMaps(nb[0..nn]);
+        freeNeighborMaps(self, nb[0..nn]);
         return null;
     }
-    defer self.freeNeighborMaps(nb[0..nn]);
+    defer freeNeighborMaps(self, nb[0..nn]);
     var out_acc = std.AutoHashMap(i64, f64).init(self.gpa);
     defer out_acc.deinit();
     var pairs: f64 = 0;
@@ -2908,7 +2893,7 @@ pub fn multiKeyStarFanout(
                     w = 0;
                     break;
                 }
-                if (!self.appendColKey(&buf2, ct, cc, ri, self.gpa)) {
+                if (!appendColKey(self, &buf2, ct, cc, ri, self.gpa)) {
                     w = 0;
                     break;
                 }
@@ -2921,7 +2906,7 @@ pub fn multiKeyStarFanout(
             w *= @floatFromInt(c);
         }
         if (w <= 0) continue;
-        const nv = engine_mod.numericKeyAt(ct, c_new, ri) orelse continue;
+        const nv = api.numericKeyAt(ct, c_new, ri) orelse continue;
         const cr = bmp.map.get(nv) orelse continue;
         const prod = w * @as(f64, @floatFromInt(cr));
         pairs += prod;
@@ -2930,7 +2915,7 @@ pub fn multiKeyStarFanout(
         gop.value_ptr.* += prod;
     }
     if (pairs <= 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = bt.cols[bc].ty == .float;
     out.scaled = true;
     out.min = bt.stats[bc].min;
@@ -2954,7 +2939,7 @@ pub fn mkFreeTupleMap(self: *Engine, map: *std.StringHashMap(u64)) void {
     map.deinit();
 }
 pub fn mkFreeMaps(self: *Engine, maps: []std.StringHashMap(u64)) void {
-    for (maps) |*mp| self.mkFreeTupleMap(mp);
+    for (maps) |*mp| mkFreeTupleMap(self, mp);
 }
 pub fn mkTreeMap(
     self: *Engine,
@@ -2984,8 +2969,8 @@ pub fn mkTreeMap(
         if (ce.a != node and ce.b != node) return null;
         const child = if (ce.a == node) ce.b else ce.a;
         if (child == node) return null;
-        const cm = self.mkTreeMap(nodes, edges, adj, adjn, child, ei, depth + 1) orelse {
-            self.mkFreeMaps(child_maps[0..child_n]);
+        const cm = mkTreeMap(self, nodes, edges, adj, adjn, child, ei, depth + 1) orelse {
+            mkFreeMaps(self, child_maps[0..child_n]);
             return null;
         };
         child_maps[child_n] = cm;
@@ -3008,7 +2993,7 @@ pub fn mkTreeMap(
             var pi: usize = 0;
             while (pi < ce.np) : (pi += 1) {
                 const col = ce.pairs[pi][cside];
-                if (ct.isNull(col, ri) or !self.appendColKey(&buf, ct, col, ri, self.gpa)) {
+                if (ct.isNull(col, ri) or !appendColKey(self, &buf, ct, col, ri, self.gpa)) {
                     good = false;
                     break;
                 }
@@ -3029,21 +3014,21 @@ pub fn mkTreeMap(
         var pi2: usize = 0;
         while (pi2 < pe.np) : (pi2 += 1) {
             const col = pe.pairs[pi2][pside];
-            if (ct.isNull(col, ri) or !self.appendColKey(&buf, ct, col, ri, self.gpa)) {
+            if (ct.isNull(col, ri) or !appendColKey(self, &buf, ct, col, ri, self.gpa)) {
                 good2 = false;
                 break;
             }
         }
         if (!good2) continue;
         const owned = self.gpa.dupe(u8, buf.items) catch {
-            self.mkFreeMaps(child_maps[0..child_n]);
-            self.mkFreeTupleMap(&acc);
+            mkFreeMaps(self, child_maps[0..child_n]);
+            mkFreeTupleMap(self, &acc);
             return null;
         };
         const gop = acc.getOrPut(owned) catch {
             self.gpa.free(owned);
-            self.mkFreeMaps(child_maps[0..child_n]);
-            self.mkFreeTupleMap(&acc);
+            mkFreeMaps(self, child_maps[0..child_n]);
+            mkFreeTupleMap(self, &acc);
             return null;
         };
         if (gop.found_existing) {
@@ -3053,14 +3038,14 @@ pub fn mkTreeMap(
         }
         gop.value_ptr.* +|= w;
         if (acc.count() > 1_000_000) {
-            self.mkFreeMaps(child_maps[0..child_n]);
-            self.mkFreeTupleMap(&acc);
+            mkFreeMaps(self, child_maps[0..child_n]);
+            mkFreeTupleMap(self, &acc);
             return null;
         }
     }
-    self.mkFreeMaps(child_maps[0..child_n]);
+    mkFreeMaps(self, child_maps[0..child_n]);
     if (acc.count() == 0) {
-        self.mkFreeTupleMap(&acc);
+        mkFreeTupleMap(self, &acc);
         return null;
     }
     return acc;
@@ -3075,7 +3060,7 @@ pub fn multiKeyTreeFanout(
     mask: usize,
     m: usize,
     c_new: usize,
-    bt: *Table,
+    bt: *api.Table,
     bc: usize,
 ) ?Engine.JoinedDist {
     if (std.c.getenv("ZHDB_NO_MASK_FANOUT") != null) return null;
@@ -3153,8 +3138,8 @@ pub fn multiKeyTreeFanout(
     const ct = nodes[cidx].ct;
     if (c_new >= ct.data.len) return null;
     const bct = self.findColumnar(bt.name) orelse return null;
-    const bmp = self.exactCountsCached(bt.name, bct, bc) orelse return null;
-    _ = self.ensureColStatQuick(bt, bc);
+    const bmp = exactCountsCached(self, bt.name, bct, bc) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, bt, bc);
     if (bc >= bt.stats.len) return null;
     if (ct.nrows > 2_000_000) return null;
     var root_maps: [8]std.StringHashMap(u64) = undefined;
@@ -3165,15 +3150,15 @@ pub fn multiKeyTreeFanout(
         const ei = adj[cidx][ai];
         const ce = edges[ei];
         const child = if (ce.a == cidx) ce.b else ce.a;
-        const cm = self.mkTreeMap(nodes[0..nn], edges[0..], &adj, &adjn, child, ei, 1) orelse {
-            self.mkFreeMaps(root_maps[0..root_n]);
+        const cm = mkTreeMap(self, nodes[0..nn], edges[0..], &adj, &adjn, child, ei, 1) orelse {
+            mkFreeMaps(self, root_maps[0..root_n]);
             return null;
         };
         root_maps[root_n] = cm;
         root_edges[root_n] = ei;
         root_n += 1;
     }
-    defer self.mkFreeMaps(root_maps[0..root_n]);
+    defer mkFreeMaps(self, root_maps[0..root_n]);
     var out_acc = std.AutoHashMap(i64, f64).init(self.gpa);
     defer out_acc.deinit();
     var pairs: f64 = 0;
@@ -3193,7 +3178,7 @@ pub fn multiKeyTreeFanout(
             var pi: usize = 0;
             while (pi < ce.np) : (pi += 1) {
                 const col = ce.pairs[pi][cside];
-                if (ct.isNull(col, ri) or !self.appendColKey(&buf, ct, col, ri, self.gpa)) {
+                if (ct.isNull(col, ri) or !appendColKey(self, &buf, ct, col, ri, self.gpa)) {
                     good = false;
                     break;
                 }
@@ -3209,7 +3194,7 @@ pub fn multiKeyTreeFanout(
             w *|= c;
         }
         if (w == 0) continue;
-        const nv = engine_mod.numericKeyAt(ct, c_new, ri) orelse continue;
+        const nv = api.numericKeyAt(ct, c_new, ri) orelse continue;
         const cr = bmp.map.get(nv) orelse continue;
         const prod = @as(f64, @floatFromInt(w)) * @as(f64, @floatFromInt(cr));
         pairs += prod;
@@ -3218,7 +3203,7 @@ pub fn multiKeyTreeFanout(
         gop.value_ptr.* += prod;
     }
     if (pairs <= 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = bt.cols[bc].ty == .float;
     out.scaled = true;
     out.min = bt.stats[bc].min;
@@ -3238,25 +3223,25 @@ pub fn multiKeyTreeFanout(
 }
 pub fn switchedJoinPairs(
     self: *Engine,
-    t: *Table,
-    members: []const engine_mod.KeyMember,
+    t: *api.Table,
+    members: []const api.KeyMember,
     c_anchor: usize,
     c_new: usize,
-    bt: *Table,
+    bt: *api.Table,
     bc: usize,
 ) ?Engine.JoinedDist {
     if (std.c.getenv("ZHDB_NO_CLASS_FANOUT") != null) return null;
     const ct = self.findColumnar(t.name) orelse return null;
     if (self.findColumnar(bt.name) == null) return null;
     if (c_anchor >= ct.data.len or c_new >= ct.data.len) return null;
-    const cntp = self.exactCountsCached(t.name, ct, c_anchor) orelse return null;
+    const cntp = exactCountsCached(self, t.name, ct, c_anchor) orelse return null;
     const bct = self.findColumnar(bt.name).?;
-    const bmp = self.exactCountsCached(bt.name, bct, bc) orelse return null;
-    _ = self.ensureColStatQuick(bt, bc);
+    const bmp = exactCountsCached(self, bt.name, bct, bc) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, bt, bc);
     if (bc >= bt.stats.len or bt.stats[bc].ndv == 0) return null;
     var cls = std.AutoHashMap(i64, f64).init(self.gpa);
     defer cls.deinit();
-    if (!self.classCountsInto(members, &cls)) return null;
+    if (!classCountsInto(self, members, &cls)) return null;
     const n = ct.nrows;
     if (n == 0) return null;
     var acc = std.AutoHashMap(i64, f64).init(self.gpa);
@@ -3302,8 +3287,8 @@ pub fn switchedJoinPairs(
                 const ia = ea.ids[ri];
                 const inw = en.ids[ri];
                 if (ia < 0 or inw < 0) continue;
-                const va = engine_mod.numericKeyAt(ct, c_anchor, @intCast(ia)) orelse continue;
-                const vn = engine_mod.numericKeyAt(ct, c_new, @intCast(inw)) orelse continue;
+                const va = api.numericKeyAt(ct, c_anchor, @intCast(ia)) orelse continue;
+                const vn = api.numericKeyAt(ct, c_new, @intCast(inw)) orelse continue;
                 handle_row(self, &acc, &pairs, &cntp.map, &bmp.map, &cls, va, vn, 1.0);
             }
             exact_done = true;
@@ -3316,13 +3301,13 @@ pub fn switchedJoinPairs(
         var ri: usize = 0;
         while (ri < n) : (ri += step) {
             if (ct.isDeleted(ri) or ct.isNull(c_anchor, ri) or ct.isNull(c_new, ri)) continue;
-            const va = engine_mod.numericKeyAt(ct, c_anchor, ri) orelse continue;
-            const vn = engine_mod.numericKeyAt(ct, c_new, ri) orelse continue;
+            const va = api.numericKeyAt(ct, c_anchor, ri) orelse continue;
+            const vn = api.numericKeyAt(ct, c_new, ri) orelse continue;
             handle_row(self, &acc, &pairs, &cntp.map, &bmp.map, &cls, va, vn, scale);
         }
     }
     if (pairs <= 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = bt.cols[bc].ty == .float;
     out.scaled = true;
     out.min = bt.stats[bc].min;
@@ -3340,17 +3325,17 @@ pub fn switchedJoinPairs(
     out.valid = true;
     return .{ .pairs = pairs, .kd = out };
 }
-pub fn joinDistWithBase(self: *Engine, dist: engine_mod.KeyDist, t: *Table, c: usize) ?Engine.JoinedDist {
+pub fn joinDistWithBase(self: *Engine, dist: api.KeyDist, t: *api.Table, c: usize) ?Engine.JoinedDist {
     const ct = self.findColumnar(t.name) orelse return null;
     if (c >= ct.data.len) return null;
-    const counts = self.exactCountsCached(t.name, ct, c) orelse return null;
-    _ = self.ensureColStatQuick(t, c);
+    const counts = exactCountsCached(self, t.name, ct, c) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, t, c);
     if (c >= t.stats.len) return null;
     var ex = std.AutoHashMap(i64, f64).init(self.gpa);
     defer ex.deinit();
     for (dist.vals[0..dist.n]) |e| ex.put(e.v, e.c) catch {};
     const res_density = if (dist.res_ndv > 0) dist.res_rows / dist.res_ndv else 0;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = dist.is_float;
     out.scaled = dist.scaled;
     out.min = t.stats[c].min;
@@ -3385,15 +3370,15 @@ pub fn joinDistWithBase(self: *Engine, dist: engine_mod.KeyDist, t: *Table, c: u
     out.valid = true;
     return .{ .pairs = total, .kd = out };
 }
-pub fn exactJoinedDist(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: usize) ?engine_mod.KeyDist {
+pub fn exactJoinedDist(self: *Engine, lt: *api.Table, lc: usize, rt: *api.Table, rc: usize) ?api.KeyDist {
     const lct = self.findColumnar(lt.name) orelse return null;
     const rct = self.findColumnar(rt.name) orelse return null;
-    const lmp = self.exactCountsCached(lt.name, lct, lc) orelse return null;
-    const rmp = self.exactCountsCached(rt.name, rct, rc) orelse return null;
-    _ = self.ensureColStatQuick(lt, lc);
-    _ = self.ensureColStatQuick(rt, rc);
+    const lmp = exactCountsCached(self, lt.name, lct, lc) orelse return null;
+    const rmp = exactCountsCached(self, rt.name, rct, rc) orelse return null;
+    _ = api.query_ops.ensureColStatQuick(self, lt, lc);
+    _ = api.query_ops.ensureColStatQuick(self, rt, rc);
     if (lc >= lt.stats.len or rc >= rt.stats.len) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.min = @max(lt.stats[lc].min, rt.stats[rc].min);
     out.max = @min(lt.stats[lc].max, rt.stats[rc].max);
     if (out.min > out.max) {
@@ -3435,7 +3420,7 @@ pub fn exactJoinedDist(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: usi
     out.valid = true;
     return out;
 }
-pub fn exactCountsCached(self: *Engine, name: []const u8, ct: *columnar.Table, ci: usize) ?*engine_mod.FloatCountEntry {
+pub fn exactCountsCached(self: *Engine, name: []const u8, ct: *columnar.Table, ci: usize) ?*api.FloatCountEntry {
     if (ci >= ct.data.len) return null;
     var buf: [256]u8 = undefined;
     const key = std.fmt.bufPrint(&buf, "{s}\t{d}", .{ name, ci }) catch return null;
@@ -3446,7 +3431,7 @@ pub fn exactCountsCached(self: *Engine, name: []const u8, ct: *columnar.Table, c
         const e = ct.enc[ci].?;
         if (e.counts.len != e.first.len) return null;
         for (e.first, 0..) |row, id| {
-            const val = engine_mod.numericKeyAt(ct, ci, row) orelse {
+            const val = api.numericKeyAt(ct, ci, row) orelse {
                 ok_all = false;
                 break;
             };
@@ -3463,7 +3448,7 @@ pub fn exactCountsCached(self: *Engine, name: []const u8, ct: *columnar.Table, c
             if (ct.isDeleted(ri) or ct.isNull(ci, ri)) continue;
             const val: i64 = switch (ct.data[ci]) {
                 .ints => |v| v[ri],
-                .floats => |v| if (std.math.isNan(v[ri])) continue else engine_mod.f64Key(v[ri]),
+                .floats => |v| if (std.math.isNan(v[ri])) continue else api.f64Key(v[ri]),
                 else => return null,
             };
             const gop = m.getOrPut(val) catch {
@@ -3495,9 +3480,9 @@ pub fn exactCountsCached(self: *Engine, name: []const u8, ct: *columnar.Table, c
     };
     return self.float_counts.getPtr(owned);
 }
-pub fn exactTempCounts(self: *Engine, t: *Table, ci: usize) ?*engine_mod.FloatCountEntry {
+pub fn exactTempCounts(self: *Engine, t: *api.Table, ci: usize) ?*api.FloatCountEntry {
     if (ci >= t.cols.len) return null;
-    if (self.tempTables().get(t.name) == null) return null;
+    if (api.runtime_ops.tempTables(self).get(t.name) == null) return null;
     const n = t.rows.items.len;
     if (n == 0 or n > 2_000_000) return null;
     var buf: [256]u8 = undefined;
@@ -3510,7 +3495,7 @@ pub fn exactTempCounts(self: *Engine, t: *Table, ci: usize) ?*engine_mod.FloatCo
         const k: i64 = switch (v) {
             .int => |x| x,
             .boolean => |b| @intFromBool(b),
-            .float => |f| if (std.math.isNan(f)) continue else engine_mod.f64Key(f),
+            .float => |f| if (std.math.isNan(f)) continue else api.f64Key(f),
             else => continue,
         };
         const gop = m.getOrPut(k) catch {
@@ -3537,13 +3522,13 @@ pub fn exactTempCounts(self: *Engine, t: *Table, ci: usize) ?*engine_mod.FloatCo
     };
     return self.temp_counts.getPtr(owned);
 }
-pub fn switchedKeyDist(self: *Engine, t: *Table, kd: engine_mod.KeyDist, c_anchor: usize, c_new: usize) ?engine_mod.KeyDist {
+pub fn switchedKeyDist(self: *Engine, t: *api.Table, kd: api.KeyDist, c_anchor: usize, c_new: usize) ?api.KeyDist {
     if (c_anchor >= t.cols.len or c_new >= t.cols.len) return null;
     const ct = self.findColumnar(t.name) orelse return null;
     if (c_anchor >= ct.data.len or c_new >= ct.data.len) return null;
-    _ = self.ensureColStatQuick(t, c_new);
+    _ = api.query_ops.ensureColStatQuick(self, t, c_new);
     if (c_new >= t.stats.len or t.stats[c_new].ndv == 0) return null;
-    var counts = self.encValueCounts(ct, c_anchor) orelse return null;
+    var counts = encValueCounts(self, ct, c_anchor) orelse return null;
     defer counts.deinit();
     const n = ct.nrows;
     if (n == 0) return null;
@@ -3559,7 +3544,7 @@ pub fn switchedKeyDist(self: *Engine, t: *Table, kd: engine_mod.KeyDist, c_ancho
             if (fans) |fo| {
                 defer self.gpa.free(fo);
                 for (ea.first, 0..) |row, id| {
-                    const val = engine_mod.numericKeyAt(ct, c_anchor, row) orelse {
+                    const val = api.numericKeyAt(ct, c_anchor, row) orelse {
                         fo[id] = 0;
                         continue;
                     };
@@ -3584,7 +3569,7 @@ pub fn switchedKeyDist(self: *Engine, t: *Table, kd: engine_mod.KeyDist, c_ancho
                     if (aie >= fo.len or nie >= en.first.len) continue;
                     const w = fo[aie];
                     if (w <= 0) continue;
-                    const val = engine_mod.numericKeyAt(ct, c_new, en.first[nie]) orelse continue;
+                    const val = api.numericKeyAt(ct, c_new, en.first[nie]) orelse continue;
                     const gop = weights.getOrPut(val) catch continue;
                     if (!gop.found_existing) gop.value_ptr.* = 0;
                     gop.value_ptr.* += w;
@@ -3599,8 +3584,8 @@ pub fn switchedKeyDist(self: *Engine, t: *Table, kd: engine_mod.KeyDist, c_ancho
         var ri: usize = 0;
         while (ri < n) : (ri += step) {
             if (ct.isDeleted(ri) or ct.isNull(c_anchor, ri) or ct.isNull(c_new, ri)) continue;
-            const va = engine_mod.numericKeyAt(ct, c_anchor, ri) orelse continue;
-            const vn = engine_mod.numericKeyAt(ct, c_new, ri) orelse continue;
+            const va = api.numericKeyAt(ct, c_anchor, ri) orelse continue;
+            const vn = api.numericKeyAt(ct, c_new, ri) orelse continue;
             const tcnt = counts.get(va) orelse continue;
             if (tcnt <= 0) continue;
             var kcnt: f64 = 0;
@@ -3621,7 +3606,7 @@ pub fn switchedKeyDist(self: *Engine, t: *Table, kd: engine_mod.KeyDist, c_ancho
         }
     }
     if (weights.count() == 0) return null;
-    var out = engine_mod.KeyDist{};
+    var out = api.KeyDist{};
     out.is_float = t.cols[c_new].ty == .float;
     out.min = t.stats[c_new].min;
     out.max = t.stats[c_new].max;
@@ -3643,8 +3628,8 @@ pub fn switchedKeyDist(self: *Engine, t: *Table, kd: engine_mod.KeyDist, c_ancho
     out.valid = true;
     return out;
 }
-pub fn baseKeyDist(self: *Engine, tname: []const u8, ci: usize, sel: f64) engine_mod.KeyDist {
-    var d = engine_mod.KeyDist{};
+pub fn baseKeyDist(self: *Engine, tname: []const u8, ci: usize, sel: f64) api.KeyDist {
+    var d = api.KeyDist{};
     const t = self.find(tname) orelse return d;
     if (ci >= t.cols.len) return d;
     const is_str = t.cols[ci].ty == .text or t.cols[ci].ty == .date or t.cols[ci].ty == .timestamp;
@@ -3652,7 +3637,7 @@ pub fn baseKeyDist(self: *Engine, tname: []const u8, ci: usize, sel: f64) engine
         .int, .boolean, .float => {},
         else => return d,
     };
-    _ = self.ensureColStatQuick(t, ci);
+    _ = api.query_ops.ensureColStatQuick(self, t, ci);
     if (ci >= t.stats.len or t.stats[ci].ndv == 0) return d;
     const st = t.stats[ci];
     const rows = @as(f64, @floatFromInt(t.rows.items.len)) * std.math.clamp(sel, 0.0, 1.0);
@@ -3707,8 +3692,8 @@ pub fn baseKeyDist(self: *Engine, tname: []const u8, ci: usize, sel: f64) engine
     if (d.n == 0) return d;
     if (smin.len == 0) smin = any_val;
     if (smax.len == 0) smax = any_val;
-    d.kmin = engine_mod.distStrKey(smin);
-    d.kmax = engine_mod.distStrKey(smax);
+    d.kmin = api.distStrKey(smin);
+    d.kmax = api.distStrKey(smax);
     var kept: f64 = 0;
     for (d.vals[0..d.n]) |e| kept += e.c;
     d.res_rows = @max(rows - kept, 0.0);
@@ -3716,13 +3701,13 @@ pub fn baseKeyDist(self: *Engine, tname: []const u8, ci: usize, sel: f64) engine
     d.valid = true;
     return d;
 }
-pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: usize) ?f64 {
+pub fn estimateJoinPairs(self: *Engine, lt: *api.Table, lc: usize, rt: *api.Table, rc: usize) ?f64 {
     const lrows = lt.rows.items.len;
     const rrows = rt.rows.items.len;
     if (lrows == 0 or rrows == 0) return null;
     if (lc >= lt.cols.len or rc >= rt.cols.len) return null;
-    _ = self.ensureColStatQuick(lt, lc);
-    _ = self.ensureColStatQuick(rt, rc);
+    _ = api.query_ops.ensureColStatQuick(self, lt, lc);
+    _ = api.query_ops.ensureColStatQuick(self, rt, rc);
     if (lc >= lt.stats.len or rc >= rt.stats.len) return null;
     const lst = lt.stats[lc];
     const rst = rt.stats[rc];
@@ -3731,11 +3716,11 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
     const r_is_str = rt.cols[rc].ty == .text or rt.cols[rc].ty == .date or rt.cols[rc].ty == .timestamp;
     if (l_is_str != r_is_str) return null;
     if (l_is_str and r_is_str and lst.dict_sampled and rst.dict_sampled and
-        Engine.colStatFullScan(lst, lt) and Engine.colStatFullScan(rst, rt))
+        api.query_ops.colStatFullScan(lst, lt) and api.query_ops.colStatFullScan(rst, rt))
     {
-        const sa = Engine.statScale(lst, lt);
-        const sb = Engine.statScale(rst, rt);
-        if (self.cdfPairs(lst, rst, null, null, sa, sb)) |pairs| {
+        const sa = api.query_ops.statScale(lst, lt);
+        const sb = api.query_ops.statScale(rst, rt);
+        if (api.query_ops.cdfPairs(self, lst, rst, null, null, sa, sb)) |pairs| {
             if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] join cdf-exact-unfiltered pairs={d:.0} scale={d:.2}/{d:.2}\n", .{ pairs, sa, sb });
             return pairs;
         }
@@ -3772,8 +3757,8 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
         const lct0 = self.findColumnar(lt.name);
         const rct0 = self.findColumnar(rt.name);
         if (lct0 != null and rct0 != null) {
-            if (self.exactCountsCached(lt.name, lct0.?, lc)) |lm| {
-                if (self.exactCountsCached(rt.name, rct0.?, rc)) |rm| {
+            if (exactCountsCached(self, lt.name, lct0.?, lc)) |lm| {
+                if (exactCountsCached(self, rt.name, rct0.?, rc)) |rm| {
                     var pairs: f64 = 0;
                     if (lm.map.count() <= rm.map.count()) {
                         var it = lm.map.iterator();
@@ -3803,17 +3788,17 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
         }
     }
     if (!l_is_str and !r_is_str and std.c.getenv("ZHDB_NO_TEMP_EXACT") == null) {
-        const lt_temp = self.tempTables().get(lt.name) != null;
-        const rt_temp = self.tempTables().get(rt.name) != null;
+        const lt_temp = api.runtime_ops.tempTables(self).get(lt.name) != null;
+        const rt_temp = api.runtime_ops.tempTables(self).get(rt.name) != null;
         if (lt_temp != rt_temp) {
             const tt = if (lt_temp) lt else rt;
             const tc = if (lt_temp) lc else rc;
             const bt = if (lt_temp) rt else lt;
             const bc = if (lt_temp) rc else lc;
-            if (self.exactTempCounts(tt, tc)) |tm| {
+            if (exactTempCounts(self, tt, tc)) |tm| {
                 if (self.findColumnar(bt.name)) |bct| {
                     if (bc < bct.enc.len and bct.enc[bc] != null) {
-                        if (self.encValueCounts(bct, bc)) |bm0| {
+                        if (encValueCounts(self, bct, bc)) |bm0| {
                             var bm = bm0;
                             defer bm.deinit();
                             var pairs: f64 = 0;
@@ -3858,11 +3843,11 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
                             var map = std.AutoHashMap(i64, u32).init(self.gpa);
                             defer map.deinit();
                             for (re.first, 0..) |row, id| {
-                                const val = engine_mod.numericKeyAt(rct, rc, row) orelse return null;
+                                const val = api.numericKeyAt(rct, rc, row) orelse return null;
                                 map.put(val, re.counts[id]) catch return null;
                             }
                             for (le.first, 0..) |row, id| {
-                                const val = engine_mod.numericKeyAt(lct, lc, row) orelse return null;
+                                const val = api.numericKeyAt(lct, lc, row) orelse return null;
                                 if (map.get(val)) |cr| {
                                     pairs += @as(f64, @floatFromInt(le.counts[id])) * @as(f64, @floatFromInt(cr));
                                 }
@@ -3871,11 +3856,11 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
                             var map = std.AutoHashMap(i64, u32).init(self.gpa);
                             defer map.deinit();
                             for (le.first, 0..) |row, id| {
-                                const val = engine_mod.numericKeyAt(lct, lc, row) orelse return null;
+                                const val = api.numericKeyAt(lct, lc, row) orelse return null;
                                 map.put(val, le.counts[id]) catch return null;
                             }
                             for (re.first, 0..) |row, id| {
-                                const val = engine_mod.numericKeyAt(rct, rc, row) orelse return null;
+                                const val = api.numericKeyAt(rct, rc, row) orelse return null;
                                 if (map.get(val)) |cl| {
                                     pairs += @as(f64, @floatFromInt(cl)) * @as(f64, @floatFromInt(re.counts[id]));
                                 }
@@ -3896,8 +3881,8 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
         if (lt.cols[lc].ty == .float and rt.cols[rc].ty == .float) {
             if (self.findColumnar(lt.name)) |lct| {
                 if (self.findColumnar(rt.name)) |rct| {
-                    if (self.floatKeyCounts(lt.name, lct, lc)) |lm| {
-                        if (self.floatKeyCounts(rt.name, rct, rc)) |rm| {
+                    if (floatKeyCounts(self, lt.name, lct, lc)) |lm| {
+                        if (floatKeyCounts(self, rt.name, rct, rc)) |rm| {
                             var pairs: f64 = 0;
                             if (lm.map.count() <= rm.map.count()) {
                                 var it = lm.map.iterator();
@@ -3981,10 +3966,10 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
         }
         var domain: f64 = 1.0;
         if (lst.min_str.len > 0 and rst.min_str.len > 0) {
-            const llo = @as(f64, @floatFromInt(engine_mod.distStrKey(lst.min_str)));
-            const lhi = @as(f64, @floatFromInt(engine_mod.distStrKey(lst.max_str)));
-            const rlo = @as(f64, @floatFromInt(engine_mod.distStrKey(rst.min_str)));
-            const rhi = @as(f64, @floatFromInt(engine_mod.distStrKey(rst.max_str)));
+            const llo = @as(f64, @floatFromInt(api.distStrKey(lst.min_str)));
+            const lhi = @as(f64, @floatFromInt(api.distStrKey(lst.max_str)));
+            const rlo = @as(f64, @floatFromInt(api.distStrKey(rst.min_str)));
+            const rhi = @as(f64, @floatFromInt(api.distStrKey(rst.max_str)));
             const sl = lhi - llo + 1.0;
             const sr = rhi - rlo + 1.0;
             const ov = @max(@min(lhi, rhi) - @max(llo, rlo) + 1.0, 0.0);
@@ -4061,10 +4046,10 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
     var domain: f64 = 1.0;
     if (!l_is_str) {
         const isf = lt.cols[lc].ty == .float or rt.cols[rc].ty == .float;
-        const llo = if (isf) engine_mod.f64FromKey(lst.min) else @as(f64, @floatFromInt(lst.min));
-        const lhi = if (isf) engine_mod.f64FromKey(lst.max) else @as(f64, @floatFromInt(lst.max));
-        const rlo = if (isf) engine_mod.f64FromKey(rst.min) else @as(f64, @floatFromInt(rst.min));
-        const rhi = if (isf) engine_mod.f64FromKey(rst.max) else @as(f64, @floatFromInt(rst.max));
+        const llo = if (isf) api.f64FromKey(lst.min) else @as(f64, @floatFromInt(lst.min));
+        const lhi = if (isf) api.f64FromKey(lst.max) else @as(f64, @floatFromInt(lst.max));
+        const rlo = if (isf) api.f64FromKey(rst.min) else @as(f64, @floatFromInt(rst.min));
+        const rhi = if (isf) api.f64FromKey(rst.max) else @as(f64, @floatFromInt(rst.max));
         const sl = @max(lhi - llo + 1.0, 1.0);
         const sr = @max(rhi - rlo + 1.0, 1.0);
         const ovl = @max(@min(lhi, rhi) - @max(llo, rlo) + 1.0, 0.0);
@@ -4079,10 +4064,10 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
             domain = common / @max(@min(lndv, rndv), 1.0);
         }
     } else if (lst.min_str.len > 0 and rst.min_str.len > 0) {
-        const llo = @as(f64, @floatFromInt(engine_mod.distStrKey(lst.min_str)));
-        const lhi = @as(f64, @floatFromInt(engine_mod.distStrKey(lst.max_str)));
-        const rlo = @as(f64, @floatFromInt(engine_mod.distStrKey(rst.min_str)));
-        const rhi = @as(f64, @floatFromInt(engine_mod.distStrKey(rst.max_str)));
+        const llo = @as(f64, @floatFromInt(api.distStrKey(lst.min_str)));
+        const lhi = @as(f64, @floatFromInt(api.distStrKey(lst.max_str)));
+        const rlo = @as(f64, @floatFromInt(api.distStrKey(rst.min_str)));
+        const rhi = @as(f64, @floatFromInt(api.distStrKey(rst.max_str)));
         const sl = lhi - llo + 1.0;
         const sr = rhi - rlo + 1.0;
         const ov = @max(@min(lhi, rhi) - @max(llo, rlo) + 1.0, 0.0);
@@ -4107,11 +4092,11 @@ pub fn estimateJoinPairs(self: *Engine, lt: *Table, lc: usize, rt: *Table, rc: u
     }
     return pairs;
 }
-pub fn computeTempStats(self: *Engine, t: *Table) void {
+pub fn computeTempStats(self: *Engine, t: *api.Table) void {
     const n = t.rows.items.len;
     if (n == 0) return;
     if (t.stats.len != t.cols.len) {
-        const grown = self.gpa.alloc(engine_mod.ColStat, t.cols.len) catch return;
+        const grown = self.gpa.alloc(api.ColStat, t.cols.len) catch return;
         @memset(grown, .{});
         const k = @min(t.stats.len, grown.len);
         @memcpy(grown[0..k], t.stats[0..k]);
@@ -4134,7 +4119,7 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
             else => continue,
         };
         if (!is_str) {
-            var st = engine_mod.ColStat{};
+            var st = api.ColStat{};
             var counts = std.AutoHashMap(i64, u32).init(self.gpa);
             defer counts.deinit();
             var sampled: u32 = 0;
@@ -4146,7 +4131,7 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
                 const x: i64 = switch (v) {
                     .int => |iv| iv,
                     .boolean => |b| @intFromBool(b),
-                    .float => |f| if (std.math.isNan(f)) continue else engine_mod.f64Key(f),
+                    .float => |f| if (std.math.isNan(f)) continue else api.f64Key(f),
                     else => continue,
                 };
                 const gop = counts.getOrPut(x) catch continue;
@@ -4170,7 +4155,7 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
             const n_f: f64 = @floatFromInt(n);
             const samp_f: f64 = @floatFromInt(sampled);
             st.ndv = if (sampled >= n) counts.count() else @intFromFloat(@max(d + @as(f64, @floatFromInt(ones)) * (n_f / samp_f - 1.0), d));
-            var entries = std.ArrayList(engine_mod.McvEntry).empty;
+            var entries = std.ArrayList(api.McvEntry).empty;
             defer entries.deinit(self.gpa);
             var it2 = counts.iterator();
             const tot: f64 = @floatFromInt(sampled);
@@ -4178,14 +4163,14 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
                 if (e.value_ptr.* < 2) continue;
                 entries.append(self.gpa, .{ .v = e.key_ptr.*, .freq = @as(f64, @floatFromInt(e.value_ptr.*)) / tot }) catch {};
             }
-            std.mem.sort(engine_mod.McvEntry, entries.items, {}, struct {
-                fn gt(_: void, a: engine_mod.McvEntry, b: engine_mod.McvEntry) bool {
+            std.mem.sort(api.McvEntry, entries.items, {}, struct {
+                fn gt(_: void, a: api.McvEntry, b: api.McvEntry) bool {
                     return a.freq > b.freq;
                 }
             }.gt);
             const take = @min(entries.items.len, 16);
             if (take > 0) {
-                if (self.gpa.alloc(engine_mod.McvEntry, take)) |m| {
+                if (self.gpa.alloc(api.McvEntry, take)) |m| {
                     @memcpy(m, entries.items[0..take]);
                     st.mcv = m;
                     for (m) |e2| st.mcv_mass += e2.freq;
@@ -4195,7 +4180,7 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
             t.stats[ci] = st;
             continue;
         }
-        var st = engine_mod.ColStat{};
+        var st = api.ColStat{};
         var counts = std.StringHashMap(u32).init(self.gpa);
         defer counts.deinit();
         var sampled: u32 = 0;
@@ -4226,7 +4211,7 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
         st.ndv = if (sampled >= n) counts.count() else @intFromFloat(@max(d + @as(f64, @floatFromInt(ones)) * (scale - 1.0), d));
         st.min_str = self.gpa.dupe(u8, smin) catch &.{};
         st.max_str = self.gpa.dupe(u8, smax) catch &.{};
-        var entries = std.ArrayList(engine_mod.McvStr).empty;
+        var entries = std.ArrayList(api.McvStr).empty;
         defer {
             for (entries.items) |e3| self.gpa.free(e3.s);
             entries.deinit(self.gpa);
@@ -4240,14 +4225,14 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
                 self.gpa.free(dup);
             };
         }
-        std.mem.sort(engine_mod.McvStr, entries.items, {}, struct {
-            fn gt(_: void, a: engine_mod.McvStr, b: engine_mod.McvStr) bool {
+        std.mem.sort(api.McvStr, entries.items, {}, struct {
+            fn gt(_: void, a: api.McvStr, b: api.McvStr) bool {
                 return a.freq > b.freq;
             }
         }.gt);
         const take = @min(entries.items.len, 16);
         if (take > 0) {
-            if (self.gpa.alloc(engine_mod.McvStr, take)) |m| {
+            if (self.gpa.alloc(api.McvStr, take)) |m| {
                 @memcpy(m, entries.items[0..take]);
                 for (entries.items[0..take]) |*e4| e4.s = &.{};
                 st.mcv_str = m;
@@ -4256,7 +4241,7 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
             } else |_| {}
         }
         {
-            var dentries = std.ArrayList(engine_mod.DictEntry).empty;
+            var dentries = std.ArrayList(api.DictEntry).empty;
             var dit = counts.iterator();
             while (dit.next()) |e| {
                 if (e.value_ptr.* < 2) continue;
@@ -4266,15 +4251,15 @@ pub fn computeTempStats(self: *Engine, t: *Table) void {
                     continue;
                 };
             }
-            std.mem.sort(engine_mod.DictEntry, dentries.items, {}, struct {
-                fn gt(_: void, a: engine_mod.DictEntry, b: engine_mod.DictEntry) bool {
+            std.mem.sort(api.DictEntry, dentries.items, {}, struct {
+                fn gt(_: void, a: api.DictEntry, b: api.DictEntry) bool {
                     return a.count > b.count;
                 }
             }.gt);
             const dtake = @min(dentries.items.len, 512);
             for (dentries.items[dtake..]) |e5| self.gpa.free(e5.s);
             if (dtake > 0) {
-                if (self.gpa.alloc(engine_mod.DictEntry, dtake)) |dm| {
+                if (self.gpa.alloc(api.DictEntry, dtake)) |dm| {
                     @memcpy(dm, dentries.items[0..dtake]);
                     st.dict = dm;
                     st.dict_sampled = sampled < n or dtake < counts.count();
@@ -4297,11 +4282,11 @@ pub fn qualifierOf(e: *sql.Expr) ?[]const u8 {
     if (std.mem.lastIndexOfScalar(u8, n, '.')) |dot| return n[0..dot];
     return null;
 }
-pub fn keyColFor(t: *Table, e: *sql.Expr, tname: []const u8) ?usize {
+pub fn keyColFor(t: *api.Table, e: *sql.Expr, tname: []const u8) ?usize {
     if (qualifierOf(e)) |q| {
         if (!std.ascii.eqlIgnoreCase(q, tname)) return null;
     }
-    return engine_mod.keyCol(t, e);
+    return api.core_ops.keyCol(t, e);
 }
 pub fn colExprName(e: *sql.Expr) ?[]const u8 {
     return switch (e.*) {

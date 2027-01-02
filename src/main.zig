@@ -3,13 +3,12 @@ const std = @import("std");
 extern "c" fn malloc_trim(pad: usize) c_int;
 const builtin = @import("builtin");
 extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
-const sql = @import("sql.zig");
+const sql = @import("zhdb-sql");
 const engine_mod = @import("engine.zig");
-const columnar_mod = @import("columnar.zig");
 const pg = @import("pg.zig");
 const jit = @import("jit");
-const columnar = @import("columnar.zig");
-const storage = @import("storage.zig");
+const columnar = @import("zhdb-columnar");
+const storage = columnar.storage;
 const tls_mod = @import("tls");
 const lockmgr = @import("lockmgr");
 const mutex_alloc = @import("mutex_alloc");
@@ -417,7 +416,7 @@ pub fn main(init: std.process.Init) !void {
         if (embed) {
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024 * 1024));
             defer gpa.free(bytes);
-            const t = if (comptime builtin.os.tag == .linux) try columnar_mod.Table.loadBytesDropping(gpa, bytes) else try columnar_mod.Table.loadBytes(gpa, bytes);
+            const t = if (comptime builtin.os.tag == .linux) try columnar.Table.loadBytesDropping(gpa, bytes) else try columnar.Table.loadBytes(gpa, bytes);
             defer t.destroy(gpa);
             const ci2 = t.find(col) orelse {
                 try stdout.writeStreamingAll(io, "no such column\n");
@@ -431,11 +430,11 @@ pub fn main(init: std.process.Init) !void {
                 },
             };
             if (t.keyidx.len == 0) {
-                t.keyidx = try t.arena.allocator().alloc(?*columnar_mod.KeyIndex, t.cols.len);
+                t.keyidx = try t.arena.allocator().alloc(?*columnar.KeyIndex, t.cols.len);
                 @memset(t.keyidx, null);
             }
             const t0 = std.Io.Clock.now(.awake, io).nanoseconds;
-            t.keyidx[ci2] = try columnar_mod.KeyIndex.build(t.arena.allocator(), vals, t.block_rows);
+            t.keyidx[ci2] = try columnar.KeyIndex.build(t.arena.allocator(), vals, t.block_rows);
             const dt = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t0)) / 1e6;
             var buf = std.ArrayList(u8).empty;
             defer buf.deinit(gpa);
@@ -1322,13 +1321,13 @@ fn loadSnapshot(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, 
     file.close(io);
     const t = if (comptime builtin.os.tag == .linux)
         (if (page_ctx != null)
-            try columnar_mod.Table.loadBytesDroppingCb(gpa, bytes, page_ctx, dropMmapPages)
+            try columnar.Table.loadBytesDroppingCb(gpa, bytes, page_ctx, dropMmapPages)
         else if (std.c.getenv("ZHDB_KEEP_MMAP") != null)
-            try columnar_mod.Table.loadBytes(gpa, bytes)
+            try columnar.Table.loadBytes(gpa, bytes)
         else
-            try columnar_mod.Table.loadBytesDropping(gpa, bytes))
+            try columnar.Table.loadBytesDropping(gpa, bytes))
     else
-        try columnar_mod.Table.loadBytes(gpa, bytes);
+        try columnar.Table.loadBytes(gpa, bytes);
     t.narrowIntColumns() catch {};
     const cache_ar = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
     cache_ar.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1783,6 +1782,10 @@ const ShardRange = struct {
     err: ?anyerror = null,
 };
 
+fn isNullField(cell: []const u8) bool {
+    return std.mem.eql(u8, cell, "\\N") or std.ascii.eqlIgnoreCase(cell, "NULL");
+}
+
 fn shardNull(w: *ShardRange, ci: usize, lr: usize) !void {
     if (w.nulls[ci] == null) {
         const words = (w.part_rows + 7) / 8;
@@ -1802,7 +1805,7 @@ fn shardLine(w: *ShardRange, line0: []const u8, lr: usize) !void {
     while (it.next()) |cell| : (ci += 1) {
         if (ci >= w.cols.len) break;
         const c = w.cols[ci];
-        const is_null = (cell.len == 2 and cell[0] == '\\' and cell[1] == 'N') or (cell.len == 4 and std.ascii.eqlIgnoreCase(cell, "NULL"));
+        const is_null = isNullField(cell);
         if (c.kind == .str) {
             const id = try w.strs[ci].?.intern(if (is_null) "" else cell);
             w.ids[ci][ri] = id;
@@ -2148,7 +2151,7 @@ const FusedPart = struct {
             const tab = std.mem.indexOfScalarPos(u8, text, p, '\t') orelse text.len;
             if ((tab == text.len) != (ci + 1 == ncols)) return error.BadColumnCount;
             const cell = text[p..tab];
-            const is_null = (cell.len == 2 and cell[0] == '\\' and cell[1] == 'N') or (cell.len == 4 and std.ascii.eqlIgnoreCase(cell, "NULL"));
+            const is_null = isNullField(cell);
             if (is_null) try w.setNull(ci, lr);
             switch (w.cols[ci].kind) {
                 .str => {
@@ -2818,6 +2821,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         }
         inline fn fastField(self: *@This(), col: usize, bytes: []const u8, ri: usize) !void {
             if (col >= self.ncols) return;
+            if (isNullField(bytes)) return error.NullableInput;
             const b = self.bufs[col];
             switch (b) {
                 .ids => |a| {
@@ -2908,11 +2912,7 @@ fn loadFileColumnarOnePass2(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem
         if (w.err) |e| {
             for (ws) |*w2| {
                 for (0..ncols) |ci| switch (w2.bufs[ci]) {
-                    .i8 => |s| if (s.len > 0) gpa.free(s),
-                    .i16 => |s| if (s.len > 0) gpa.free(s),
-                    .i32 => |s| if (s.len > 0) gpa.free(s),
-                    .i64 => |s| if (s.len > 0) gpa.free(s),
-                    .ids => |s| if (s.len > 0) gpa.free(s),
+                    inline else => |s| if (s.len > 0) gpa.free(s),
                 };
                 gpa.free(w2.bufs);
                 gpa.free(w2.imin);
@@ -3066,7 +3066,7 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
             ltrace(io, "op2-returned");
             return;
         } else |e| {
-            std.debug.print("onepass2 failed: {s}; falling back to two-pass\n", .{@errorName(e)});
+            if (e != error.NullableInput) std.debug.print("onepass2 failed: {s}; falling back to two-pass\n", .{@errorName(e)});
         }
     }
     const tstats = try textColumnBytes(io, path, defs, gpa);
@@ -3143,11 +3143,7 @@ fn loadFileColumnar(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocat
             var ci: usize = 0;
             while (it.next()) |cell| : (ci += 1) {
                 if (ci >= defs.len) break;
-                if (cell.len == 2 and cell[0] == '\\' and cell[1] == 'N') {
-                    vals[ci] = .null;
-                    continue;
-                }
-                if (cell.len == 4 and std.ascii.eqlIgnoreCase(cell, "NULL")) {
+                if (isNullField(cell)) {
                     vals[ci] = .null;
                     continue;
                 }
@@ -3208,7 +3204,7 @@ fn loadFile(engine: *engine_mod.Engine, io: std.Io, gpa: std.mem.Allocator, path
         vals.clearRetainingCapacity();
         var it = std.mem.splitScalar(u8, trimmed, '\t');
         while (it.next()) |cell| {
-            if (std.mem.eql(u8, cell, "\\N") or std.ascii.eqlIgnoreCase(cell, "NULL")) {
+            if (isNullField(cell)) {
                 try vals.append(gpa, .null);
                 continue;
             }

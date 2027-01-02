@@ -1,14 +1,7 @@
 const std = @import("std");
 const lz4 = @import("lz4");
 const columnar = @import("columnar.zig");
-extern "c" fn ZSTD_decompress(dst: [*]u8, dst_capacity: usize, src: [*]const u8, compressed_size: usize) usize;
-extern "c" fn ZSTD_isError(code: usize) c_uint;
-fn zstdDecodeInto(dst: []u8, src: []const u8) !void {
-    const n = ZSTD_decompress(dst.ptr, dst.len, src.ptr, src.len);
-    if (ZSTD_isError(n) != 0 or n != dst.len) return error.BadSnapshot;
-}
-
-const sql = @import("sql.zig");
+const sql = @import("zhdb-sql");
 pub const page_size: usize = 64 * 1024;
 pub const Op = enum { eq, neq, lt, gt, le, ge };
 pub fn rangeMayMatch(min: i64, max: i64, op: Op, k: i64) bool {
@@ -212,7 +205,7 @@ fn inflateLen(alloc: std.mem.Allocator, comp: []const u8, ulen: usize) ![]u8 {
     try d.reader.readSliceAll(out);
     return out;
 }
-fn readVarintLen(buf: []const u8, p: *usize) !usize {
+pub fn readVarintLen(buf: []const u8, p: *usize) !usize {
     var v: u64 = 0;
     var shift: u6 = 0;
     while (true) {
@@ -460,7 +453,7 @@ pub const Db = struct {
                 const ul: usize = @intCast(std.mem.readInt(u32, buf[0..4], .little));
                 if (b.enc == 252) {
                     tmpb = try self.alloc.alloc(u8, ul);
-                    try zstdDecodeInto(tmpb.?, buf[4..]);
+                    try columnar.zstdDecompressInto(tmpb.?, buf[4..]);
                 } else {
                     tmpb = try inflateLen(self.alloc, buf[4..], ul);
                 }
@@ -588,7 +581,7 @@ pub const Db = struct {
                 owned = try inflateLen(self.alloc, tmp, c.dict_ulen);
             } else {
                 owned = try self.alloc.alloc(u8, c.dict_ulen);
-                zstdDecodeInto(owned.?, tmp) catch {
+                columnar.zstdDecompressInto(owned.?, tmp) catch {
                     self.alloc.free(owned.?);
                     return error.BadSnapshot;
                 };
@@ -637,7 +630,7 @@ pub const Db = struct {
                 const ul: usize = @intCast(std.mem.readInt(u32, tmp[0..4], .little));
                 if (b.enc == 254) {
                     owned = try self.alloc.alloc(u8, ul);
-                    zstdDecodeInto(owned.?, tmp[4..]) catch return error.BadSnapshot;
+                    columnar.zstdDecompressInto(owned.?, tmp[4..]) catch return error.BadSnapshot;
                 } else {
                     owned = try inflateLen(self.alloc, tmp[4..], ul);
                 }

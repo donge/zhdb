@@ -1,27 +1,13 @@
 const std = @import("std");
-const engine_mod = @import("../engine.zig");
-const Engine = engine_mod.Engine;
-const sql = @import("../sql.zig");
-const Table = engine_mod.Table;
-const Value = engine_mod.Value;
-const Result = engine_mod.Result;
-const EngineError = engine_mod.EngineError;
-const RowIndex = engine_mod.RowIndex;
-const valueKeyOwned = engine_mod.valueKeyOwned;
-const materializeRow = engine_mod.materializeRow;
-const formatTid = engine_mod.formatTid;
-const isRowDeleted = engine_mod.isRowDeleted;
-const isAggCall = engine_mod.isAggCall;
-const exprName = engine_mod.exprName;
-const findColSlice = engine_mod.findColSlice;
-const oneText = engine_mod.oneText;
-const stripSchema = Engine.stripSchema;
+const api = @import("../engine.zig");
+const Engine = api.Engine;
+const sql = @import("zhdb-sql");
 
 pub const CostEst = struct { startup: f64, total: f64, rows: f64, width: u32 };
 pub const ScanPlan = struct { kind: enum { seq, index, bitmap } = .seq, idx: ?[]const u8 = null, cost: CostEst };
 pub const JoinChoice = struct { nl_total: f64, hj_total: f64, out: f64, use_nl: bool };
 
-pub fn costWidth(self: *Engine, t: *Table) u32 {
+pub fn costWidth(self: *Engine, t: *api.Table) u32 {
     _ = self;
     var w: u32 = 0;
     for (t.cols) |c| w += switch (c.ty) {
@@ -33,12 +19,12 @@ pub fn costWidth(self: *Engine, t: *Table) u32 {
     return @max(w, 1);
 }
 
-pub fn costSeq(self: *Engine, t: *Table, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
+pub fn costSeq(self: *Engine, t: *api.Table, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
     const n: f64 = @floatFromInt(t.rows.items.len);
-    const sel: f64 = if (where != null) self.whereSelectivityAlias(t.name, where, alias) else 1.0;
+    const sel: f64 = if (where != null) api.query_ops.whereSelectivityAlias(self, t.name, where, alias) else 1.0;
     const floor: f64 = if (where != null) 1.0 else 0.0;
     const out = @max(if (where != null) n * sel else n, floor);
-    const w = self.costWidth(t);
+    const w = costWidth(self, t);
     const bytes = n * @as(f64, @floatFromInt(w));
     const pages = @max(@ceil(bytes / 8192.0), 1.0);
     const total = pages * 1.0 + n * 0.01 + (if (where != null) n * 0.0025 else 0.0);
@@ -53,25 +39,25 @@ pub fn costConstlike(e: *sql.Expr) bool {
     };
 }
 
-pub fn costPredCol(self: *Engine, t: *Table, where: ?*sql.Expr, alias: ?[]const u8) ?usize {
+pub fn costPredCol(self: *Engine, t: *api.Table, where: ?*sql.Expr, alias: ?[]const u8) ?usize {
     const w = where orelse return null;
     if (w.* != .binary) return null;
     const b = w.binary;
     if (b.op != .eq and b.op != .lt and b.op != .le and b.op != .gt and b.op != .ge) return null;
-    if (self.tableColOfAlias(t.name, b.lhs, alias)) |ci| {
+    if (api.query_ops.tableColOfAlias(self, t.name, b.lhs, alias)) |ci| {
         if (costConstlike(b.rhs)) return ci;
     }
-    if (self.tableColOfAlias(t.name, b.rhs, alias)) |ci| {
+    if (api.query_ops.tableColOfAlias(self, t.name, b.rhs, alias)) |ci| {
         if (costConstlike(b.lhs)) return ci;
     }
     return null;
 }
 
-pub fn findIndexForCol(self: *Engine, t: *Table, col: usize) ?[]const u8 {
+pub fn findIndexForCol(self: *Engine, t: *api.Table, col: usize) ?[]const u8 {
     const cn = t.cols[col].name;
     var it = self.index_names.iterator();
     while (it.next()) |e| {
-        if (!std.ascii.eqlIgnoreCase(stripSchema(e.value_ptr.*), stripSchema(t.name))) continue;
+        if (!std.ascii.eqlIgnoreCase(api.catalog_ops.stripSchema(e.value_ptr.*), api.catalog_ops.stripSchema(t.name))) continue;
         const m = self.index_meta.get(e.key_ptr.*) orelse continue;
         for (m.cols) |mc| {
             if (mc.include) continue;
@@ -82,48 +68,48 @@ pub fn findIndexForCol(self: *Engine, t: *Table, col: usize) ?[]const u8 {
     return null;
 }
 
-pub fn costIndex(self: *Engine, t: *Table, col: usize, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
+pub fn costIndex(self: *Engine, t: *api.Table, col: usize, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
     const n: f64 = @floatFromInt(t.rows.items.len);
-    const sel = if (where != null) self.whereSelectivityAlias(t.name, where, alias) else 1.0;
+    const sel = if (where != null) api.query_ops.whereSelectivityAlias(self, t.name, where, alias) else 1.0;
     const m = @max(n * sel, 1.0);
-    _ = self.ensureColStatQuick(t, col);
+    _ = api.query_ops.ensureColStatQuick(self, t, col);
     const ndv: f64 = if (col < t.stats.len and t.stats[col].ndv > 0) @floatFromInt(t.stats[col].ndv) else @max(n / 100.0, 1.0);
     const idx_pages = @max(@ceil(ndv * 16.0 / 8192.0), 1.0);
     const startup = 0.29 + 0.01 * std.math.log2(@max(n, 2.0));
     const total = startup + idx_pages * 1.0 + m * (4.0 * 0.5 + 0.0125);
-    return .{ .startup = startup, .total = total, .rows = m, .width = self.costWidth(t) };
+    return .{ .startup = startup, .total = total, .rows = m, .width = costWidth(self, t) };
 }
 
-pub fn costBitmapIndex(self: *Engine, t: *Table, col: usize, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
+pub fn costBitmapIndex(self: *Engine, t: *api.Table, col: usize, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
     const n: f64 = @floatFromInt(t.rows.items.len);
-    const sel: f64 = if (where != null) self.whereSelectivityAlias(t.name, where, alias) else 1.0;
+    const sel: f64 = if (where != null) api.query_ops.whereSelectivityAlias(self, t.name, where, alias) else 1.0;
     const m = @max(n * sel, 1.0);
-    _ = self.ensureColStatQuick(t, col);
+    _ = api.query_ops.ensureColStatQuick(self, t, col);
     const ndv: f64 = if (col < t.stats.len and t.stats[col].ndv > 0) @floatFromInt(t.stats[col].ndv) else @max(n / 100.0, 1.0);
     const idx_pages = @max(@ceil(ndv * 16.0 / 8192.0), 1.0);
     const startup = 0.29 + 0.01 * std.math.log2(@max(n, 2.0));
     return .{ .startup = startup, .total = startup + idx_pages * 1.0 + m * 0.005, .rows = m, .width = 0 };
 }
 
-pub fn costBitmap(self: *Engine, t: *Table, col: usize, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
+pub fn costBitmap(self: *Engine, t: *api.Table, col: usize, where: ?*sql.Expr, alias: ?[]const u8) CostEst {
     const n: f64 = @floatFromInt(t.rows.items.len);
-    const sel: f64 = if (where != null) self.whereSelectivityAlias(t.name, where, alias) else 1.0;
+    const sel: f64 = if (where != null) api.query_ops.whereSelectivityAlias(self, t.name, where, alias) else 1.0;
     const m = @max(n * sel, 1.0);
-    const ic = self.costBitmapIndex(t, col, where, alias);
-    const w: f64 = @floatFromInt(self.costWidth(t));
+    const ic = costBitmapIndex(self, t, col, where, alias);
+    const w: f64 = @floatFromInt(costWidth(self, t));
     const heap_pages = @max(@ceil(m * w / 8192.0), 1.0);
     const total = ic.total + heap_pages * 1.0 + n * 0.0025 + m * 0.01;
-    return .{ .startup = ic.startup, .total = total, .rows = m, .width = self.costWidth(t) };
+    return .{ .startup = ic.startup, .total = total, .rows = m, .width = costWidth(self, t) };
 }
 
-pub fn planScan(self: *Engine, t: *Table, where: ?*sql.Expr, alias: ?[]const u8, seq_off: bool) ScanPlan {
-    const seq = self.costSeq(t, where, alias);
+pub fn planScan(self: *Engine, t: *api.Table, where: ?*sql.Expr, alias: ?[]const u8, seq_off: bool) ScanPlan {
+    const seq = costSeq(self, t, where, alias);
     var best = ScanPlan{ .kind = .seq, .cost = seq };
     if (where != null) {
-        if (self.costPredCol(t, where, alias)) |ci| {
-            if (self.findIndexForCol(t, ci)) |ix| {
-                const ic = self.costIndex(t, ci, where, alias);
-                const bc = self.costBitmap(t, ci, where, alias);
+        if (costPredCol(self, t, where, alias)) |ci| {
+            if (findIndexForCol(self, t, ci)) |ix| {
+                const ic = costIndex(self, t, ci, where, alias);
+                const bc = costBitmap(self, t, ci, where, alias);
                 if (bc.total < best.cost.total and bc.total <= ic.total) best = .{ .kind = .bitmap, .idx = ix, .cost = bc };
                 if (ic.total < best.cost.total) best = .{ .kind = .index, .idx = ix, .cost = ic };
                 if (seq_off and best.kind == .seq) {
@@ -135,13 +121,13 @@ pub fn planScan(self: *Engine, t: *Table, where: ?*sql.Expr, alias: ?[]const u8,
     return best;
 }
 
-pub fn buildRowIndex(self: *Engine, t: *Table, col: usize) EngineError!*RowIndex {
+pub fn buildRowIndex(self: *Engine, t: *api.Table, col: usize) api.EngineError!*api.RowIndex {
     if (t.row_idx) |old| {
         old.deinit();
         self.gpa.destroy(old);
         t.row_idx = null;
     }
-    const ri = try self.gpa.create(RowIndex);
+    const ri = try self.gpa.create(api.RowIndex);
     ri.* = .{
         .col = col,
         .ver = self.table_ver.get(t.name) orelse 0,
@@ -149,9 +135,9 @@ pub fn buildRowIndex(self: *Engine, t: *Table, col: usize) EngineError!*RowIndex
         .gpa = self.gpa,
     };
     for (t.rows.items, 0..) |row, idx| {
-        if (isRowDeleted(t, idx)) continue;
+        if (api.core_ops.isRowDeleted(t, idx)) continue;
         if (col >= row.len) continue;
-        const key = (try valueKeyOwned(self.gpa, row[col])) orelse continue;
+        const key = (try api.valueKeyOwned(self.gpa, row[col])) orelse continue;
         const gop = ri.map.getOrPut(key) catch {
             self.gpa.free(key);
             return error.OutOfMemory;
@@ -165,47 +151,47 @@ pub fn buildRowIndex(self: *Engine, t: *Table, col: usize) EngineError!*RowIndex
     return ri;
 }
 
-pub fn rowIndexFor(self: *Engine, t: *Table, col: usize) EngineError!*RowIndex {
+pub fn rowIndexFor(self: *Engine, t: *api.Table, col: usize) api.EngineError!*api.RowIndex {
     const ver = self.table_ver.get(t.name) orelse 0;
     if (t.row_idx) |ri| if (ri.col == col and ri.ver == ver) return ri;
-    return self.buildRowIndex(t, col);
+    return buildRowIndex(self, t, col);
 }
 
-pub fn eqPredInfo(self: *Engine, t: *Table, where: ?*sql.Expr, alias: ?[]const u8) ?struct { col: usize, lit: *sql.Expr } {
+pub fn eqPredInfo(self: *Engine, t: *api.Table, where: ?*sql.Expr, alias: ?[]const u8) ?struct { col: usize, lit: *sql.Expr } {
     const w = where orelse return null;
     if (w.* != .binary) return null;
     const b = w.binary;
     if (b.op != .eq) return null;
-    if (self.tableColOfAlias(t.name, b.lhs, alias)) |ci| if (costConstlike(b.rhs)) return .{ .col = ci, .lit = b.rhs };
-    if (self.tableColOfAlias(t.name, b.rhs, alias)) |ci| if (costConstlike(b.lhs)) return .{ .col = ci, .lit = b.lhs };
+    if (api.query_ops.tableColOfAlias(self, t.name, b.lhs, alias)) |ci| if (costConstlike(b.rhs)) return .{ .col = ci, .lit = b.rhs };
+    if (api.query_ops.tableColOfAlias(self, t.name, b.rhs, alias)) |ci| if (costConstlike(b.lhs)) return .{ .col = ci, .lit = b.lhs };
     return null;
 }
 
-pub fn appendTableRow(self: *Engine, alloc: std.mem.Allocator, t: *Table, ri: usize, n_sys: usize, want_tableoid: bool, want_ctid: bool, want_cmin: bool, rows: *std.ArrayList([]Value), map: ?[]const usize, src_name: []const u8) EngineError!void {
-    const base_row = try materializeRow(alloc, t, ri);
-    var br: []Value = base_row;
+pub fn appendTableRow(self: *Engine, alloc: std.mem.Allocator, t: *api.Table, ri: usize, n_sys: usize, want_tableoid: bool, want_ctid: bool, want_cmin: bool, rows: *std.ArrayList([]api.Value), map: ?[]const usize, src_name: []const u8) api.EngineError!void {
+    const base_row = try api.core_ops.materializeRow(alloc, t, ri);
+    var br: []api.Value = base_row;
     if (map) |m| {
-        const rb = try alloc.alloc(Value, m.len);
+        const rb = try alloc.alloc(api.Value, m.len);
         for (m, 0..) |ci, pi| rb[pi] = if (ci != std.math.maxInt(usize) and ci < base_row.len) base_row[ci] else .null;
         br = rb;
     }
     if (n_sys == 0) {
         try rows.append(alloc, br);
-        const code = self.rowCompAt(t, ri);
+        const code = api.runtime_ops.rowCompAt(self, t, ri);
         if (code != 0) self.row_comp_ptr.put(@intFromPtr(br.ptr), code) catch {};
         return;
     }
-    const rr = try alloc.alloc(Value, br.len + n_sys);
+    const rr = try alloc.alloc(api.Value, br.len + n_sys);
     @memcpy(rr[0..br.len], br);
     var sx: usize = br.len;
     if (want_tableoid) {
         // PostgreSQL exposes tableoid as the relation OID, not the name.
-        rr[sx] = .{ .int = self.relOidOf(src_name) };
+        rr[sx] = .{ .int = api.catalog_ops.relOidOf(self, src_name) };
         sx += 1;
     }
     if (want_ctid) {
         const num: u32 = if (ri < t.ctid_num.items.len and t.ctid_num.items[ri] != 0) t.ctid_num.items[ri] else @intCast(ri + 1);
-        rr[sx] = .{ .text = try formatTid(alloc, .{ .block = 0, .off = @intCast(@min(num, 65535)) }) };
+        rr[sx] = .{ .text = try api.formatTid(alloc, .{ .block = 0, .off = @intCast(@min(num, 65535)) }) };
         sx += 1;
     }
     if (want_cmin) {
@@ -213,13 +199,13 @@ pub fn appendTableRow(self: *Engine, alloc: std.mem.Allocator, t: *Table, ri: us
         rr[sx] = .{ .int = @intCast(cv) };
     }
     try rows.append(alloc, rr);
-    const code = self.rowCompAt(t, ri);
+    const code = api.runtime_ops.rowCompAt(self, t, ri);
     if (code != 0) self.row_comp_ptr.put(@intFromPtr(rr.ptr), code) catch {};
 }
 
-pub fn costNode(alloc: std.mem.Allocator, label: []const u8, c: CostEst) EngineError![]Value {
+pub fn costNode(alloc: std.mem.Allocator, label: []const u8, c: CostEst) api.EngineError![]api.Value {
     const r: i64 = @intFromFloat(@round(@max(c.rows, 1.0)));
-    return oneText(alloc, try std.fmt.allocPrint(alloc, "{s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ label, c.startup, c.total, r, c.width }));
+    return api.oneText(alloc, try std.fmt.allocPrint(alloc, "{s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ label, c.startup, c.total, r, c.width }));
 }
 
 pub fn seqOff(self: *Engine) bool {
@@ -227,43 +213,43 @@ pub fn seqOff(self: *Engine) bool {
     return std.ascii.eqlIgnoreCase(sv, "off") or std.mem.eql(u8, sv, "0") or std.ascii.eqlIgnoreCase(sv, "false");
 }
 
-pub fn explainCosts(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!Result {
+pub fn explainCosts(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) api.EngineError!api.Result {
     if (sel.extra_from.len > 0 or sel.more_joins.len > 0 or sel.union_all != null or sel.distinct or
         sel.order_by.len > 0 or sel.limit != null or sel.offset != null or sel.group_by.len > 0 or sel.having != null) return error.Unsupported;
     for (sel.items) |it| {
-        if (isAggCall(exprName(it.expr)) and it.expr.* == .call) return error.Unsupported;
+        if (api.core_ops.isAggCall(api.core_ops.exprName(it.expr)) and it.expr.* == .call) return error.Unsupported;
     }
-    if (sel.join) |j| return self.explainJoinCosts(alloc, sel, j);
+    if (sel.join) |j| return explainJoinCosts(self, alloc, sel, j);
     const table = switch (sel.from orelse return error.Unsupported) {
         .table => |t| t,
         else => return error.Unsupported,
     };
     const t = self.find(table) orelse return error.TableNotFound;
-    const plan = self.planScan(t, sel.where, null, self.seqOff());
-    var lines = std.ArrayList([]Value).empty;
+    const plan = planScan(self, t, sel.where, null, seqOff(self));
+    var lines = std.ArrayList([]api.Value).empty;
     if (plan.kind == .bitmap) {
         const ix = plan.idx.?;
         try lines.append(alloc, try costNode(alloc, try std.fmt.allocPrint(alloc, "Bitmap Heap Scan on {s}", .{table}), plan.cost));
         if (sel.where) |w| {
-            const d = try self.deparseExpr(alloc, w, t.cols);
-            try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Recheck Cond: ({s})", .{d})));
-            const ci2 = self.costPredCol(t, sel.where, null).?;
-            const ic = self.costBitmapIndex(t, ci2, sel.where, null);
-            try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width=0)", .{ ix, ic.startup, ic.total, @as(i64, @intFromFloat(@round(ic.rows))) })));
-            try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: ({s})", .{d})));
+            const d = try api.ddl_ops.deparseExpr(self, alloc, w, t.cols);
+            try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Recheck Cond: ({s})", .{d})));
+            const ci2 = costPredCol(self, t, sel.where, null).?;
+            const ic = costBitmapIndex(self, t, ci2, sel.where, null);
+            try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width=0)", .{ ix, ic.startup, ic.total, @as(i64, @intFromFloat(@round(ic.rows))) })));
+            try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: ({s})", .{d})));
         }
     } else if (plan.kind == .index) {
         const ix = plan.idx.?;
         try lines.append(alloc, try costNode(alloc, try std.fmt.allocPrint(alloc, "Index Scan using {s} on {s}", .{ ix, table }), plan.cost));
         if (sel.where) |w| {
-            const d = try self.deparseExpr(alloc, w, t.cols);
-            try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Index Cond: ({s})", .{d})));
+            const d = try api.ddl_ops.deparseExpr(self, alloc, w, t.cols);
+            try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Index Cond: ({s})", .{d})));
         }
     } else {
         try lines.append(alloc, try costNode(alloc, try std.fmt.allocPrint(alloc, "Seq Scan on {s}", .{table}), plan.cost));
         if (sel.where) |w| {
-            const d = try self.deparseExpr(alloc, w, t.cols);
-            try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Filter: ({s})", .{d})));
+            const d = try api.ddl_ops.deparseExpr(self, alloc, w, t.cols);
+            try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Filter: ({s})", .{d})));
         }
     }
     const cols = try alloc.alloc([]const u8, 1);
@@ -271,20 +257,20 @@ pub fn explainCosts(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) E
     return .{ .columns = cols, .rows = try lines.toOwnedSlice(alloc) };
 }
 
-pub fn joinChoice(self: *Engine, lt: *Table, rt: *Table, lsel: f64, rsel: f64, ndv: f64) JoinChoice {
+pub fn joinChoice(self: *Engine, lt: *api.Table, rt: *api.Table, lsel: f64, rsel: f64, ndv: f64) JoinChoice {
     const nl: f64 = @floatFromInt(lt.rows.items.len);
     const nr: f64 = @floatFromInt(rt.rows.items.len);
     const rl = @max(nl * lsel, 1.0);
     const rr = @max(nr * rsel, 1.0);
     const out = @max(rl * rr / @max(ndv, 1.0), 1.0);
-    const lc0 = self.costSeq(lt, null, null);
-    const rc0 = self.costSeq(rt, null, null);
+    const lc0 = costSeq(self, lt, null, null);
+    const rc0 = costSeq(self, rt, null, null);
     const nl_total = lc0.total + rl * (rc0.total + rr * 0.0025);
     const hj_total = rc0.total + lc0.total + (rl + rr) * 0.0025 + out * 0.01;
     return .{ .nl_total = nl_total, .hj_total = hj_total, .out = out, .use_nl = nl_total < hj_total };
 }
 
-pub fn explainJoinCosts(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) EngineError!Result {
+pub fn explainJoinCosts(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, j: sql.Join) api.EngineError!api.Result {
     const lname = switch (sel.from orelse return error.Unsupported) {
         .table => |t| t,
         else => return error.Unsupported,
@@ -293,72 +279,72 @@ pub fn explainJoinCosts(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Selec
     const rt = self.find(j.table) orelse return error.TableNotFound;
     const nl: f64 = @floatFromInt(lt.rows.items.len);
     const nr: f64 = @floatFromInt(rt.rows.items.len);
-    const lsel = if (sel.where != null) self.whereSelectivityAlias(lname, sel.where, sel.alias) else 1.0;
-    const rsel = if (sel.where != null) self.whereSelectivityAlias(j.table, sel.where, j.alias) else 1.0;
+    const lsel = if (sel.where != null) api.query_ops.whereSelectivityAlias(self, lname, sel.where, sel.alias) else 1.0;
+    const rsel = if (sel.where != null) api.query_ops.whereSelectivityAlias(self, j.table, sel.where, j.alias) else 1.0;
     const rl = @max(nl * lsel, 1.0);
     const rr = @max(nr * rsel, 1.0);
     var ndv: f64 = @max(@max(nl, nr) / 100.0, 1.0);
     var on_eq = false;
     if (j.on.* == .binary and j.on.binary.op == .eq) {
         on_eq = true;
-        const lc = self.tableColOfAlias(lname, j.on.binary.lhs, sel.alias) orelse self.tableColOfAlias(lname, j.on.binary.rhs, sel.alias);
-        const rc = self.tableColOfAlias(j.table, j.on.binary.lhs, j.alias) orelse self.tableColOfAlias(j.table, j.on.binary.rhs, j.alias);
+        const lc = api.query_ops.tableColOfAlias(self, lname, j.on.binary.lhs, sel.alias) orelse api.query_ops.tableColOfAlias(self, lname, j.on.binary.rhs, sel.alias);
+        const rc = api.query_ops.tableColOfAlias(self, j.table, j.on.binary.lhs, j.alias) orelse api.query_ops.tableColOfAlias(self, j.table, j.on.binary.rhs, j.alias);
         if (lc != null and rc != null) {
-            _ = self.ensureColStatQuick(lt, lc.?);
-            _ = self.ensureColStatQuick(rt, rc.?);
+            _ = api.query_ops.ensureColStatQuick(self, lt, lc.?);
+            _ = api.query_ops.ensureColStatQuick(self, rt, rc.?);
             const ln: f64 = if (lc.? < lt.stats.len and lt.stats[lc.?].ndv > 0) @floatFromInt(lt.stats[lc.?].ndv) else @max(nl / 100.0, 1.0);
             const rn: f64 = if (rc.? < rt.stats.len and rt.stats[rc.?].ndv > 0) @floatFromInt(rt.stats[rc.?].ndv) else @max(nr / 100.0, 1.0);
             ndv = @max(@min(ln, rn), 1.0);
         }
     }
-    const jc = self.joinChoice(lt, rt, lsel, rsel, ndv);
+    const jc = joinChoice(self, lt, rt, lsel, rsel, ndv);
     const out = jc.out;
-    const lc0 = self.costSeq(lt, null, null);
-    const rc0 = self.costSeq(rt, null, null);
+    const lc0 = costSeq(self, lt, null, null);
+    const rc0 = costSeq(self, rt, null, null);
     const nl_start: f64 = 0;
     const nl_total = jc.nl_total;
     const hj_start = rc0.total;
     const hj_total = jc.hj_total;
-    const width: u32 = self.costWidth(lt) + self.costWidth(rt);
+    const width: u32 = costWidth(self, lt) + costWidth(self, rt);
     const jt: i64 = @intFromFloat(@round(out));
-    var lines = std.ArrayList([]Value).empty;
+    var lines = std.ArrayList([]api.Value).empty;
     const use_hash = on_eq and !jc.use_nl;
     if (use_hash) {
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Hash Join  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ hj_start, hj_total, jt, width })));
-        const cd = try self.deparseExpr(alloc, j.on, &.{});
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Hash Cond: ({s})", .{cd})));
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ lname, lc0.startup, lc0.total, @as(i64, @intFromFloat(@round(rl))), self.costWidth(lt) })));
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Hash  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ rc0.total, rc0.total, @as(i64, @intFromFloat(@round(rr))), self.costWidth(rt) })));
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "        ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ j.table, rc0.startup, rc0.total, @as(i64, @intFromFloat(@round(rr))), self.costWidth(rt) })));
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Hash Join  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ hj_start, hj_total, jt, width })));
+        const cd = try api.ddl_ops.deparseExpr(self, alloc, j.on, &.{});
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Hash Cond: ({s})", .{cd})));
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ lname, lc0.startup, lc0.total, @as(i64, @intFromFloat(@round(rl))), costWidth(self, lt) })));
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Hash  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ rc0.total, rc0.total, @as(i64, @intFromFloat(@round(rr))), costWidth(self, rt) })));
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "        ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ j.table, rc0.startup, rc0.total, @as(i64, @intFromFloat(@round(rr))), costWidth(self, rt) })));
     } else {
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Nested Loop  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ nl_start, nl_total, jt, width })));
-        const cd = try self.deparseExpr(alloc, j.on, &.{});
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Join Filter: ({s})", .{cd})));
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ lname, lc0.startup, lc0.total, @as(i64, @intFromFloat(@round(rl))), self.costWidth(lt) })));
-        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ j.table, rc0.startup, rc0.total, @as(i64, @intFromFloat(@round(rr))), self.costWidth(rt) })));
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Nested Loop  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ nl_start, nl_total, jt, width })));
+        const cd = try api.ddl_ops.deparseExpr(self, alloc, j.on, &.{});
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Join Filter: ({s})", .{cd})));
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ lname, lc0.startup, lc0.total, @as(i64, @intFromFloat(@round(rl))), costWidth(self, lt) })));
+        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Seq Scan on {s}  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ j.table, rc0.startup, rc0.total, @as(i64, @intFromFloat(@round(rr))), costWidth(self, rt) })));
     }
     const cols = try alloc.alloc([]const u8, 1);
     cols[0] = "QUERY PLAN";
     return .{ .columns = cols, .rows = try lines.toOwnedSlice(alloc) };
 }
 
-pub fn execExplain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, costs: bool) EngineError!Result {
+pub fn execExplain(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select, costs: bool) api.EngineError!api.Result {
     if (costs) {
-        if (self.explainCosts(alloc, sel)) |r| return r else |e| {
+        if (explainCosts(self, alloc, sel)) |r| return r else |e| {
             if (e != error.Unsupported) return e;
         }
     }
-    return self.execExplainOff(alloc, sel);
+    return execExplainOff(self, alloc, sel);
 }
 
-pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) EngineError!Result {
-    if (sel.extra_from.len > 0) return self.explainFunctionCross(alloc, sel);
+pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select) api.EngineError!api.Result {
+    if (sel.extra_from.len > 0) return api.ddl_ops.explainFunctionCross(self, alloc, sel);
     const table = switch (sel.from orelse return error.SyntaxError) {
         .table => |t| t,
         else => return error.Unsupported,
     };
     const t = self.find(table) orelse return error.TableNotFound;
-    var lines = std.ArrayList([]Value).empty;
+    var lines = std.ArrayList([]api.Value).empty;
     var is_agg = false;
     for (sel.items) |it| {
         if (it.expr.* == .call and std.ascii.eqlIgnoreCase(it.expr.call.name, "count")) is_agg = true;
@@ -429,21 +415,21 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                     try rb.appendSlice(alloc, "ROW(");
                     for (rrow[0..@min(keyn, rrow.len)], 0..) |x, i| {
                         if (i > 0) try rb.appendSlice(alloc, ", ");
-                        try rb.appendSlice(alloc, try self.deparseExpr(alloc, x, t.cols));
+                        try rb.appendSlice(alloc, try api.ddl_ops.deparseExpr(self, alloc, x, t.cols));
                     }
                     try rb.append(alloc, ')');
                     const cond = try std.fmt.allocPrint(alloc, "({s} {s} {s})", .{ lb.items, op0, rb.items });
-                    const filt = try self.deparseExpr(alloc, w, t.cols);
+                    const filt = try api.ddl_ops.deparseExpr(self, alloc, w, t.cols);
                     if (sel.limit != null and seq_off) {
-                        try lines.append(alloc, try oneText(alloc, "Limit"));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Index Only Scan using {s} on {s}", .{ ix, table })));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "        Filter: {s}", .{filt})));
+                        try lines.append(alloc, try api.oneText(alloc, "Limit"));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Index Only Scan using {s} on {s}", .{ ix, table })));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "        Filter: {s}", .{filt})));
                     } else {
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Bitmap Heap Scan on {s}", .{table})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Filter: {s}", .{filt})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}", .{ix})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Bitmap Heap Scan on {s}", .{table})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Filter: {s}", .{filt})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}", .{ix})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
                     }
                     const c2 = try alloc.alloc([]const u8, 1);
                     c2[0] = "QUERY PLAN";
@@ -511,7 +497,7 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                             colx = valx;
                             valx = tx;
                         }
-                        const ctype = if (findColSlice(t.cols, mc.name)) |ci3| t.cols[ci3].type_name else "";
+                        const ctype = if (api.core_ops.findColSlice(t.cols, mc.name)) |ci3| t.cols[ci3].type_name else "";
                         const vtxt = switch (valx.*) {
                             .int => |v| try std.fmt.allocPrint(alloc, "{d}", .{v}),
                             .float => |v| try std.fmt.allocPrint(alloc, "{d}", .{v}),
@@ -547,8 +533,8 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                         try cb.appendSlice(alloc, pc);
                     }
                     if (pieces.items.len > 1) try cb.append(alloc, ')');
-                    try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Index Only Scan using {s} on {s}", .{ ie.key_ptr.*, table })));
-                    try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Index Cond: {s}", .{cb.items})));
+                    try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Index Only Scan using {s} on {s}", .{ ie.key_ptr.*, table })));
+                    try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Index Cond: {s}", .{cb.items})));
                     const c2 = try alloc.alloc([]const u8, 1);
                     c2[0] = "QUERY PLAN";
                     return .{ .columns = c2, .rows = try lines.toOwnedSlice(alloc) };
@@ -558,7 +544,7 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                 var cname: []const u8 = "";
                 const lhs = w.binary.lhs;
                 if (lhs.* == .column) cname = if (std.mem.lastIndexOfScalar(u8, lhs.column, '.')) |d| lhs.column[d + 1 ..] else lhs.column else if (lhs.* == .column_idx) cname = if (std.mem.lastIndexOfScalar(u8, lhs.column_idx.name, '.')) |d| lhs.column_idx.name[d + 1 ..] else lhs.column_idx.name;
-                const rv = self.eval(alloc, w.binary.rhs, null, &.{}, null) catch Value.null;
+                const rv = self.eval(alloc, w.binary.rhs, null, &.{}, null) catch api.Value.null;
                 if (cname.len > 0 and rv == .text) {
                     var iname: ?[]const u8 = null;
                     var iit = self.index_names.iterator();
@@ -574,8 +560,8 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                     if (iname) |ix| {
                         const op = if (w.binary.op == .contains) "<@" else "@>";
                         const cond = try std.fmt.allocPrint(alloc, "({s} {s} '{s}'::box)", .{ cname, op, rv.text });
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Index Only Scan using {s} on {s}", .{ ix, table })));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Index Cond: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Index Only Scan using {s} on {s}", .{ ix, table })));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Index Cond: {s}", .{cond})));
                         const c2 = try alloc.alloc([]const u8, 1);
                         c2[0] = "QUERY PLAN";
                         return .{ .columns = c2, .rows = try lines.toOwnedSlice(alloc) };
@@ -606,13 +592,13 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                         }
                     }
                     if (idx_name) |iname| {
-                        const ci = findColSlice(t.cols, colname.?) orelse 0;
+                        const ci = api.core_ops.findColSlice(t.cols, colname.?) orelse 0;
                         const texty = ci < t.cols.len and t.cols[ci].ty == .text;
                         const cond = if (texty) try std.fmt.allocPrint(alloc, "(({s})::text = '{s}'::text)", .{ colname.?, lit.? }) else try std.fmt.allocPrint(alloc, "({s} = '{s}')", .{ colname.?, lit.? });
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Bitmap Heap Scan on {s}", .{table})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Recheck Cond: {s}", .{cond})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}", .{iname})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Bitmap Heap Scan on {s}", .{table})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Recheck Cond: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}", .{iname})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
                         const c2 = try alloc.alloc([]const u8, 1);
                         c2[0] = "QUERY PLAN";
                         return .{ .columns = c2, .rows = try lines.toOwnedSlice(alloc) };
@@ -649,12 +635,12 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                     if (iname != null) break;
                 }
                 if (iname) |ix| {
-                    const ci0 = findColSlice(t.cols, cn) orelse 0;
+                    const ci0 = api.core_ops.findColSlice(t.cols, cn) orelse 0;
                     var mono = true;
                     var prev: ?i64 = null;
                     for (t.rows.items, 0..) |_, ri| {
-                        if (isRowDeleted(t, ri)) continue;
-                        const mr = try materializeRow(alloc, t, ri);
+                        if (api.core_ops.isRowDeleted(t, ri)) continue;
+                        const mr = try api.core_ops.materializeRow(alloc, t, ri);
                         if (ci0 >= mr.len or mr[ci0] != .int) continue;
                         if (prev) |pv| if (mr[ci0].int < pv) {
                             mono = false;
@@ -664,13 +650,13 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
                     }
                     const cond = try std.fmt.allocPrint(alloc, "({s} = {d})", .{ cn, iv });
                     if (mono) {
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Bitmap Heap Scan on {s}", .{table})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Recheck Cond: {s}", .{cond})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}", .{ix})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Bitmap Heap Scan on {s}", .{table})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Recheck Cond: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  ->  Bitmap Index Scan on {s}", .{ix})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "        Index Cond: {s}", .{cond})));
                     } else {
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "Seq Scan on {s}", .{table})));
-                        try lines.append(alloc, try oneText(alloc, try std.fmt.allocPrint(alloc, "  Filter: {s}", .{cond})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "Seq Scan on {s}", .{table})));
+                        try lines.append(alloc, try api.oneText(alloc, try std.fmt.allocPrint(alloc, "  Filter: {s}", .{cond})));
                     }
                     const c3 = try alloc.alloc([]const u8, 1);
                     c3[0] = "QUERY PLAN";
@@ -679,43 +665,27 @@ pub fn execExplainOff(self: *Engine, alloc: std.mem.Allocator, sel: *sql.Select)
             }
         }
     };
-    if (is_agg) try lines.append(alloc, try oneText(alloc, "Aggregate"));
+    if (is_agg) try lines.append(alloc, try api.oneText(alloc, "Aggregate"));
     const scan = try std.fmt.allocPrint(alloc, "  ->  Seq Scan on {s}", .{table});
-    try lines.append(alloc, try oneText(alloc, scan));
+    try lines.append(alloc, try api.oneText(alloc, scan));
     if (sel.where) |w| {
-        const d = try self.deparseExpr(alloc, w, t.cols);
+        const d = try api.ddl_ops.deparseExpr(self, alloc, w, t.cols);
         const fl = try std.fmt.allocPrint(alloc, "        Filter: {s}", .{d});
-        try lines.append(alloc, try oneText(alloc, fl));
+        try lines.append(alloc, try api.oneText(alloc, fl));
     }
     const cols = try alloc.alloc([]const u8, 1);
     cols[0] = "QUERY PLAN";
     return .{ .columns = cols, .rows = try lines.toOwnedSlice(alloc) };
 }
-const Column = engine_mod.Column;
-const ColStat = engine_mod.ColStat;
-const McvEntry = engine_mod.McvEntry;
-const McvStr = engine_mod.McvStr;
-const NgramStat = engine_mod.NgramStat;
-const DictEntry = engine_mod.DictEntry;
-const SuffixStat = engine_mod.SuffixStat;
-const GramCount = engine_mod.GramCount;
-const RES_CDF_BUDGET = engine_mod.RES_CDF_BUDGET;
-const RANGE_MAX = engine_mod.RANGE_MAX;
-const RANGE_KEY_BUDGET = engine_mod.RANGE_KEY_BUDGET;
-const RANGE_STR_BUDGET = engine_mod.RANGE_STR_BUDGET;
-const findCol = engine_mod.findCol;
-const tableIsNull = engine_mod.tableIsNull;
-const f64Key = engine_mod.f64Key;
-const formatValue = engine_mod.formatValue;
 
-pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
+pub fn execAnalyze(self: *Engine, name: []const u8) api.EngineError!api.Result {
     if (name.len == 0) return .{};
     const t = self.find(name) orelse return error.TableNotFound;
-    self.execMaintenance(name, 1);
-    self.ensureRowsMaterialized(name);
+    api.ddl_ops.execMaintenance(self, name, 1);
+    api.ddl_ops.ensureRowsMaterialized(self, name);
     const gpa = self.gpa;
     if (t.stats.len != t.cols.len) {
-        t.stats = try gpa.alloc(ColStat, t.cols.len);
+        t.stats = try gpa.alloc(api.ColStat, t.cols.len);
         @memset(t.stats, .{});
     }
     const ct = self.findColumnar(name);
@@ -753,7 +723,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
             if (prev.res_cdf_vals.len > 0) gpa.free(prev.res_cdf_vals);
             if (prev.res_cdf_cum.len > 0) gpa.free(prev.res_cdf_cum);
         }
-        var st = ColStat{};
+        var st = api.ColStat{};
         if (ct) |tab| {
             if (tab.enc.len > ci) {
                 if (tab.enc[ci]) |e| st.ndv = e.first.len;
@@ -776,7 +746,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
         if (step > 1 and step % 2 == 0) step += 1;
         while (ri < t.rows.items.len) : (ri += step) {
             const v = t.rows.items[ri][ci];
-            if (tableIsNull(t, ci, ri)) {
+            if (api.core_ops.tableIsNull(t, ci, ri)) {
                 st.nulls += 1;
                 continue;
             }
@@ -801,7 +771,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                 },
                 .float => |x| {
                     if (std.math.isNan(x)) continue;
-                    const k = f64Key(x);
+                    const k = api.f64Key(x);
                     st.min = @min(st.min, k);
                     st.max = @max(st.max, k);
                     const gop = seen.getOrPut(k) catch continue;
@@ -837,7 +807,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
         };
         if (is_int and vals.items.len >= 64) {
             const total: f64 = @floatFromInt(sampled);
-            var entries = std.ArrayList(McvEntry).empty;
+            var entries = std.ArrayList(api.McvEntry).empty;
             defer entries.deinit(gpa);
             var it2 = seen.iterator();
             while (it2.next()) |e| {
@@ -847,14 +817,14 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                 if (freq < 0.005) continue;
                 entries.append(gpa, .{ .v = e.key_ptr.*, .freq = freq }) catch {};
             }
-            std.mem.sort(McvEntry, entries.items, {}, struct {
-                fn gt(_: void, a: McvEntry, b: McvEntry) bool {
+            std.mem.sort(api.McvEntry, entries.items, {}, struct {
+                fn gt(_: void, a: api.McvEntry, b: api.McvEntry) bool {
                     return a.freq > b.freq;
                 }
             }.gt);
             const take = @min(entries.items.len, 16);
             if (take > 0) {
-                if (gpa.alloc(McvEntry, take)) |m| {
+                if (gpa.alloc(api.McvEntry, take)) |m| {
                     @memcpy(m, entries.items[0..take]);
                     st.mcv = m;
                     for (m) |e2| st.mcv_mass += e2.freq;
@@ -962,7 +932,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
         st.mcv_str_mass = 0;
         if ((c.ty == .text or c.ty == .date or c.ty == .timestamp) and sampled >= 64 and svals.items.len > 0) {
             const total: f64 = @floatFromInt(sampled);
-            var sentries = std.ArrayList(McvStr).empty;
+            var sentries = std.ArrayList(api.McvStr).empty;
             defer sentries.deinit(gpa);
             var sit = sseen.iterator();
             while (sit.next()) |e| {
@@ -973,14 +943,14 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                 const dup = gpa.dupe(u8, e.key_ptr.*) catch continue;
                 sentries.append(gpa, .{ .s = dup, .freq = freq }) catch gpa.free(dup);
             }
-            std.mem.sort(McvStr, sentries.items, {}, struct {
-                fn gt(_: void, a: McvStr, b: McvStr) bool {
+            std.mem.sort(api.McvStr, sentries.items, {}, struct {
+                fn gt(_: void, a: api.McvStr, b: api.McvStr) bool {
                     return a.freq > b.freq;
                 }
             }.gt);
             const stake = @min(sentries.items.len, 16);
             if (stake > 0) {
-                if (gpa.alloc(McvStr, stake)) |m| {
+                if (gpa.alloc(api.McvStr, stake)) |m| {
                     @memcpy(m, sentries.items[0..stake]);
                     for (m) |e2| st.mcv_str_mass += e2.freq;
                     st.mcv_str_mass = @min(st.mcv_str_mass, 1.0);
@@ -1061,21 +1031,21 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                 }
             }
             if (st.ndv > 65_536 and sampled >= 64) {
-                var sents = std.ArrayList(DictEntry).empty;
+                var sents = std.ArrayList(api.DictEntry).empty;
                 defer sents.deinit(gpa);
                 var sit4 = sseen.iterator();
                 while (sit4.next()) |e| {
                     const dup = gpa.dupe(u8, e.key_ptr.*) catch continue;
                     sents.append(gpa, .{ .s = dup, .count = @intCast(e.value_ptr.*) }) catch gpa.free(dup);
                 }
-                std.mem.sort(DictEntry, sents.items, {}, struct {
-                    fn gt(_: void, a: DictEntry, b: DictEntry) bool {
+                std.mem.sort(api.DictEntry, sents.items, {}, struct {
+                    fn gt(_: void, a: api.DictEntry, b: api.DictEntry) bool {
                         return a.count > b.count;
                     }
                 }.gt);
                 const stk = @min(sents.items.len, 512);
                 if (stk > 0) {
-                    if (gpa.alloc(DictEntry, stk)) |dm| {
+                    if (gpa.alloc(api.DictEntry, stk)) |dm| {
                         @memcpy(dm, sents.items[0..stk]);
                         for (sents.items[stk..]) |e| gpa.free(e.s);
                         sents.items.len = 0;
@@ -1211,7 +1181,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                                             var uj = ui + 1;
                                             while (uj < RS and std.mem.eql(u8, rvals.items[uj], v0)) uj += 1;
                                             bytes += v0.len + 24;
-                                            if (bytes > RES_CDF_BUDGET) {
+                                            if (bytes > api.RES_CDF_BUDGET) {
                                                 fits = false;
                                                 break;
                                             }
@@ -1262,7 +1232,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                     gop.value_ptr.* += 1;
                 }
                 if (dmap.count() > 0 and dmap.count() <= 65_536) {
-                    if (gpa.alloc(DictEntry, dmap.count())) |de| {
+                    if (gpa.alloc(api.DictEntry, dmap.count())) |de| {
                         var it3 = dmap.iterator();
                         var idx3: usize = 0;
                         var okall = true;
@@ -1317,20 +1287,20 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                         }
                     }
                 }
-                var top = std.ArrayList(GramCount).empty;
+                var top = std.ArrayList(api.GramCount).empty;
                 defer top.deinit(gpa);
                 var git = grams.iterator();
                 while (git.next()) |e| {
                     top.append(gpa, .{ .g = e.key_ptr.*, .c = e.value_ptr.* }) catch {};
                 }
-                std.mem.sort(GramCount, top.items, {}, struct {
-                    fn gt(_: void, a: GramCount, b: GramCount) bool {
+                std.mem.sort(api.GramCount, top.items, {}, struct {
+                    fn gt(_: void, a: api.GramCount, b: api.GramCount) bool {
                         return a.c > b.c;
                     }
                 }.gt);
                 const ntake = @min(top.items.len, 256);
                 if (ntake > 0) {
-                    if (gpa.alloc(NgramStat, ntake)) |ns| {
+                    if (gpa.alloc(api.NgramStat, ntake)) |ns| {
                         for (top.items[0..ntake], 0..) |e, i| {
                             ns[i] = .{
                                 .g = .{ @truncate(e.g >> 16), @truncate(e.g >> 8), @truncate(e.g) },
@@ -1357,18 +1327,18 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
                         gop.value_ptr.* += 1;
                     }
                 }
-                var stop = std.ArrayList(GramCount).empty;
+                var stop = std.ArrayList(api.GramCount).empty;
                 defer stop.deinit(gpa);
                 var sit2 = smap.iterator();
                 while (sit2.next()) |e| stop.append(gpa, .{ .g = e.key_ptr.*, .c = e.value_ptr.* }) catch {};
-                std.mem.sort(GramCount, stop.items, {}, struct {
-                    fn gt(_: void, a: GramCount, b: GramCount) bool {
+                std.mem.sort(api.GramCount, stop.items, {}, struct {
+                    fn gt(_: void, a: api.GramCount, b: api.GramCount) bool {
                         return a.c > b.c;
                     }
                 }.gt);
                 const stail = @min(stop.items.len, 128);
                 if (stail > 0) {
-                    if (gpa.alloc(SuffixStat, stail)) |ss| {
+                    if (gpa.alloc(api.SuffixStat, stail)) |ss| {
                         for (stop.items[0..stail], 0..) |e, i| {
                             ss[i] = .{
                                 .len = @truncate(e.g >> 24),
@@ -1414,7 +1384,7 @@ pub fn execAnalyze(self: *Engine, name: []const u8) EngineError!Result {
         var pairs_done: usize = 0;
         for (t.or_req.items) |*r| {
             if (r.done) continue;
-            self.measureOrReq(t, r);
+            api.query_ops.measureOrReq(self, t, r);
             pairs_done += 1;
         }
         if (std.c.getenv("ZHDB_EXPLAIN") != null and pairs_done > 0) {
@@ -1433,5 +1403,5 @@ pub fn ensureStats(self: *Engine, name: []const u8) void {
     if (std.mem.startsWith(u8, name, "pg_")) return;
     const t = self.find(name) orelse return;
     if (t.stats.len == t.cols.len and t.rows.items.len > 0) return;
-    _ = self.execAnalyze(name) catch {};
+    _ = execAnalyze(self, name) catch {};
 }

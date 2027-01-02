@@ -1,46 +1,17 @@
 const std = @import("std");
-const engine_mod = @import("../engine.zig");
-const Engine = engine_mod.Engine;
-const sql = @import("../sql.zig");
-const Table = engine_mod.Table;
-const Column = engine_mod.Column;
-const Value = engine_mod.Value;
-const Result = engine_mod.Result;
-const EngineError = engine_mod.EngineError;
-const CopyRecord = engine_mod.CopyRecord;
-const findCol = engine_mod.findCol;
-const appendStoredRow = engine_mod.appendStoredRow;
-const ctIdOf = engine_mod.ctIdOf;
-const stripSchema = Engine.stripSchema;
-const formatValue = engine_mod.formatValue;
-const tableIsNull = engine_mod.tableIsNull;
-const tableSetNull = engine_mod.tableSetNull;
-const oneText = engine_mod.oneText;
-const setDiag = engine_mod.setDiag;
-const pushInfo = engine_mod.pushInfo;
-const decodeViaIconv = engine_mod.decodeViaIconv;
-const isRowDeleted = engine_mod.isRowDeleted;
-const ciIndex = Engine.ciIndex;
-const ensureVersionArrays = engine_mod.ensureVersionArrays;
-const materializeRow = engine_mod.materializeRow;
-const pushPreNoticeMsg = engine_mod.pushPreNoticeMsg;
-const valueLess = Engine.valueLess;
-const defaultValue = engine_mod.defaultValue;
-const referencesQualifier = engine_mod.referencesQualifier;
-const exprName = engine_mod.exprName;
+const api = @import("../engine.zig");
+const Engine = api.Engine;
+const sql = @import("zhdb-sql");
 const csv_mod = @import("csv");
-const coerce = engine_mod.coerce;
-const truthy = engine_mod.truthy;
-const pushNotice = engine_mod.pushNotice;
 
-pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineError!Result {
-    try self.checkInsertPriv(ins.table);
+pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) api.EngineError!api.Result {
+    try api.ddl_ops.checkInsertPriv(self, ins.table);
     if (ins.select.into_table != null) {
-        setDiag("SELECT ... INTO is not allowed here", .{});
+        api.setDiag("SELECT ... INTO is not allowed here", .{});
         return error.RawDdlError;
     }
     const t = self.find(ins.table) orelse return error.TableNotFound;
-    const res = try self.execSelect(alloc, ins.select, true);
+    const res = try api.exec_ops.execSelect(self, alloc, ins.select, true);
     // Validate the whole batch before inserting anything so a failing row
     // does not leave earlier rows of the same statement behind.
     var pend = std.StringHashMap(void).init(alloc);
@@ -51,7 +22,7 @@ pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) E
     }
     var serial_next = t.serial_next;
     for (res.rows) |row| {
-        const vals = try alloc.alloc(Value, t.cols.len);
+        const vals = try alloc.alloc(api.Value, t.cols.len);
         for (vals) |*v| v.* = .null;
         if (ins.columns.len == 0) {
             for (row, 0..) |v, i| {
@@ -59,7 +30,7 @@ pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) E
             }
         } else {
             for (ins.columns, 0..) |cn, ci| {
-                const idx = findCol(t, cn) orelse return error.UnknownColumn;
+                const idx = api.core_ops.findCol(t, cn) orelse return error.UnknownColumn;
                 if (ci < row.len) vals[idx] = row[ci];
             }
         }
@@ -69,48 +40,48 @@ pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) E
                 serial_next += 1;
             }
         }
-        try self.checkNotNull(t, vals);
-        try self.enforceChecks(t, vals);
-        try self.checkUniqueInsert(ins.table, vals);
-        try self.checkExclusion(t, vals);
+        try checkNotNull(self, t, vals);
+        try enforceChecks(self, t, vals);
+        try api.runtime_ops.checkUniqueInsert(self, ins.table, vals);
+        try api.catalog_ops.checkExclusion(self, t, vals);
         for (self.excl_defs.items, 0..) |ex, xi| {
             if (!std.ascii.eqlIgnoreCase(ex.table, ins.table)) continue;
-            const eci = findCol(t, ex.col) orelse continue;
+            const eci = api.core_ops.findCol(t, ex.col) orelse continue;
             if (eci >= vals.len or vals[eci] == .null) continue;
             if (!std.mem.eql(u8, ex.op, "=") and ex.op.len != 0) continue;
-            const ev = try formatValue(alloc, vals[eci]);
+            const ev = try api.formatValue(alloc, vals[eci]);
             const xk = try std.fmt.allocPrint(alloc, "x{d}|{s}", .{ xi, ev });
             if (pend.contains(xk)) {
-                setDiag("conflicting key value violates exclusion constraint \"{s}\"\nDETAIL:  Key ({s})=({s}) conflicts with existing key ({s})=({s}).", .{ ex.name, ex.col, ev, ex.col, ev });
+                api.setDiag("conflicting key value violates exclusion constraint \"{s}\"\nDETAIL:  Key ({s})=({s}) conflicts with existing key ({s})=({s}).", .{ ex.name, ex.col, ev, ex.col, ev });
                 return error.RawDdlError;
             }
             try pend.put(xk, {});
         }
         for (self.uniq_sets.items, 0..) |u, ui| {
-            if (!std.ascii.eqlIgnoreCase(stripSchema(u.table), stripSchema(ins.table))) continue;
+            if (!std.ascii.eqlIgnoreCase(api.catalog_ops.stripSchema(u.table), api.catalog_ops.stripSchema(ins.table))) continue;
             var has_null = false;
             for (u.cols) |cn| {
-                const ci = findCol(t, cn) orelse continue;
+                const ci = api.core_ops.findCol(t, cn) orelse continue;
                 if (ci >= vals.len or vals[ci] == .null) has_null = true;
             }
             if (has_null) continue;
-            const key = try self.fmtKeyVals(t, u.cols, vals);
+            const key = try api.runtime_ops.fmtKeyVals(self, t, u.cols, vals);
             const pk2 = try std.fmt.allocPrint(alloc, "{d}|{s}", .{ ui, key });
             if (pend.contains(pk2)) {
-                const cl = try self.fmtColsList(u.cols);
+                const cl = try api.runtime_ops.fmtColsList(self, u.cols);
                 var lnb: [256]u8 = undefined;
-                const lnn = stripSchema(u.name);
+                const lnn = api.catalog_ops.stripSchema(u.name);
                 const lname = std.ascii.lowerString(lnb[0..@min(lnn.len, lnb.len)], lnn[0..@min(lnn.len, lnb.len)]);
-                setDiag("duplicate key value violates unique constraint \"{s}\"\nDETAIL:  Key {s}={s} already exists.", .{ lname, cl, key });
+                api.setDiag("duplicate key value violates unique constraint \"{s}\"\nDETAIL:  Key {s}={s} already exists.", .{ lname, cl, key });
                 return error.DuplicateKey;
             }
             try pend.put(pk2, {});
         }
     }
     var n: usize = 0;
-    const src_comp_tbl: ?*Table = if (ins.select.from) |sf| switch (sf) { .table => |tn| self.find(self.resolveTableName(tn)), else => null } else null;
+    const src_comp_tbl: ?*api.Table = if (ins.select.from) |sf| switch (sf) { .table => |tn| self.find(self.resolveTableName(tn)), else => null } else null;
     for (res.rows, 0..) |row, rri| {
-        const vals = try alloc.alloc(Value, t.cols.len);
+        const vals = try alloc.alloc(api.Value, t.cols.len);
         for (vals) |*v| v.* = .null;
         if (ins.columns.len == 0) {
             for (row, 0..) |v, i| {
@@ -118,7 +89,7 @@ pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) E
             }
         } else {
             for (ins.columns, 0..) |cn, ci| {
-                const idx = findCol(t, cn) orelse return error.UnknownColumn;
+                const idx = api.core_ops.findCol(t, cn) orelse return error.UnknownColumn;
                 if (ci < row.len) vals[idx] = row[ci];
             }
         }
@@ -134,18 +105,18 @@ pub fn execInsertSelect(self: *Engine, alloc: std.mem.Allocator, ins: anytype) E
         n += 1;
     }
     if (n > 0) {
-        self.dropFloatCounts(ins.table);
-        self.bumpTableVer(ins.table);
+        api.join_ops.dropFloatCounts(self, ins.table);
+        api.query_ops.bumpTableVer(self, ins.table);
     }
     return .{ .affected = n };
 }
 
-pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: []const u8, is_file: bool) EngineError!usize {
+pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: []const u8, is_file: bool) api.EngineError!usize {
     if (cp.freeze) {
         var fb: [256]u8 = undefined;
         const fl = std.ascii.lowerString(fb[0..@min(cp.table.len, fb.len)], cp.table[0..@min(cp.table.len, fb.len)]);
-        if (self.foreign_tables.contains(stripSchema(fl))) {
-            setDiag("cannot perform COPY FREEZE on a foreign table", .{});
+        if (self.foreign_tables.contains(api.catalog_ops.stripSchema(fl))) {
+            api.setDiag("cannot perform COPY FREEZE on a foreign table", .{});
             return error.RawDdlError;
         }
     }
@@ -159,15 +130,15 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
     if (cp.columns.len == 0) {
         for (order, 0..) |*o, i| o.* = i;
     } else {
-        for (cp.columns, 0..) |cn, i| order[i] = findCol(t, cn) orelse {
-            setDiag("column \"{s}\" of relation \"{s}\" does not exist", .{ cn, stripSchema(t.name) });
+        for (cp.columns, 0..) |cn, i| order[i] = api.core_ops.findCol(t, cn) orelse {
+            api.setDiag("column \"{s}\" of relation \"{s}\" does not exist", .{ cn, api.catalog_ops.stripSchema(t.name) });
             return error.UnknownColumn;
         };
     }
     const names = try alloc.alloc([]const u8, order.len);
     for (order, 0..) |ci, i| names[i] = t.cols[ci].name;
     if (cp.header_invalid) {
-        setDiag("header requires a Boolean value or \"match\"", .{});
+        api.setDiag("header requires a Boolean value or \"match\"", .{});
         return error.RawDdlError;
     }
     if (cp.columns.len > 0 or cp.default_str != null) {
@@ -184,14 +155,14 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
             var dt = std.mem.trim(u8, c.default_text, " \t\r\n");
             if (dt.len >= 2 and dt[0] == '\'' and dt[dt.len - 1] == '\'') dt = dt[1 .. dt.len - 1];
             if (dt.len > c.max_len) {
-                setDiag("value too long for type {s}({d})", .{ c.type_name, c.max_len });
+                api.setDiag("value too long for type {s}({d})", .{ c.type_name, c.max_len });
                 return error.RawDdlError;
             }
         }
     }
     if (cp.to) {
         if (cp.header_match) {
-            setDiag("cannot use \"match\" with HEADER in COPY TO", .{});
+            api.setDiag("cannot use \"match\" with HEADER in COPY TO", .{});
             return error.RawDdlError;
         }
     }
@@ -199,8 +170,8 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
         var lb: [256]u8 = undefined;
         const nl = std.ascii.lowerString(lb[0..@min(t.name.len, lb.len)], t.name[0..@min(t.name.len, lb.len)]);
         _ = nl;
-        if (self.partitioned.contains(stripSchema(t.name)) or self.partitioned.contains(t.name)) {
-            setDiag("cannot perform COPY FREEZE on a partitioned table", .{});
+        if (self.partitioned.contains(api.catalog_ops.stripSchema(t.name)) or self.partitioned.contains(t.name)) {
+            api.setDiag("cannot perform COPY FREEZE on a partitioned table", .{});
             return error.RawDdlError;
         }
     }
@@ -215,25 +186,25 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
         const rec = rec_opt orelse break;
         line_no += 1;
         if (rec.bad_marker) {
-            setDiag("end-of-copy marker is not alone on its line\nCONTEXT:  COPY {s}, line {d}", .{ stripSchema(t.name), line_no });
+            api.setDiag("end-of-copy marker is not alone on its line\nCONTEXT:  COPY {s}, line {d}", .{ api.catalog_ops.stripSchema(t.name), line_no });
             return error.RawDdlError;
         }
         if (rec.end_marker) break;
         if (cp.header and !header_done) {
             header_done = true;
             if (rec.fields.len != names.len and cp.header_match) {
-                setDiag("wrong number of fields in header line: got {d}, expected {d}\nCONTEXT:  COPY {s}, line 1: \"{s}\"", .{ rec.fields.len, names.len, stripSchema(t.name), rec.raw });
+                api.setDiag("wrong number of fields in header line: got {d}, expected {d}\nCONTEXT:  COPY {s}, line 1: \"{s}\"", .{ rec.fields.len, names.len, api.catalog_ops.stripSchema(t.name), rec.raw });
                 return error.RawDdlError;
             }
             if (cp.header_match) {
                 for (rec.fields, 0..) |f, i| {
                     if (f) |got| {
                         if (!std.ascii.eqlIgnoreCase(got, names[i])) {
-                            setDiag("column name mismatch in header line field {d}: got \"{s}\", expected \"{s}\"\nCONTEXT:  COPY {s}, line 1: \"{s}\"", .{ i + 1, got, names[i], stripSchema(t.name), rec.raw });
+                            api.setDiag("column name mismatch in header line field {d}: got \"{s}\", expected \"{s}\"\nCONTEXT:  COPY {s}, line 1: \"{s}\"", .{ i + 1, got, names[i], api.catalog_ops.stripSchema(t.name), rec.raw });
                             return error.RawDdlError;
                         }
                     } else {
-                        setDiag("column name mismatch in header line field {d}: got null value (\"{s}\"), expected \"{s}\"\nCONTEXT:  COPY {s}, line 1: \"{s}\"", .{ i + 1, null_marker, names[i], stripSchema(t.name), rec.raw });
+                        api.setDiag("column name mismatch in header line field {d}: got null value (\"{s}\"), expected \"{s}\"\nCONTEXT:  COPY {s}, line 1: \"{s}\"", .{ i + 1, null_marker, names[i], api.catalog_ops.stripSchema(t.name), rec.raw });
                         return error.RawDdlError;
                     }
                 }
@@ -245,10 +216,10 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
                 skipped += 1;
                 continue;
             }
-            if (rec.fields.len < names.len) setDiag("missing data for column \"{s}\"", .{names[rec.fields.len]}) else setDiag("extra data after last expected column", .{});
+            if (rec.fields.len < names.len) api.setDiag("missing data for column \"{s}\"", .{names[rec.fields.len]}) else api.setDiag("extra data after last expected column", .{});
             return error.RawDdlError;
         }
-        const row = try self.gpa.alloc(Value, t.cols.len);
+        const row = try self.gpa.alloc(api.Value, t.cols.len);
         defer self.gpa.free(row);
         for (row) |*cell| cell.* = .null;
         var failed = false;
@@ -260,7 +231,7 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
                 } else if (csv and null_marker.len > 0 and std.mem.eql(u8, txt, null_marker)) {
                     row[ci] = .null;
                 } else {
-                    row[ci] = coerce(t, ci, .{ .text = txt }) catch |e| {
+                    row[ci] = api.core_ops.coerce(t, ci, .{ .text = txt }) catch |e| {
                         if (cp.on_error_ignore) {
                             failed = true;
                             break;
@@ -284,19 +255,19 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
                 row[ci] = .{ .int = t.serial_next };
                 t.serial_next += 1;
             } else if (c.default_text.len > 0) {
-                self.applyColumnDefault(t, ci, &row[ci]);
+                applyColumnDefault(self, t, ci, &row[ci]);
             }
         }
         for (t.cols, 0..) |c, ci| {
             if (c.max_len == 0 or row[ci] != .text) continue;
             if (row[ci].text.len > c.max_len) {
-                setDiag("value too long for type {s}({d})", .{ c.type_name, c.max_len });
+                api.setDiag("value too long for type {s}({d})", .{ c.type_name, c.max_len });
                 return error.RawDdlError;
             }
         }
         if (cp.where_expr) |we| {
-            const wv = self.eval(alloc, we, row, t.cols, null) catch Value{ .boolean = false };
-            if (!truthy(wv)) {
+            const wv = self.eval(alloc, we, row, t.cols, null) catch api.Value{ .boolean = false };
+            if (!api.core_ops.truthy(wv)) {
                 excluded += 1;
                 continue;
             }
@@ -310,7 +281,7 @@ pub fn copyFromData(self: *Engine, alloc: std.mem.Allocator, cp: anytype, data: 
         };
         n += 1;
     }
-    self.emitCopyProgress(alloc, t.name, if (is_file) "FILE" else "PIPE", n, excluded, skipped, is_file);
+    emitCopyProgress(self, alloc, t.name, if (is_file) "FILE" else "PIPE", n, excluded, skipped, is_file);
     return n;
 }
 
@@ -324,19 +295,19 @@ pub fn emitCopyProgress(self: *Engine, alloc: std.mem.Allocator, table: []const 
         if (std.mem.indexOf(u8, body, "pg_stat_progress_copy") == null) continue;
         const msg = std.fmt.allocPrint(alloc,
             "progress: {{\"type\": \"{s}\", \"command\": \"COPY FROM\", \"relname\": \"{s}\", \"tuples_skipped\": {d}, \"has_bytes_total\": {s}, \"tuples_excluded\": {d}, \"tuples_processed\": {d}, \"has_bytes_processed\": true}}",
-            .{ kind, stripSchema(table), skipped, if (is_file) "true" else "false", excluded, processed }) catch return;
-        pushInfo(msg);
+            .{ kind, api.catalog_ops.stripSchema(table), skipped, if (is_file) "true" else "false", excluded, processed }) catch return;
+        api.pushInfo(msg);
     }
 }
 
-pub fn execCopy(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineError!Result {
+pub fn execCopy(self: *Engine, alloc: std.mem.Allocator, cp: anytype) api.EngineError!api.Result {
     const io = self.io orelse return error.Unsupported;
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, cp.path, alloc, .limited(1 << 30)) catch return error.FileNotFound;
     _ = self.find(cp.table) orelse return error.TableNotFound;
     var body: []const u8 = bytes;
     const enc = cp.encoding orelse self.client_encoding_buf[0..self.client_encoding_len];
     if (!std.ascii.eqlIgnoreCase(enc, "UTF8") and !std.ascii.eqlIgnoreCase(enc, "UTF-8")) {
-        if (try decodeViaIconv(alloc, bytes, enc)) |decoded| {
+        if (try api.decodeViaIconv(alloc, bytes, enc)) |decoded| {
             body = decoded;
         } else {
             var b0: u8 = 0;
@@ -349,12 +320,12 @@ pub fn execCopy(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineErro
                     break;
                 }
             }
-            setDiag("invalid byte sequence for encoding \"{s}\": 0x{x:0>2} 0x{x:0>2}\nCONTEXT:  COPY {s}, line 1", .{ enc, b0, b1, cp.table });
+            api.setDiag("invalid byte sequence for encoding \"{s}\": 0x{x:0>2} 0x{x:0>2}\nCONTEXT:  COPY {s}, line 1", .{ enc, b0, b1, cp.table });
             return error.RawDdlError;
         }
     }
     var n: usize = 0;
-    const implicit = !self.inTxn();
+    const implicit = !api.runtime_ops.inTxn(self);
     if (implicit) self.beginTxn();
     n = self.copyFromData(alloc, cp, body, true) catch |e| {
         if (implicit) self.rollbackTxn();
@@ -362,8 +333,8 @@ pub fn execCopy(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineErro
     };
     if (implicit) self.commitTxn(io) catch {};
     if (n > 0) {
-        self.dropFloatCounts(cp.table);
-        self.bumpTableVer(cp.table);
+        api.join_ops.dropFloatCounts(self, cp.table);
+        api.query_ops.bumpTableVer(self, cp.table);
     }
     return .{ .affected = n };
 }
@@ -423,13 +394,13 @@ pub fn copyBeforeIds(self: *Engine, alloc: std.mem.Allocator, st: *sql.Stmt, tab
     var where: ?*sql.Expr = null;
     if (st.* == .update) where = st.update.where;
     if (st.* == .delete) where = st.delete.where;
-    self.ensureRowsMaterialized(table);
+    api.ddl_ops.ensureRowsMaterialized(self, table);
     for (t.rows.items, 0..) |_, ri| {
-        if (isRowDeleted(t, ri)) continue;
-        const mrow = try materializeRow(alloc, t, ri);
+        if (api.core_ops.isRowDeleted(t, ri)) continue;
+        const mrow = try api.core_ops.materializeRow(alloc, t, ri);
         if (where) |w| {
             const v = try self.eval(alloc, w, mrow, t.cols, null);
-            if (!truthy(v)) continue;
+            if (!api.core_ops.truthy(v)) continue;
         }
         var idv: i64 = 0;
         for (t.cols, 0..) |c, ci| {
@@ -451,7 +422,7 @@ pub fn runCopyTriggers(self: *Engine, alloc: std.mem.Allocator, table: []const u
         if (tr.before != before) continue;
         const applies = if (std.ascii.eqlIgnoreCase(op, "INSERT")) tr.insert else if (std.ascii.eqlIgnoreCase(op, "UPDATE")) tr.update else tr.delete;
         if (!applies) continue;
-        for (ids) |id| self.runTrigger(alloc, tr.func, if (before) "BEFORE" else "AFTER", op, id);
+        for (ids) |id| runTrigger(self, alloc, tr.func, if (before) "BEFORE" else "AFTER", op, id);
     }
 }
 
@@ -464,7 +435,7 @@ pub fn runTrigger(self: *Engine, alloc: std.mem.Allocator, func: []const u8, whe
     var np: usize = 0;
     var from: usize = 0;
     while (np < positions.len) {
-        const rel = ciIndex(body[from..], "raise notice") orelse break;
+        const rel = api.ddl_ops.ciIndex(body[from..], "raise notice") orelse break;
         positions[np] = from + rel;
         np += 1;
         from = positions[np - 1] + 12;
@@ -502,48 +473,48 @@ pub fn runTrigger(self: *Engine, alloc: std.mem.Allocator, func: []const u8, whe
         msg.appendSlice(alloc, val) catch {};
         ai += 1;
     }
-    if (std.ascii.eqlIgnoreCase(when, "BEFORE")) pushPreNoticeMsg(msg.items) else pushNotice("{s}", .{msg.items});
+    if (std.ascii.eqlIgnoreCase(when, "BEFORE")) api.pushPreNoticeMsg(msg.items) else api.pushNotice("{s}", .{msg.items});
 }
 
-pub fn execCopyDml(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineError!Result {
+pub fn execCopyDml(self: *Engine, alloc: std.mem.Allocator, cp: anytype) api.EngineError!api.Result {
     const st = cp.dml orelse return error.SyntaxError;
     var table: []const u8 = "";
     var op: []const u8 = "";
     var ret: []*sql.Expr = &.{};
-    if (!self.copyDmlParts(st, &table, &op, &ret)) {
-        setDiag("COPY query must not be a utility command", .{});
+    if (!copyDmlParts(self, st, &table, &op, &ret)) {
+        api.setDiag("COPY query must not be a utility command", .{});
         return error.RawDdlError;
     }
-    if (self.copyRuleError(table, op)) |e2| {
-        setDiag("{s}", .{e2});
+    if (copyRuleError(self, table, op)) |e2| {
+        api.setDiag("{s}", .{e2});
         return error.RawDdlError;
     }
     if (ret.len == 0) {
-        setDiag("COPY query must have a RETURNING clause", .{});
+        api.setDiag("COPY query must have a RETURNING clause", .{});
         return error.RawDdlError;
     }
-    var ids = self.copyBeforeIds(alloc, st, table) catch std.ArrayList(i64).empty;
+    var ids = copyBeforeIds(self, alloc, st, table) catch std.ArrayList(i64).empty;
     defer ids.deinit(alloc);
-    self.runCopyTriggers(alloc, table, op, true, ids.items);
-    const res = try self.execInnerStmt(alloc, st);
+    runCopyTriggers(self, alloc, table, op, true, ids.items);
+    const res = try api.runtime_ops.execInnerStmt(self, alloc, st);
     var after_ids = std.ArrayList(i64).empty;
     defer after_ids.deinit(alloc);
     for (res.rows) |r| {
         if (r.len > 0 and r[0] == .int) after_ids.append(alloc, r[0].int) catch {};
     }
-    self.runCopyTriggers(alloc, table, op, false, if (after_ids.items.len > 0) after_ids.items else ids.items);
+    runCopyTriggers(self, alloc, table, op, false, if (after_ids.items.len > 0) after_ids.items else ids.items);
     var body = std.ArrayList(u8).empty;
-    for (res.rows) |row| try self.copyRow(&body, alloc, row, res.columns, cp, cp.csv);
+    for (res.rows) |row| try copyRow(self, &body, alloc, row, res.columns, cp, cp.csv);
     return .{ .copy_out = try body.toOwnedSlice(alloc), .copy_cols = res.columns.len, .affected = res.rows.len };
 }
 
-pub fn copyCell(self: *Engine, alloc: std.mem.Allocator, v: Value, cp: anytype, csv: bool, force: bool) EngineError![]const u8 {
+pub fn copyCell(self: *Engine, alloc: std.mem.Allocator, v: api.Value, cp: anytype, csv: bool, force: bool) api.EngineError![]const u8 {
     _ = self;
     const delim: u8 = cp.delimiter orelse (if (csv) @as(u8, ',') else @as(u8, '\t'));
     const qch: u8 = cp.quote orelse '"';
     const ech: u8 = cp.escape orelse qch;
     if (v.isNull()) return if (csv) "" else if (cp.null_str) |ns| ns else "\\N";
-    const raw = if (v == .boolean) (if (v.boolean) "t" else "f") else try formatValue(alloc, v);
+    const raw = if (v == .boolean) (if (v.boolean) "t" else "f") else try api.formatValue(alloc, v);
     if (!csv) {
         if (cp.null_str) |ns| {
             if (std.mem.eql(u8, raw, ns)) {
@@ -572,20 +543,20 @@ pub fn copyCell(self: *Engine, alloc: std.mem.Allocator, v: Value, cp: anytype, 
     return b.toOwnedSlice(alloc);
 }
 
-pub fn execCopyTo(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineError!Result {
-    if (cp.dml != null) return self.execCopyDml(alloc, cp);
+pub fn execCopyTo(self: *Engine, alloc: std.mem.Allocator, cp: anytype) api.EngineError!api.Result {
+    if (cp.dml != null) return execCopyDml(self, alloc, cp);
     if (cp.select) |sub| {
         if (sub.into_table != null) {
-            setDiag("COPY (SELECT INTO) is not supported", .{});
+            api.setDiag("COPY (SELECT INTO) is not supported", .{});
             return error.RawDdlError;
         }
     }
     if (cp.header_match) {
-        setDiag("cannot use \"match\" with HEADER in COPY TO", .{});
+        api.setDiag("cannot use \"match\" with HEADER in COPY TO", .{});
         return error.RawDdlError;
     }
     if (cp.header_invalid) {
-        setDiag("header requires a Boolean value or \"match\"", .{});
+        api.setDiag("header requires a Boolean value or \"match\"", .{});
         return error.RawDdlError;
     }
     var body = std.ArrayList(u8).empty;
@@ -594,54 +565,54 @@ pub fn execCopyTo(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineEr
     var nrows: usize = 0;
     const csv = cp.csv;
     if (cp.select) |sub| {
-        const res = try self.execSelect(alloc, sub, true);
+        const res = try api.exec_ops.execSelect(self, alloc, sub, true);
         names = res.columns;
         ncols = res.columns.len;
-        var rows: []const []Value = res.rows;
+        var rows: []const []api.Value = res.rows;
         if ((sub.join != null or sub.more_joins.len > 0) and sub.order_by.len == 0) {
-            const sorted = try alloc.dupe([]Value, res.rows);
-            std.mem.sort([]Value, sorted, {}, struct {
-                fn less(_: void, a: []Value, b: []Value) bool {
+            const sorted = try alloc.dupe([]api.Value, res.rows);
+            std.mem.sort([]api.Value, sorted, {}, struct {
+                fn less(_: void, a: []api.Value, b: []api.Value) bool {
                     if (a.len == 0 or b.len == 0) return a.len < b.len;
-                    return valueLess(a[0], b[0]);
+                    return api.ddl_ops.valueLess(a[0], b[0]);
                 }
             }.less);
             rows = sorted;
         }
         for (rows) |row| {
-            try self.copyRow(&body, alloc, row, names, cp, csv);
+            try copyRow(self, &body, alloc, row, names, cp, csv);
             nrows += 1;
         }
     } else {
         var mnb: [128]u8 = undefined;
         const mnl = std.ascii.lowerString(mnb[0..@min(cp.table.len, mnb.len)], cp.table[0..@min(cp.table.len, mnb.len)]);
         if (self.matview_nodata.contains(mnl)) {
-            setDiag("cannot copy from unpopulated materialized view \"{s}\"\nHINT:  Use the REFRESH MATERIALIZED VIEW command.", .{stripSchema(cp.table)});
+            api.setDiag("cannot copy from unpopulated materialized view \"{s}\"\nHINT:  Use the REFRESH MATERIALIZED VIEW command.", .{api.catalog_ops.stripSchema(cp.table)});
             return error.RawDdlError;
         }
         const t = self.find(cp.table) orelse {
             var nb: [128]u8 = undefined;
             const nl = std.ascii.lowerString(nb[0..@min(cp.table.len, nb.len)], cp.table[0..@min(cp.table.len, nb.len)]);
             if (self.views.contains(nl) or self.views.contains(cp.table)) {
-                setDiag("cannot copy from view \"{s}\"\nHINT:  Try the COPY (SELECT ...) TO variant.", .{cp.table});
+                api.setDiag("cannot copy from view \"{s}\"\nHINT:  Try the COPY (SELECT ...) TO variant.", .{cp.table});
                 return error.RawDdlError;
             }
             return error.TableNotFound;
         };
-        self.ensureRowsMaterialized(cp.table);
+        api.ddl_ops.ensureRowsMaterialized(self, cp.table);
         ncols = t.cols.len;
         const cn = try alloc.alloc([]const u8, t.cols.len);
         for (t.cols, 0..) |c, i| cn[i] = c.name;
         names = cn;
         for (t.rows.items, 0..) |_, ri| {
-            if (isRowDeleted(t, ri)) continue;
+            if (api.core_ops.isRowDeleted(t, ri)) continue;
             // Direct table COPY must respect MVCC visibility: rows superseded
             // by an UPDATE keep their old version in the row buffer.
-            if (!self.visibleRow(t, ri)) continue;
+            if (!api.runtime_ops.visibleRow(self, t, ri)) continue;
             for (0..t.cols.len) |ci| {
                 if (ci > 0) try body.append(alloc, cp.delimiter orelse (if (csv) @as(u8, ',') else @as(u8, '\t')));
-                const forced = if (ci < names.len) self.forceQuoted(cp, names[ci]) else false;
-                try body.appendSlice(alloc, try self.copyCell(alloc, engine_mod.cellValueFromRow(t, ci, ri), cp, csv, forced));
+                const forced = if (ci < names.len) forceQuoted(self, cp, names[ci]) else false;
+                try body.appendSlice(alloc, try copyCell(self, alloc, api.core_ops.cellValueFromRow(t, ci, ri), cp, csv, forced));
             }
             try body.append(alloc, '\n');
             nrows += 1;
@@ -653,7 +624,7 @@ pub fn execCopyTo(self: *Engine, alloc: std.mem.Allocator, cp: anytype) EngineEr
         for (names) |nm| {
             if (!first) try out.append(alloc, if (csv) ',' else '\t');
             first = false;
-            try out.appendSlice(alloc, try self.copyCell(alloc, .{ .text = nm }, cp, csv, false));
+            try out.appendSlice(alloc, try copyCell(self, alloc, .{ .text = nm }, cp, csv, false));
         }
         try out.append(alloc, '\n');
     }
@@ -675,21 +646,21 @@ pub fn forceQuoted(self: *Engine, cp: anytype, name: []const u8) bool {
     return false;
 }
 
-pub fn copyRow(self: *Engine, out: *std.ArrayList(u8), alloc: std.mem.Allocator, row: []const Value, names: []const []const u8, cp: anytype, csv: bool) EngineError!void {
+pub fn copyRow(self: *Engine, out: *std.ArrayList(u8), alloc: std.mem.Allocator, row: []const api.Value, names: []const []const u8, cp: anytype, csv: bool) api.EngineError!void {
     for (row, 0..) |v, ci| {
         if (ci > 0) try out.append(alloc, cp.delimiter orelse (if (csv) @as(u8, ',') else @as(u8, '\t')));
-        const forced = if (ci < names.len) self.forceQuoted(cp, names[ci]) else false;
-        try out.appendSlice(alloc, try self.copyCell(alloc, v, cp, csv, forced));
+        const forced = if (ci < names.len) forceQuoted(self, cp, names[ci]) else false;
+        try out.appendSlice(alloc, try copyCell(self, alloc, v, cp, csv, forced));
     }
     try out.append(alloc, '\n');
 }
 
-pub fn truncateTree(self: *Engine, alloc: std.mem.Allocator, name: []const u8, depth: usize) EngineError!usize {
+pub fn truncateTree(self: *Engine, alloc: std.mem.Allocator, name: []const u8, depth: usize) api.EngineError!usize {
     const t = self.find(name) orelse return error.TableNotFound;
     const n = t.rows.items.len;
-    if (self.inTxn()) {
-        self.txSnapshot(self.gpa, t.name) catch {};
-        const mine = self.curTxid();
+    if (api.runtime_ops.inTxn(self)) {
+        api.runtime_ops.txSnapshot(self, self.gpa, t.name) catch {};
+        const mine = api.runtime_ops.curTxid(self);
         if (t.xmax.items.len < t.rows.items.len) t.xmax.resize(self.gpa, t.rows.items.len) catch {};
         if (t.deleted.items.len < t.rows.items.len) t.deleted.resize(self.gpa, t.rows.items.len) catch {};
         for (t.rows.items, 0..) |_, ri| {
@@ -701,59 +672,59 @@ pub fn truncateTree(self: *Engine, alloc: std.mem.Allocator, name: []const u8, d
         t.rows.clearRetainingCapacity();
         _ = t.arena.reset(.retain_capacity);
     }
-    self.dropColumnar(name);
+    api.runtime_ops.dropColumnar(self, name);
     if (depth < 32) {
         var kids = std.ArrayList([]const u8).empty;
         defer kids.deinit(alloc);
-        self.partChildren(alloc, stripSchema(t.name), &kids);
-        for (kids.items) |kn| _ = self.truncateTree(alloc, kn, depth + 1) catch 0;
+        api.catalog_ops.partChildren(self, alloc, api.catalog_ops.stripSchema(t.name), &kids);
+        for (kids.items) |kn| _ = truncateTree(self, alloc, kn, depth + 1) catch 0;
     }
     return n;
 }
 
-pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineError!Result {
-    try self.checkInsertPriv(ins.table);
-    if (self.inTxn() and self.preparedWrote(ins.table) and self.txnRead(ins.table)) {
-        setDiag("could not serialize access due to read/write dependencies among transactions\nDETAIL:  Reason code: Canceled on identification as a pivot, during write.\nHINT:  The transaction might succeed if retried.", .{});
+pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) api.EngineError!api.Result {
+    try api.ddl_ops.checkInsertPriv(self, ins.table);
+    if (api.runtime_ops.inTxn(self) and api.catalog_ops.preparedWrote(self, ins.table) and api.catalog_ops.txnRead(self, ins.table)) {
+        api.setDiag("could not serialize access due to read/write dependencies among transactions\nDETAIL:  Reason code: Canceled on identification as a pivot, during write.\nHINT:  The transaction might succeed if retried.", .{});
         return error.RawDdlError;
     }
     {
         const t0 = self.find(ins.table) orelse return error.TableNotFound;
         for (ins.rows) |ve| {
             if (ins.columns.len > 0 and ve.len != ins.columns.len) {
-                if (ve.len < ins.columns.len) setDiag("INSERT has more target columns than expressions", .{}) else setDiag("INSERT has more expressions than target columns", .{});
+                if (ve.len < ins.columns.len) api.setDiag("INSERT has more target columns than expressions", .{}) else api.setDiag("INSERT has more expressions than target columns", .{});
                 return error.RawDdlError;
             }
             if (ins.columns.len == 0 and ve.len > t0.cols.len) {
-                setDiag("INSERT has more expressions than target columns", .{});
+                api.setDiag("INSERT has more expressions than target columns", .{});
                 return error.RawDdlError;
             }
-            try self.validateInsertNotNull(alloc, t0, ins, ve);
+            try validateInsertNotNull(self, alloc, t0, ins, ve);
         }
     }
     const t = self.find(ins.table) orelse return error.TableNotFound;
-    self.ensureRowsMaterialized(ins.table);
-    try self.txSnapshot(alloc, ins.table);
+    api.ddl_ops.ensureRowsMaterialized(self, ins.table);
+    try api.runtime_ops.txSnapshot(self, alloc, ins.table);
     var count: usize = 0;
     var appended_ct = true;
     var reused: usize = 0;
-    var ret_rows = std.ArrayList([]Value).empty;
+    var ret_rows = std.ArrayList([]api.Value).empty;
     defer ret_rows.deinit(alloc);
     for (ins.rows) |val_exprs| {
-        const row = try self.gpa.alloc(Value, t.cols.len);
-        for (row, 0..) |*cell, ci| cell.* = if (t.ch_defaults) defaultValue(t.cols[ci].ty) else .null;
+        const row = try self.gpa.alloc(api.Value, t.cols.len);
+        for (row, 0..) |*cell, ci| cell.* = if (t.ch_defaults) api.core_ops.defaultValue(t.cols[ci].ty) else .null;
         if (ins.columns.len == 0) {
             for (val_exprs, 0..) |ve, i| {
                 if (isDefaultExpr(ve)) continue;
                 const v = try self.eval(alloc, ve, null, &.{}, null);
-                row[i] = try coerce(t, i, v);
+                row[i] = try api.core_ops.coerce(t, i, v);
             }
         } else {
             for (ins.columns, 0..) |cname, ci| {
-                const idx = findCol(t, cname) orelse return error.SyntaxError;
+                const idx = api.core_ops.findCol(t, cname) orelse return error.SyntaxError;
                 if (isDefaultExpr(val_exprs[ci])) continue;
                 const v = try self.eval(alloc, val_exprs[ci], null, &.{}, null);
-                row[idx] = try coerce(t, idx, v);
+                row[idx] = try api.core_ops.coerce(t, idx, v);
             }
         }
         // DEFAULT (explicit or due to omitted trailing values) applies the
@@ -777,7 +748,7 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
             if (t.cols[ci].serial) {
                 row[ci] = .{ .int = t.serial_next };
                 t.serial_next += 1;
-            } else self.applyColumnDefault(t, ci, &row[ci]);
+            } else applyColumnDefault(self, t, ci, &row[ci]);
         }
         for (0..t.cols.len) |ci| {
             if (t.cols[ci].serial and row[ci] == .null) {
@@ -799,12 +770,12 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
             }
         }
         noteSerialValues(t, row);
-        self.noteTextCompression(t, row);
+        api.runtime_ops.noteTextCompression(self, t, row);
         if (std.c.getenv("ZHDB_DBG_STR") != null and count == 0) std.debug.print("[eval] row0 {any}\n", .{row});
         var iplb: [256]u8 = undefined;
         const ipl = std.ascii.lowerString(iplb[0..@min(t.name.len, iplb.len)], t.name[0..@min(t.name.len, iplb.len)]);
         if (self.partitioned.contains(ipl)) {
-            if (try self.routePartition(self.gpa, t, row)) |r| {
+            if (try api.runtime_ops.routePartition(self, self.gpa, t, row)) |r| {
                 defer self.gpa.free(r.row);
                 self.insertRow(r.child, r.row) catch |e| {
                     self.gpa.free(row);
@@ -814,10 +785,10 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
                 count += 1;
                 continue;
             }
-            if (self.routeHashPartition(t, row)) |child| { try self.insertRow(child, row); self.gpa.free(row); count += 1; continue; }
+            if (api.runtime_ops.routeHashPartition(self, t, row)) |child| { try self.insertRow(child, row); self.gpa.free(row); count += 1; continue; }
         }
-        try self.checkDefaultPartition(t, row);
-        self.checkUniqueInsert(ins.table, row) catch |e| {
+        try api.catalog_ops.checkDefaultPartition(self, t, row);
+        api.runtime_ops.checkUniqueInsert(self, ins.table, row) catch |e| {
             // ON CONFLICT DO NOTHING: skip the conflicting row.
             if (self.suppress_dup) {
                 self.gpa.free(row);
@@ -825,27 +796,27 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
             }
             return e;
         };
-        self.checkUnique(ins.table, t, row) catch |e| {
+        api.runtime_ops.checkUnique(self, ins.table, t, row) catch |e| {
             self.gpa.free(row);
             return e;
         };
-        if (!self.inTxn() and t.free_slots.items.len > 0 and self.reuseSlot(t, row)) {
+        if (!api.runtime_ops.inTxn(self) and t.free_slots.items.len > 0 and api.ddl_ops.reuseSlot(self, t, row)) {
             self.gpa.free(row);
             count += 1;
             reused += 1;
             continue;
         }
         // Constraints must be verified before the row becomes visible.
-        try self.checkNotNull(t, row);
-        try self.enforceChecks(t, row);
-        const nri = try appendStoredRow(self.gpa, t, row);
-        const irc = if (self.forced_comp_code != 0) self.forced_comp_code else self.compCodeForRow(t, t.rows.items[nri]);
-        self.setRowComp(t, nri, irc);
+        try checkNotNull(self, t, row);
+        try enforceChecks(self, t, row);
+        const nri = try api.core_ops.appendStoredRow(self.gpa, t, row);
+        const irc = if (self.forced_comp_code != 0) self.forced_comp_code else api.runtime_ops.compCodeForRow(self, t, t.rows.items[nri]);
+        api.runtime_ops.setRowComp(self, t, nri, irc);
         self.forced_comp_code = 0;
-        t.xmin.items[nri] = self.curTxid();
-        self.stampInsert(t, nri);
-        self.markDirty(t, nri);
-        if (!self.inTxn() and !t.is_temp) {
+        t.xmin.items[nri] = api.runtime_ops.curTxid(self);
+        api.catalog_ops.stampInsert(self, t, nri);
+        api.runtime_ops.markDirty(self, t, nri);
+        if (!api.runtime_ops.inTxn(self) and !t.is_temp) {
             if (self.findColumnar(t.name)) |ct| {
                 const ca = ct.arena.allocator();
                 if (ct.nrows < nri and !ct.padRows(ca, nri)) appended_ct = false;
@@ -858,12 +829,12 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
                 appended_ct = false;
             }
         }
-        if (self.inTxn()) {
+        if (api.runtime_ops.inTxn(self)) {
             if (self.findColumnar(t.name)) |ct| {
-                if (ct.delta_owner == 0 or ct.delta_owner == self.curTxid()) {
+                if (ct.delta_owner == 0 or ct.delta_owner == api.runtime_ops.curTxid(self)) {
                     const ca = ct.arena.allocator();
                     if (ct.appendRow(ca, row)) {
-                        ct.delta_owner = self.curTxid();
+                        ct.delta_owner = api.runtime_ops.curTxid(self);
                     } else {
                         ct.delta_inserts = true;
                     }
@@ -872,17 +843,17 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
                 }
             }
         }
-        try self.checkExclusion(t, row);
-        if (ins.returning.len > 0) try ret_rows.append(alloc, try alloc.dupe(Value, row));
+        try api.catalog_ops.checkExclusion(self, t, row);
+        if (ins.returning.len > 0) try ret_rows.append(alloc, try alloc.dupe(api.Value, row));
         self.gpa.free(row);
         count += 1;
     }
     if (count > 0) {
-        self.dropFloatCounts(t.name);
-        self.bumpTableVer(t.name);
+        api.join_ops.dropFloatCounts(self, t.name);
+        api.query_ops.bumpTableVer(self, t.name);
     }
-    if (self.inTxn() and count > 0) self.txnViewDrop(t.name);
-    if (count > 0 and !self.inTxn() and !t.is_temp) {
+    if (api.runtime_ops.inTxn(self) and count > 0) api.ddl_ops.txnViewDrop(self, t.name);
+    if (count > 0 and !api.runtime_ops.inTxn(self) and !t.is_temp) {
         if (!appended_ct) try self.buildColumnar(t.name);
         if (std.c.getenv("ZHDB_EXPLAIN") != null) {
             var free_segs: usize = 0;
@@ -900,38 +871,38 @@ pub fn execInsert(self: *Engine, alloc: std.mem.Allocator, ins: anytype) EngineE
             });
         }
     }
-    if (ins.returning.len > 0) return try self.returningResult(alloc, t, ins.returning, ret_rows.items);
+    if (ins.returning.len > 0) return try returningResult(self, alloc, t, ins.returning, ret_rows.items);
     return .{ .affected = count };
 }
 
-pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineError!Result {
+pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) api.EngineError!api.Result {
     const t = self.find(u.table) orelse return error.TableNotFound;
-    self.dropFloatCounts(u.table);
-    self.bumpTableVer(u.table);
-    self.ensureRowsMaterialized(u.table);
-    try self.txSnapshot(alloc, u.table);
-    try ensureVersionArrays(self.gpa, t);
-    const mine = self.curTxid();
+    api.join_ops.dropFloatCounts(self, u.table);
+    api.query_ops.bumpTableVer(self, u.table);
+    api.ddl_ops.ensureRowsMaterialized(self, u.table);
+    try api.runtime_ops.txSnapshot(self, alloc, u.table);
+    try api.core_ops.ensureVersionArrays(self.gpa, t);
+    const mine = api.runtime_ops.curTxid(self);
     var targets = std.ArrayList(usize).empty;
     defer targets.deinit(self.gpa);
     for (t.rows.items, 0..) |_, ri| {
-        if (isRowDeleted(t, ri)) continue;
-        if (!self.visibleRow(t, ri)) continue;
-        const mrow = try materializeRow(alloc, t, ri);
+        if (api.core_ops.isRowDeleted(t, ri)) continue;
+        if (!api.runtime_ops.visibleRow(self, t, ri)) continue;
+        const mrow = try api.core_ops.materializeRow(alloc, t, ri);
         if (u.where) |w| {
             const v = try self.eval(alloc, w, mrow, t.cols, null);
-            if (!truthy(v)) continue;
+            if (!api.core_ops.truthy(v)) continue;
         }
         if (ri < t.xmax.items.len) {
             const xm = t.xmax.items[ri];
-            if (xm != 0 and xm != mine and self.isInFlight(xm)) return error.SerializationFailure;
+            if (xm != 0 and xm != mine and api.runtime_ops.isInFlight(self, xm)) return error.SerializationFailure;
         }
         try targets.append(self.gpa, ri);
     }
-    if (targets.items.len == 0) return try self.returningResult(alloc, t, u.returning, &.{});
+    if (targets.items.len == 0) return try returningResult(self, alloc, t, u.returning, &.{});
     // Validate all replacement rows before mutating anything, so a
     // constraint failure leaves the table untouched (statement atomicity).
-    var news = std.ArrayList([]Value).empty;
+    var news = std.ArrayList([]api.Value).empty;
     defer news.deinit(alloc);
     var pend = std.StringHashMap(void).init(alloc);
     defer {
@@ -940,41 +911,41 @@ pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineErr
         pend.deinit();
     }
     for (targets.items) |ri| {
-        const mrow0 = try materializeRow(alloc, t, ri);
-        const nv0 = try alloc.alloc(Value, t.cols.len);
+        const mrow0 = try api.core_ops.materializeRow(alloc, t, ri);
+        const nv0 = try alloc.alloc(api.Value, t.cols.len);
         @memcpy(nv0, mrow0);
         for (u.assignments) |a| {
-            const idx = findCol(t, a.col) orelse return error.UnknownColumn;
+            const idx = api.core_ops.findCol(t, a.col) orelse return error.UnknownColumn;
             if (isDefaultExpr(a.value)) {
                 nv0[idx] = .null;
                 if (t.cols[idx].serial) {
                     nv0[idx] = .{ .int = t.serial_next };
                     t.serial_next += 1;
-                } else self.applyColumnDefault(t, idx, &nv0[idx]);
+                } else applyColumnDefault(self, t, idx, &nv0[idx]);
                 continue;
             }
             const v = try self.eval(alloc, a.value, mrow0, t.cols, null);
-            nv0[idx] = try coerce(t, idx, v);
+            nv0[idx] = try api.core_ops.coerce(t, idx, v);
         }
-        try self.checkNotNull(t, nv0);
-        try self.enforceChecks(t, nv0);
-        try self.checkUniqueInsertSkip(u.table, nv0, ri);
+        try checkNotNull(self, t, nv0);
+        try enforceChecks(self, t, nv0);
+        try api.runtime_ops.checkUniqueInsertSkip(self, u.table, nv0, ri);
         for (self.uniq_sets.items, 0..) |us, ui2| {
-            if (!std.ascii.eqlIgnoreCase(stripSchema(us.table), stripSchema(u.table))) continue;
+            if (!std.ascii.eqlIgnoreCase(api.catalog_ops.stripSchema(us.table), api.catalog_ops.stripSchema(u.table))) continue;
             var has_null = false;
             for (us.cols) |cn| {
-                const ci2 = findCol(t, cn) orelse continue;
+                const ci2 = api.core_ops.findCol(t, cn) orelse continue;
                 if (ci2 >= nv0.len or nv0[ci2] == .null) has_null = true;
             }
             if (has_null) continue;
-            const key2 = try self.fmtKeyVals(t, us.cols, nv0);
+            const key2 = try api.runtime_ops.fmtKeyVals(self, t, us.cols, nv0);
             const pk3 = try std.fmt.allocPrint(alloc, "{d}|{s}", .{ ui2, key2 });
             if (pend.contains(pk3)) {
-                const cl2 = try self.fmtColsList(us.cols);
+                const cl2 = try api.runtime_ops.fmtColsList(self, us.cols);
                 var lnb2: [256]u8 = undefined;
-                const lnn2 = stripSchema(us.name);
+                const lnn2 = api.catalog_ops.stripSchema(us.name);
                 const lname2 = std.ascii.lowerString(lnb2[0..@min(lnn2.len, lnb2.len)], lnn2[0..@min(lnn2.len, lnb2.len)]);
-                setDiag("duplicate key value violates unique constraint \"{s}\"\nDETAIL:  Key {s}={s} already exists.", .{ lname2, cl2, key2 });
+                api.setDiag("duplicate key value violates unique constraint \"{s}\"\nDETAIL:  Key {s}={s} already exists.", .{ lname2, cl2, key2 });
                 return error.DuplicateKey;
             }
             try pend.put(pk3, {});
@@ -982,7 +953,7 @@ pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineErr
         try news.append(alloc, nv0);
     }
     var n: usize = 0;
-    var ret_rows = std.ArrayList([]Value).empty;
+    var ret_rows = std.ArrayList([]api.Value).empty;
     defer ret_rows.deinit(alloc);
     for (targets.items, news.items) |ri, newv| {
         if (ri < t.xmax.items.len) t.xmax.items[ri] = mine;
@@ -999,17 +970,17 @@ pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineErr
                 }
             }
         }
-        if (ri < t.cmin.items.len) t.cmin.items[ri] = self.comboOrCmd(t, ri);
-        const nri = try appendStoredRow(self.gpa, t, newv);
-        self.setRowComp(t, nri, self.compCodeForRow(t, t.rows.items[nri]));
-        self.noteTextCompression(t, t.rows.items[nri]);
+        if (ri < t.cmin.items.len) t.cmin.items[ri] = api.catalog_ops.comboOrCmd(self, t, ri);
+        const nri = try api.core_ops.appendStoredRow(self.gpa, t, newv);
+        api.runtime_ops.setRowComp(self, t, nri, api.runtime_ops.compCodeForRow(self, t, t.rows.items[nri]));
+        api.runtime_ops.noteTextCompression(self, t, t.rows.items[nri]);
         for (u.assignments) |asg| {
             if (asg.value.* != .column) continue;
             const qn = asg.value.column;
             const dot = std.mem.indexOfScalar(u8, qn, '.') orelse continue;
             const src = self.find(self.resolveTableName(qn[0..dot])) orelse continue;
             if (src.rows.items.len == 0) continue;
-            const ci2 = findCol(t, asg.col) orelse continue;
+            const ci2 = api.core_ops.findCol(t, asg.col) orelse continue;
             if (ci2 >= t.rows.items[nri].len) continue;
             for (src.rows.items[0]) |sv| {
                 if (sv != .text) continue;
@@ -1020,26 +991,26 @@ pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineErr
                 if (code) |cc| {
                     const dv = t.rows.items[nri][ci2];
                     if (dv == .text) { const dh = std.hash.Wyhash.hash(0, dv.text); self.text_comp.put(@intFromPtr(dv.text.ptr), .{ .code = cc, .hash = dh }) catch {}; self.text_comp_content.put(dh, cc) catch {}; }
-                    self.setRowComp(t, nri, cc);
+                    api.runtime_ops.setRowComp(self, t, nri, cc);
                 }
                 break;
             }
         }
         t.xmin.items[nri] = mine;
-        self.stampInsert(t, nri);
+        api.catalog_ops.stampInsert(self, t, nri);
         if (t.ctid.items.len <= nri) {
             const old = t.ctid.items.len;
             t.ctid.resize(self.gpa, nri + 1) catch {};
             var k = old;
             while (k < nri + 1) : (k += 1) t.ctid.items[k] = @intCast(k);
         }
-        const cid = ctIdOf(t, ri);
+        const cid = api.core_ops.ctIdOf(t, ri);
         t.ctid.items[nri] = cid;
-        self.markDirty(t, cid);
-        const was_txn = self.inTxn();
+        api.runtime_ops.markDirty(self, t, cid);
+        const was_txn = api.runtime_ops.inTxn(self);
         if (!was_txn) {
             t.dead_rows += 1;
-            self.noteDeadSlot(t, ri);
+            noteDeadSlot(self, t, ri);
         }
         if (self.findColumnar(t.name)) |ct| {
             if (ct.delta_owner == 0 or ct.delta_owner == mine) {
@@ -1056,45 +1027,45 @@ pub fn execUpdate(self: *Engine, alloc: std.mem.Allocator, u: anytype) EngineErr
                 has_opt = true;
             };
             if (has_opt) {
-                const ci_nm = findCol(t, "relname");
-                const ci_ro = findCol(t, "reloptions");
+                const ci_nm = api.core_ops.findCol(t, "relname");
+                const ci_ro = api.core_ops.findCol(t, "reloptions");
                 if (ci_nm != null and ci_ro != null and ci_nm.? < newv.len and ci_ro.? < newv.len and newv[ci_nm.?] == .text and newv[ci_ro.?] == .text) {
-                    self.setReloptsFromText(newv[ci_nm.?].text, newv[ci_ro.?].text);
+                    api.catalog_ops.setReloptsFromText(self, newv[ci_nm.?].text, newv[ci_ro.?].text);
                 }
             }
         }
         if (u.returning.len > 0) try ret_rows.append(alloc, newv);
         n += 1;
     }
-    if (self.inTxn()) self.txnViewDrop(t.name);
+    if (api.runtime_ops.inTxn(self)) api.ddl_ops.txnViewDrop(self, t.name);
     if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] update mvcc: {d} versions\n", .{n});
-    if (u.returning.len > 0) return try self.returningResult(alloc, t, u.returning, ret_rows.items);
+    if (u.returning.len > 0) return try returningResult(self, alloc, t, u.returning, ret_rows.items);
     return .{ .affected = n };
 }
 
-pub fn execDelete(self: *Engine, alloc: std.mem.Allocator, d: anytype) EngineError!Result {
+pub fn execDelete(self: *Engine, alloc: std.mem.Allocator, d: anytype) api.EngineError!api.Result {
     if (self.find(d.table) == null) {
-        setDiag("relation \"{s}\" does not exist", .{d.table});
+        api.setDiag("relation \"{s}\" does not exist", .{d.table});
         return error.TableNotFound;
     }
     if (d.alias) |al| {
         if (d.where) |w| {
-            if (referencesQualifier(w, d.table, al)) return error.InvalidTableAlias;
+            if (api.core_ops.referencesQualifier(w, d.table, al)) return error.InvalidTableAlias;
         }
     }
-    if (self.find(d.table)) |_| self.dropFloatCounts(d.table);
-    if (self.find(d.table)) |_| self.bumpTableVer(d.table);
+    if (self.find(d.table)) |_| api.join_ops.dropFloatCounts(self, d.table);
+    if (self.find(d.table)) |_| api.query_ops.bumpTableVer(self, d.table);
     const t = self.find(d.table) orelse return error.TableNotFound;
-    var del_cols_storage: ?[]Column = null;
+    var del_cols_storage: ?[]api.Column = null;
     if (d.alias) |al| {
-        const copy = try alloc.dupe(Column, t.cols);
+        const copy = try alloc.dupe(api.Column, t.cols);
         for (copy) |*c| c.source = al;
         del_cols_storage = copy;
     }
     const del_cols = del_cols_storage orelse t.cols;
-    self.ensureRowsMaterialized(d.table);
-    try self.txSnapshot(alloc, d.table);
-    try ensureVersionArrays(self.gpa, t);
+    api.ddl_ops.ensureRowsMaterialized(self, d.table);
+    try api.runtime_ops.txSnapshot(self, alloc, d.table);
+    try api.core_ops.ensureVersionArrays(self.gpa, t);
     const ct = self.findColumnar(d.table);
     if (t.deleted.items.len < t.rows.items.len) {
         const old_len = t.deleted.items.len;
@@ -1110,17 +1081,17 @@ pub fn execDelete(self: *Engine, alloc: std.mem.Allocator, d: anytype) EngineErr
         }
     }
     var removed: usize = 0;
-    var ret_rows = std.ArrayList([]Value).empty;
+    var ret_rows = std.ArrayList([]api.Value).empty;
     defer ret_rows.deinit(alloc);
     var idx_dirty: [32]bool = @splat(false);
     for (t.rows.items, 0..) |row, ri| {
-        if (isRowDeleted(t, ri)) continue;
-        const mrow = try materializeRow(alloc, t, ri);
+        if (api.core_ops.isRowDeleted(t, ri)) continue;
+        const mrow = try api.core_ops.materializeRow(alloc, t, ri);
         if (d.where) |w| {
             const v = try self.eval(alloc, w, mrow, del_cols, null);
-            if (!truthy(v)) continue;
+            if (!api.core_ops.truthy(v)) continue;
         }
-        if (!self.inTxn()) {
+        if (!api.runtime_ops.inTxn(self)) {
             if (t.deleted.items.len < ri + 1) {
                 const old_len = t.deleted.items.len;
                 try t.deleted.resize(self.gpa, t.rows.items.len);
@@ -1128,18 +1099,18 @@ pub fn execDelete(self: *Engine, alloc: std.mem.Allocator, d: anytype) EngineErr
             }
             t.deleted.items[ri] = 1;
         }
-        if (ri < t.xmax.items.len) t.xmax.items[ri] = self.curTxid();
-        if (ri < t.cmin.items.len) t.cmin.items[ri] = self.comboOrCmd(t, ri);
+        if (ri < t.xmax.items.len) t.xmax.items[ri] = api.runtime_ops.curTxid(self);
+        if (ri < t.cmin.items.len) t.cmin.items[ri] = api.catalog_ops.comboOrCmd(self, t, ri);
         if (d.returning.len > 0) try ret_rows.append(alloc, mrow);
         removed += 1;
-        self.markDirty(t, ctIdOf(t, ri));
-        if (!self.inTxn()) {
+        api.runtime_ops.markDirty(self, t, api.core_ops.ctIdOf(t, ri));
+        if (!api.runtime_ops.inTxn(self)) {
             t.dead_rows += 1;
-            self.noteDeadSlot(t, ri);
+            noteDeadSlot(self, t, ri);
         }
         if (ct) |c| {
-            if (c.delta_owner == 0) c.delta_owner = self.curTxid();
-            const cid = ctIdOf(t, ri);
+            if (c.delta_owner == 0) c.delta_owner = api.runtime_ops.curTxid(self);
+            const cid = api.core_ops.ctIdOf(t, ri);
             c.tomb.?[cid / 8] |= @as(u8, 1) << @intCast(cid % 8);
             for (c.keyidx, 0..) |maybe, ci| {
                 if (maybe == null or ci >= row.len or ci >= idx_dirty.len) continue;
@@ -1169,19 +1140,19 @@ pub fn execDelete(self: *Engine, alloc: std.mem.Allocator, d: anytype) EngineErr
             }
         }
         if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[plan] delete tombstones: {d} rows\n", .{removed});
-        if (self.inTxn()) {} else {
-            const freed = self.reclaimFreeSegments(t);
+        if (api.runtime_ops.inTxn(self)) {} else {
+            const freed = reclaimFreeSegments(self, t);
             if (freed > 0 and std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[reclaim] {s}: {d} rows of whole segments registered for reuse\n", .{ d.table, freed });
-            if (!self.background_gc) self.maybeAutoVacuum(d.table);
+            if (!self.background_gc) maybeAutoVacuum(self, d.table);
         }
-        if (self.inTxn()) self.txnViewDrop(d.table);
+        if (api.runtime_ops.inTxn(self)) api.ddl_ops.txnViewDrop(self, d.table);
     }
-    if (d.returning.len > 0) return try self.returningResult(alloc, t, d.returning, ret_rows.items);
-    if (d.returning.len > 0) return try self.returningResult(alloc, t, d.returning, ret_rows.items);
+    if (d.returning.len > 0) return try returningResult(self, alloc, t, d.returning, ret_rows.items);
+    if (d.returning.len > 0) return try returningResult(self, alloc, t, d.returning, ret_rows.items);
     return .{ .affected = removed };
 }
 
-pub fn returningResult(self: *Engine, alloc: std.mem.Allocator, t: *Table, ret: []*sql.Expr, rrows: []const []Value) EngineError!Result {
+pub fn returningResult(self: *Engine, alloc: std.mem.Allocator, t: *api.Table, ret: []*sql.Expr, rrows: []const []api.Value) api.EngineError!api.Result {
     if (ret.len == 0) return .{ .affected = rrows.len };
     var exps = std.ArrayList(*sql.Expr).empty;
     defer exps.deinit(alloc);
@@ -1194,10 +1165,10 @@ pub fn returningResult(self: *Engine, alloc: std.mem.Allocator, t: *Table, ret: 
         else => try exps.append(alloc, e),
     };
     const cols = try alloc.alloc([]const u8, exps.items.len);
-    for (exps.items, 0..) |e, i| cols[i] = exprName(e);
-    const out = try alloc.alloc([]Value, rrows.len);
+    for (exps.items, 0..) |e, i| cols[i] = api.core_ops.exprName(e);
+    const out = try alloc.alloc([]api.Value, rrows.len);
     for (rrows, 0..) |row, ri| {
-        const orow = try alloc.alloc(Value, exps.items.len);
+        const orow = try alloc.alloc(api.Value, exps.items.len);
         for (exps.items, 0..) |e, ci| orow[ci] = try self.eval(alloc, e, row, t.cols, null);
         out[ri] = orow;
     }
@@ -1208,7 +1179,7 @@ pub fn isDefaultExpr(e: *sql.Expr) bool {
     return e.* == .call and std.ascii.eqlIgnoreCase(e.call.name, "__default");
 }
 
-pub fn noteSerialValues(t: *Table, row: []const Value) void {
+pub fn noteSerialValues(t: *api.Table, row: []const api.Value) void {
     for (t.cols, 0..) |c, ci| {
         if (!c.serial or ci >= row.len) continue;
         switch (row[ci]) {
@@ -1227,7 +1198,7 @@ pub fn noteSerialValues(t: *Table, row: []const Value) void {
         }
     }
 }
-pub fn applyColumnDefault(self: *Engine, t: *Table, ci: usize, cell: *Value) void {
+pub fn applyColumnDefault(self: *Engine, t: *api.Table, ci: usize, cell: *api.Value) void {
     _ = self;
     if (cell.* != .null) return;
     var dt = std.mem.trim(u8, t.cols[ci].default_text, " \t\r\n");
@@ -1257,8 +1228,8 @@ pub fn applyColumnDefault(self: *Engine, t: *Table, ci: usize, cell: *Value) voi
     } else |_| {}
 }
 
-pub fn validateInsertNotNull(self: *Engine, alloc: std.mem.Allocator, t: *Table, ins: anytype, exprs: []*sql.Expr) EngineError!void {
-    const row = try alloc.alloc(Value, t.cols.len);
+pub fn validateInsertNotNull(self: *Engine, alloc: std.mem.Allocator, t: *api.Table, ins: anytype, exprs: []*sql.Expr) api.EngineError!void {
+    const row = try alloc.alloc(api.Value, t.cols.len);
     for (row) |*c| c.* = .null;
     if (ins.columns.len == 0) {
         for (exprs, 0..) |e, i| if (i < row.len) {
@@ -1267,7 +1238,7 @@ pub fn validateInsertNotNull(self: *Engine, alloc: std.mem.Allocator, t: *Table,
     } else {
         for (ins.columns, 0..) |cn, i| {
             if (i >= exprs.len) break;
-            const idx = findCol(t, cn) orelse return error.SyntaxError;
+            const idx = api.core_ops.findCol(t, cn) orelse return error.SyntaxError;
             if (isDefaultExpr(exprs[i])) continue;
             row[idx] = try self.eval(alloc, exprs[i], null, &.{}, null);
         }
@@ -1286,21 +1257,21 @@ pub fn validateInsertNotNull(self: *Engine, alloc: std.mem.Allocator, t: *Table,
             if (isDefaultExpr(exprs[ci])) explicit_default = true;
         }
         if (row[ci] == .null and (omitted or explicit_default)) {
-            if (t.cols[ci].serial) row[ci] = .{ .int = 0 } else self.applyColumnDefault(t, ci, &row[ci]);
+            if (t.cols[ci].serial) row[ci] = .{ .int = 0 } else applyColumnDefault(self, t, ci, &row[ci]);
         }
     }
     for (t.cols, 0..) |c, ci| {
         if (row[ci] == .null and c.default_text.len > 0 and !c.serial) {
-            self.applyColumnDefault(t, ci, &row[ci]);
+            applyColumnDefault(self, t, ci, &row[ci]);
         }
         if (!c.not_null or row[ci] != .null) continue;
         if (c.serial or c.default_text.len > 0) continue;
-        try self.checkNotNull(t, row);
-        try self.enforceChecks(t, row);
+        try checkNotNull(self, t, row);
+        try enforceChecks(self, t, row);
     }
 }
 
-pub fn checkNotNull(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+pub fn checkNotNull(self: *Engine, t: *api.Table, row: []const api.Value) api.EngineError!void {
     for (t.cols, 0..) |c, i| {
         if (!c.not_null or i >= row.len or row[i] != .null) continue;
         var det = std.ArrayList(u8).empty;
@@ -1308,33 +1279,26 @@ pub fn checkNotNull(self: *Engine, t: *Table, row: []const Value) EngineError!vo
         det.append(self.gpa, '(') catch {};
         for (row, 0..) |v, k| {
             if (k > 0) det.appendSlice(self.gpa, ", ") catch {};
-            if (v == .null) det.appendSlice(self.gpa, "null") catch {} else det.appendSlice(self.gpa, formatValue(self.gpa, v) catch "") catch {};
+            if (v == .null) det.appendSlice(self.gpa, "null") catch {} else det.appendSlice(self.gpa, api.formatValue(self.gpa, v) catch "") catch {};
         }
         det.append(self.gpa, ')') catch {};
-        setDiag("null value in column \"{s}\" of relation \"{s}\" violates not-null constraint\nDETAIL:  Failing row contains {s}.", .{ c.name, t.name, det.items });
+        api.setDiag("null value in column \"{s}\" of relation \"{s}\" violates not-null constraint\nDETAIL:  Failing row contains {s}.", .{ c.name, t.name, det.items });
         return error.RawDdlError;
     }
 }
-const TableSnap = engine_mod.TableSnap;
-const COST_TOMB_FACTOR = engine_mod.COST_TOMB_FACTOR;
-const columnar = @import("../columnar.zig");
-const Savepoint = engine_mod.Savepoint;
-const ReclaimStats = Engine.ReclaimStats;
-const nowNs = Engine.nowNs;
-const seg_rows = engine_mod.seg_rows;
-const COST_COMPACT_ROW_NS = engine_mod.COST_COMPACT_ROW_NS;
+const columnar = @import("zhdb-columnar");
 
 pub const DeadBlocks = struct { rows: usize = 0, full: usize = 0, partial: usize = 0 };
 
 pub fn savepointCreate(self: *Engine, name: []const u8) !void {
-    var sp = Savepoint{ .name = try self.gpa.dupe(u8, name) };
+    var sp = api.Savepoint{ .name = try self.gpa.dupe(u8, name) };
     errdefer sp.deinit(self.gpa);
     var it = self.tables.valueIterator();
     while (it.next()) |tp| {
         const t = tp.*;
         if (std.mem.startsWith(u8, t.name, "pg_")) continue;
         const dn = t.deleted.items.len;
-        var sn = TableSnap{
+        var sn = api.TableSnap{
             .t = t,
             .rows_len = t.rows.items.len,
             .dead_rows = t.dead_rows,
@@ -1377,7 +1341,7 @@ pub fn savepointRollbackTo(self: *Engine, name: []const u8) void {
         while (t.ctid.items.len > t.rows.items.len) _ = t.ctid.pop();
         t.dead_rows = sn.dead_rows;
     }
-    self.invalidateCatalogs();
+    api.ddl_ops.invalidateCatalogs(self);
 }
 
 pub fn savepointRelease(self: *Engine, name: []const u8) void {
@@ -1411,13 +1375,13 @@ pub fn gcTick(self: *Engine) usize {
         var t = self.find(nm) orelse continue;
         if (t.rows.items.len == 0) {
             if (self.findColumnar(nm)) |ct| {
-                if (ct.nrows > 0 and ct.anyDeleted()) self.ensureRowsMaterialized(nm);
+                if (ct.nrows > 0 and ct.anyDeleted()) api.ddl_ops.ensureRowsMaterialized(self, nm);
             }
             t = self.find(nm) orelse continue;
         }
         if (t.rows.items.len < 64) continue;
-        const db = self.deadBlocks(t);
-        const dense = self.compactionWorthIt(nm, db);
+        const db = deadBlocks(self, t);
+        const dense = compactionWorthIt(self, nm, db);
         if (dense) {
             if (std.c.getenv("ZHDB_EXPLAIN") != null) {
                 const rows = t.rows.items.len;
@@ -1425,13 +1389,13 @@ pub fn gcTick(self: *Engine) usize {
                     nm, db.rows, rows, if (rows > 0) @as(f64, @floatFromInt(db.rows)) / @as(f64, @floatFromInt(rows)) * 100.0 else 0, db.full, db.partial,
                 });
             }
-            self.compactTable(nm);
+            compactTable(self, nm);
             reclaimed += 1;
             break;
         }
         if (t.dead_rows * 8 >= t.rows.items.len and t.dead_rows >= 64) {
-            const st = self.reclaimSegments(nm);
-            const dropped = self.truncateDeadTail(nm);
+            const st = reclaimSegments(self, nm);
+            const dropped = truncateDeadTail(self, nm);
             if (st.rows + dropped > 0) reclaimed += 1;
             break;
         }
@@ -1444,14 +1408,14 @@ pub fn maybeAutoVacuum(self: *Engine, name: []const u8) void {
     if (t.rows.items.len < 64) return;
     if (!self.background_gc and t.dead_rows * 8 >= t.rows.items.len and t.dead_rows >= 64) {
         if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[vacuum] {s}: {d} dead rows -> interior compaction\n", .{ name, t.dead_rows });
-        self.compactTable(name);
+        compactTable(self, name);
     } else if (std.c.getenv("ZHDB_EXPLAIN") != null and t.free_head < t.free_slots.items.len) {
         std.debug.print("[vacuum] {s}: keep (free segments already hold {d} reusable slots; no rewrite)\n", .{ name, t.free_slots.items.len - t.free_head });
     }
 }
 
-pub fn noteDeadSlot(self: *Engine, t: *Table, ri: usize) void {
-    const seg = ri / seg_rows;
+pub fn noteDeadSlot(self: *Engine, t: *api.Table, ri: usize) void {
+    const seg = ri / api.seg_rows;
     if (t.seg_dead.items.len <= seg) {
         const old = t.seg_dead.items.len;
         t.seg_dead.resize(self.gpa, seg + 1) catch return;
@@ -1467,9 +1431,9 @@ pub fn noteDeadSlot(self: *Engine, t: *Table, ri: usize) void {
     }
 }
 
-pub fn noteFreeSlot(self: *Engine, t: *Table, ri: usize) void {
+pub fn noteFreeSlot(self: *Engine, t: *api.Table, ri: usize) void {
     t.free_slots.append(self.gpa, @intCast(ri)) catch return;
-    const seg = ri / seg_rows;
+    const seg = ri / api.seg_rows;
     if (t.seg_free_rows.items.len <= seg) {
         const old = t.seg_free_rows.items.len;
         t.seg_free_rows.resize(self.gpa, seg + 1) catch return;
@@ -1478,7 +1442,7 @@ pub fn noteFreeSlot(self: *Engine, t: *Table, ri: usize) void {
     t.seg_free_rows.items[seg] += 1;
 }
 
-pub fn sortFreeSlots(self: *Engine, t: *Table) void {
+pub fn sortFreeSlots(self: *Engine, t: *api.Table) void {
     _ = self;
     if (t.free_head > 0) {
         const rem = t.free_slots.items[t.free_head..];
@@ -1489,14 +1453,14 @@ pub fn sortFreeSlots(self: *Engine, t: *Table) void {
     std.mem.sort(u32, t.free_slots.items, {}, std.sort.asc(u32));
 }
 
-pub fn reclaimFreeSegments(self: *Engine, t: *Table) usize {
+pub fn reclaimFreeSegments(self: *Engine, t: *api.Table) usize {
     var freed: usize = 0;
     var si: usize = 0;
     var w: usize = 0;
     while (si < t.free_segments.items.len) : (si += 1) {
         const seg = t.free_segments.items[si];
-        const lo: usize = @as(usize, seg) * seg_rows;
-        const hi: usize = @min(lo + seg_rows, t.rows.items.len);
+        const lo: usize = @as(usize, seg) * api.seg_rows;
+        const hi: usize = @min(lo + api.seg_rows, t.rows.items.len);
         const seg_len = hi - lo;
         const dcount: usize = if (seg < t.seg_dead.items.len) t.seg_dead.items[seg] else 0;
         if (lo >= hi or dcount < seg_len) {
@@ -1507,12 +1471,12 @@ pub fn reclaimFreeSegments(self: *Engine, t: *Table) usize {
         var all_dead = true;
         var ri = lo;
         while (ri < hi and all_dead) : (ri += 1) {
-            if (!isRowDeleted(t, ri)) {
+            if (!api.core_ops.isRowDeleted(t, ri)) {
                 all_dead = false;
                 break;
             }
             const xm: u64 = if (ri < t.xmax.items.len) t.xmax.items[ri] else 0;
-            if (xm != 0 and self.isInFlight(xm)) all_dead = false;
+            if (xm != 0 and api.runtime_ops.isInFlight(self, xm)) all_dead = false;
         }
         if (!all_dead) {
             t.free_segments.items[w] = seg;
@@ -1525,7 +1489,7 @@ pub fn reclaimFreeSegments(self: *Engine, t: *Table) usize {
             if (t.placeholder.len == t.cols.len and row.ptr == t.placeholder.ptr) continue;
             self.gpa.free(row);
             t.rows.items[ri] = t.placeholder;
-            self.noteFreeSlot(t, ri);
+            noteFreeSlot(self, t, ri);
             freed += 1;
         }
         if (t.seg_dead.items.len > seg) t.seg_dead.items[seg] = 0;
@@ -1534,7 +1498,7 @@ pub fn reclaimFreeSegments(self: *Engine, t: *Table) usize {
     }
     t.free_segments.items.len = w;
     if (t.dead_rows >= freed) t.dead_rows -= freed else t.dead_rows = 0;
-    if (freed > 0) self.sortFreeSlots(t);
+    if (freed > 0) sortFreeSlots(self, t);
     return freed;
 }
 
@@ -1544,7 +1508,7 @@ pub fn truncateDeadTail(self: *Engine, name: []const u8) usize {
     while (k < t.rows.items.len) : (k += 1) {
         const ri = t.rows.items.len - 1 - k;
         const xm: u64 = if (ri < t.xmax.items.len) t.xmax.items[ri] else 0;
-        const dead = isRowDeleted(t, ri) or (xm != 0 and !self.isInFlight(xm));
+        const dead = api.core_ops.isRowDeleted(t, ri) or (xm != 0 and !api.runtime_ops.isInFlight(self, xm));
         if (!dead) break;
     }
     if (k == 0) return 0;
@@ -1578,7 +1542,7 @@ pub fn truncateDeadTail(self: *Engine, name: []const u8) usize {
     t.free_head = 0;
     t.seg_free_rows.clearRetainingCapacity();
     for (t.free_slots.items) |slot| {
-        si = slot / seg_rows;
+        si = slot / api.seg_rows;
         if (t.seg_free_rows.items.len <= si) {
             const old = t.seg_free_rows.items.len;
             t.seg_free_rows.resize(self.gpa, si + 1) catch break;
@@ -1592,23 +1556,23 @@ pub fn truncateDeadTail(self: *Engine, name: []const u8) usize {
     return k;
 }
 
-pub fn reclaimSegments(self: *Engine, name: []const u8) ReclaimStats {
-    var st = ReclaimStats{};
+pub fn reclaimSegments(self: *Engine, name: []const u8) Engine.ReclaimStats {
+    var st = Engine.ReclaimStats{};
     const t = self.find(name) orelse return st;
     for (t.free_segments.items) |seg| {
-        const lo: usize = @as(usize, seg) * seg_rows;
-        const hi: usize = @min(lo + seg_rows, t.rows.items.len);
+        const lo: usize = @as(usize, seg) * api.seg_rows;
+        const hi: usize = @min(lo + api.seg_rows, t.rows.items.len);
         st.segments += 1;
         var ri = lo;
         while (ri < hi) : (ri += 1) {
-            if (!isRowDeleted(t, ri)) continue;
+            if (!api.core_ops.isRowDeleted(t, ri)) continue;
             const row = t.rows.items[ri];
             if (t.placeholder.len == t.cols.len and row.ptr == t.placeholder.ptr) continue;
             const xm: u64 = if (ri < t.xmax.items.len) t.xmax.items[ri] else 0;
-            if (xm != 0 and self.isInFlight(xm)) continue;
+            if (xm != 0 and api.runtime_ops.isInFlight(self, xm)) continue;
             self.gpa.free(row);
             t.rows.items[ri] = t.placeholder;
-            self.noteFreeSlot(t, ri);
+            noteFreeSlot(self, t, ri);
             st.rows += 1;
         }
         if (t.seg_dead.items.len > seg) t.seg_dead.items[seg] = 0;
@@ -1616,14 +1580,14 @@ pub fn reclaimSegments(self: *Engine, name: []const u8) ReclaimStats {
     }
     t.free_segments.clearRetainingCapacity();
     if (t.dead_rows >= st.rows) t.dead_rows -= st.rows else t.dead_rows = 0;
-    if (st.rows > 0) self.sortFreeSlots(t);
+    if (st.rows > 0) sortFreeSlots(self, t);
     return st;
 }
 
 pub fn compactTable(self: *Engine, name: []const u8) void {
     const t = self.find(name) orelse return;
     const rows_before = t.rows.items.len;
-    const t_start = nowNs();
+    const t_start = api.runtime_ops.nowNs();
     self.wb_full = true;
     self.wb_dirty.clearRetainingCapacity();
     const had_tomb = t.deleted.items.len > 0;
@@ -1635,7 +1599,7 @@ pub fn compactTable(self: *Engine, name: []const u8) void {
     remap.resize(self.gpa, t.rows.items.len) catch {};
     @memset(remap.items, 0xFFFF_FFFF);
     for (t.rows.items, 0..) |row, ri| {
-        const dead = isRowDeleted(t, ri) or (ri < t.xmax.items.len and t.xmax.items[ri] != 0 and !self.isInFlight(t.xmax.items[ri]));
+        const dead = api.core_ops.isRowDeleted(t, ri) or (ri < t.xmax.items.len and t.xmax.items[ri] != 0 and !api.runtime_ops.isInFlight(self, t.xmax.items[ri]));
         if (dead) {
             if (t.placeholder.len != t.cols.len or row.ptr != t.placeholder.ptr) self.gpa.free(row);
             continue;
@@ -1645,7 +1609,7 @@ pub fn compactTable(self: *Engine, name: []const u8) void {
         if (ri < t.xmin.items.len) t.xmin.items[w] = t.xmin.items[ri];
         if (ri < t.xmax.items.len) {
             const xm = t.xmax.items[ri];
-            t.xmax.items[w] = if (xm != 0 and self.isInFlight(xm)) xm else 0;
+            t.xmax.items[w] = if (xm != 0 and api.runtime_ops.isInFlight(self, xm)) xm else 0;
         }
         w += 1;
     }
@@ -1687,13 +1651,13 @@ pub fn compactTable(self: *Engine, name: []const u8) void {
     }
     for (t.rows.items, 0..) |row, ri| {
         for (0..t.cols.len) |ci| {
-            if (row[ci] == .null) tableSetNull(self.gpa, t, ci, ri, true) catch {};
+            if (row[ci] == .null) api.core_ops.tableSetNull(self.gpa, t, ci, ri, true) catch {};
         }
     }
     self.index_remap = remap.items;
     defer self.index_remap = null;
     self.buildColumnar(name) catch {};
-    const dt = nowNs() - t_start;
+    const dt = api.runtime_ops.nowNs() - t_start;
     if (rows_before > 0 and dt > 0) {
         const sample = @as(f64, @floatFromInt(dt)) / @as(f64, @floatFromInt(rows_before));
         const alpha: f64 = if (self.compact_samples < 4) 0.5 else 0.2;
@@ -1718,7 +1682,7 @@ pub fn learnAlpha(self: *Engine) f64 {
 pub fn learnWrite(self: *Engine, bytes: usize, ns: anytype) void {
     if (bytes == 0 or std.c.getenv("ZHDB_WB_NO_LEARN") != null) return;
     const sample = @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(bytes));
-    const a = self.learnAlpha();
+    const a = learnAlpha(self);
     self.wb_write_ns_byte = std.math.clamp((1.0 - a) * self.wb_write_ns_byte + a * sample, 0.05, 50.0);
     self.wb_samples += 1;
     self.costs_dirty = true;
@@ -1727,7 +1691,7 @@ pub fn learnWrite(self: *Engine, bytes: usize, ns: anytype) void {
 pub fn learnEncode(self: *Engine, rows: usize, ns: anytype) void {
     if (rows == 0 or std.c.getenv("ZHDB_WB_NO_LEARN") != null) return;
     const sample = @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(rows));
-    const a = self.learnAlpha();
+    const a = learnAlpha(self);
     self.wb_encode_ns_row = std.math.clamp((1.0 - a) * self.wb_encode_ns_row + a * sample, 1.0, 2000.0);
     self.wb_samples += 1;
     self.costs_dirty = true;
@@ -1736,7 +1700,7 @@ pub fn learnEncode(self: *Engine, rows: usize, ns: anytype) void {
 pub fn noteReplaySample(self: *Engine, rows: usize, ns: anytype) void {
     if (rows == 0 or std.c.getenv("ZHDB_WB_NO_LEARN") != null) return;
     const sample = @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(rows));
-    const a = self.learnAlpha();
+    const a = learnAlpha(self);
     self.wb_replay_ns_row = std.math.clamp((1.0 - a) * self.wb_replay_ns_row + a * sample, 5.0, 20000.0);
     self.wb_samples += 1;
     self.costs_dirty = true;
@@ -1787,19 +1751,19 @@ pub fn refreshWbTrailer(self: *Engine, io: std.Io, path: []const u8) void {
 
 pub fn checkpointCosts(self: *Engine, io: std.Io) void {
     if (!self.costs_dirty) return;
-    const now = nowNs();
+    const now = api.runtime_ops.nowNs();
     if (self.last_cost_save_ns != 0 and now >= self.last_cost_save_ns and now - self.last_cost_save_ns < 1_000_000_000) return;
-    self.flushCostsNow(io, now);
+    flushCostsNow(self, io, now);
 }
 
 pub fn flushCosts(self: *Engine, io: std.Io) void {
     if (!self.costs_dirty) return;
-    self.flushCostsNow(io, nowNs());
+    flushCostsNow(self, io, api.runtime_ops.nowNs());
 }
 
 pub fn flushCostsNow(self: *Engine, io: std.Io, now: u64) void {
     const path = self.snapshot_path orelse return;
-    self.refreshWbTrailer(io, path);
+    refreshWbTrailer(self, io, path);
     self.costs_dirty = false;
     self.last_cost_save_ns = now;
     if (std.c.getenv("ZHDB_EXPLAIN") != null) {
@@ -1948,9 +1912,9 @@ pub fn saveSnapshotFile(self: *Engine, io: std.Io, gpa: std.mem.Allocator, table
             const w0 = std.Io.Clock.now(.awake, io).nanoseconds;
             try f.writeStreamingAll(io, buf.items);
             const w1 = std.Io.Clock.now(.awake, io).nanoseconds;
-            self.learnEncode(n_dirty, a1 - a0);
-            self.learnWrite(buf.items.len, w1 - w0);
-            self.refreshWbTrailer(io, path);
+            learnEncode(self, n_dirty, a1 - a0);
+            learnWrite(self, buf.items.len, w1 - w0);
+            refreshWbTrailer(self, io, path);
             self.wb_dirty.clearRetainingCapacity();
             if (std.c.getenv("ZHDB_EXPLAIN") != null) {
                 const dt = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - t0)) / 1e6;
@@ -1978,9 +1942,9 @@ pub fn saveSnapshotFile(self: *Engine, io: std.Io, gpa: std.mem.Allocator, table
     const w0 = std.Io.Clock.now(.awake, io).nanoseconds;
     try f.writeStreamingAll(io, buf.items);
     const w1 = std.Io.Clock.now(.awake, io).nanoseconds;
-    self.learnEncode(t.nrows, e1 - e0);
-    self.learnWrite(buf.items.len, w1 - w0);
-    self.refreshWbTrailer(io, path);
+    learnEncode(self, t.nrows, e1 - e0);
+    learnWrite(self, buf.items.len, w1 - w0);
+    refreshWbTrailer(self, io, path);
     self.wb_dirty.clearRetainingCapacity();
     self.wb_full = false;
     std.Io.Dir.cwd().deleteFile(io, dpath) catch {};
@@ -1995,15 +1959,15 @@ pub fn compactIfDense(self: *Engine, name: []const u8, dead_hint: usize) usize {
     const rows = t.rows.items.len;
     const dead = @max(t.dead_rows, dead_hint);
     if (rows < 64 or dead == 0) return 0;
-    self.calibrateCostsFor(self.findColumnar(name));
+    api.runtime_ops.calibrateCostsFor(self, self.findColumnar(name));
     var q: f64 = 20;
-    const observed: f64 = @floatFromInt(self.scansOf(name));
+    const observed: f64 = @floatFromInt(api.runtime_ops.scansOf(self, name));
     if (observed > q) q = observed;
     if (std.c.getenv("ZHDB_COMPACT_Q")) |v| q = std.fmt.parseFloat(f64, std.mem.span(v)) catch q;
     const n: f64 = @floatFromInt(rows);
     const d: f64 = @floatFromInt(dead);
-    const rewrite_cost = n * COST_COMPACT_ROW_NS;
-    const scan_penalty = d * self.cost_scan_row * COST_TOMB_FACTOR;
+    const rewrite_cost = n * api.COST_COMPACT_ROW_NS;
+    const scan_penalty = d * self.cost_scan_row * api.COST_TOMB_FACTOR;
     const should = scan_penalty * q > rewrite_cost;
     if (std.c.getenv("ZHDB_EXPLAIN") != null) {
         std.debug.print("[vacuum] {s}: dead={d}/{d} ({d:.1}%) penalty/scan={d:.2} ms expected={d:.0} ms rewrite={d:.1} ms q={d:.0} (observed={d}) -> {s}\n", .{
@@ -2015,31 +1979,31 @@ pub fn compactIfDense(self: *Engine, name: []const u8, dead_hint: usize) usize {
             scan_penalty * q / 1e6,
             rewrite_cost / 1e6,
             q,
-            self.scansOf(name),
+            api.runtime_ops.scansOf(self, name),
             if (should) "compact" else "keep",
         });
     }
     if (!should) return 0;
     const before = rows;
-    self.compactTable(name);
+    compactTable(self, name);
     const after = (self.find(name) orelse return 0).rows.items.len;
     return before - after;
 }
 
-pub fn deadBlocks(self: *Engine, t: *Table) DeadBlocks {
+pub fn deadBlocks(self: *Engine, t: *api.Table) DeadBlocks {
     var rows: usize = 0;
     var full: usize = 0;
     var partial: usize = 0;
-    const nb = (t.rows.items.len + seg_rows - 1) / seg_rows;
+    const nb = (t.rows.items.len + api.seg_rows - 1) / api.seg_rows;
     var b: usize = 0;
     while (b < nb) : (b += 1) {
-        const r0 = b * seg_rows;
-        const r1 = @min(r0 + seg_rows, t.rows.items.len);
+        const r0 = b * api.seg_rows;
+        const r1 = @min(r0 + api.seg_rows, t.rows.items.len);
         var dead: usize = 0;
         var ri = r0;
         while (ri < r1) : (ri += 1) {
             const xm: u64 = if (ri < t.xmax.items.len) t.xmax.items[ri] else 0;
-            const d = isRowDeleted(t, ri) or (xm != 0 and !self.isInFlight(xm));
+            const d = api.core_ops.isRowDeleted(t, ri) or (xm != 0 and !api.runtime_ops.isInFlight(self, xm));
             if (d) dead += 1;
         }
         rows += dead;
@@ -2055,28 +2019,28 @@ pub fn compactionWorthIt(self: *Engine, name: []const u8, db: DeadBlocks) bool {
     const t = self.find(name) orelse return false;
     const rows = t.rows.items.len;
     if (rows < 64) return false;
-    self.calibrateCostsFor(self.findColumnar(name));
+    api.runtime_ops.calibrateCostsFor(self, self.findColumnar(name));
     var q: f64 = 20;
-    const observed: f64 = @floatFromInt(self.scansOf(name));
+    const observed: f64 = @floatFromInt(api.runtime_ops.scansOf(self, name));
     if (observed > q) q = observed;
     if (std.c.getenv("ZHDB_COMPACT_Q")) |v| q = std.fmt.parseFloat(f64, std.mem.span(v)) catch q;
-    const nb = (rows + seg_rows - 1) / seg_rows;
+    const nb = (rows + api.seg_rows - 1) / api.seg_rows;
     var should = false;
     var b: usize = 0;
     while (b < nb) : (b += 1) {
-        const r0 = b * seg_rows;
-        const r1 = @min(r0 + seg_rows, rows);
+        const r0 = b * api.seg_rows;
+        const r1 = @min(r0 + api.seg_rows, rows);
         var dead: usize = 0;
         var ri = r0;
         while (ri < r1) : (ri += 1) {
             const xm: u64 = if (ri < t.xmax.items.len) t.xmax.items[ri] else 0;
-            if (isRowDeleted(t, ri) or (xm != 0 and !self.isInFlight(xm))) dead += 1;
+            if (api.core_ops.isRowDeleted(t, ri) or (xm != 0 and !api.runtime_ops.isInFlight(self, xm))) dead += 1;
         }
         if (dead == 0) continue;
         const blen: f64 = @floatFromInt(r1 - r0);
         const d: f64 = @floatFromInt(dead);
         const rewrite_b = blen * self.compact_row_ns;
-        const scan_b = d * self.cost_scan_row * COST_TOMB_FACTOR * q;
+        const scan_b = d * self.cost_scan_row * api.COST_TOMB_FACTOR * q;
         const space_b = (d / blen) * rewrite_b;
         const block_pays = dead >= (r1 - r0) or scan_b + space_b > rewrite_b;
         if (block_pays) should = true;
@@ -2098,7 +2062,7 @@ pub fn compactionWorthIt(self: *Engine, name: []const u8, db: DeadBlocks) bool {
         var total_dead: usize = 0;
         for (0..rows) |ri| {
             const xm: u64 = if (ri < t.xmax.items.len) t.xmax.items[ri] else 0;
-            if (isRowDeleted(t, ri) or (xm != 0 and !self.isInFlight(xm))) total_dead += 1;
+            if (api.core_ops.isRowDeleted(t, ri) or (xm != 0 and !api.runtime_ops.isInFlight(self, xm))) total_dead += 1;
         }
         std.debug.print("[gc] {s}: dead={d}/{d} q={d:.0} -> keep (no block pays off)\n", .{ name, total_dead, rows, q });
     }
@@ -2117,45 +2081,45 @@ pub fn markVacuumSize(self: *Engine, n: []const u8) void {
     self.zero_size.put(k, {}) catch {};
 }
 
-pub fn execVacuum(self: *Engine, name: ?[]const u8) EngineError!Result {
+pub fn execVacuum(self: *Engine, name: ?[]const u8) api.EngineError!api.Result {
     if (name) |n| {
-        self.execMaintenance(n, 1);
-        self.ensureRowsMaterialized(n);
-        const db = if (self.find(n)) |tt| self.deadBlocks(tt) else DeadBlocks{};
-        var st = self.reclaimSegments(n);
-        const dropped = self.truncateDeadTail(n);
+        api.ddl_ops.execMaintenance(self, n, 1);
+        api.ddl_ops.ensureRowsMaterialized(self, n);
+        const db = if (self.find(n)) |tt| deadBlocks(self, tt) else DeadBlocks{};
+        var st = reclaimSegments(self, n);
+        const dropped = truncateDeadTail(self, n);
         var block_compact = false;
         const compacted = if (db.full > 0) blk: {
             block_compact = true;
-            self.compactTable(n);
+            compactTable(self, n);
             break :blk 1;
-        } else self.compactIfDense(n, db.rows);
+        } else compactIfDense(self, n, db.rows);
         if (compacted > 0 and std.c.getenv("ZHDB_EXPLAIN") != null) {
             std.debug.print("[vacuum] {s}: {s} ({d} rows)\n", .{
                 n, if (block_compact) "block compaction" else "compacted interior", compacted,
             });
         }
-        st.blocks_dropped = (dropped + seg_rows - 1) / seg_rows;
+        st.blocks_dropped = (dropped + api.seg_rows - 1) / api.seg_rows;
         if (dropped > 0) st.rows += dropped;
         if (std.c.getenv("ZHDB_EXPLAIN") != null) std.debug.print("[vacuum] {s}: segments={d} rows={d} tail_rows={d} blocks_dropped={d}\n", .{ n, st.segments, st.rows - dropped, dropped, st.blocks_dropped });
-        self.markVacuumSize(n);
+        markVacuumSize(self, n);
         return .{ .affected = 0 };
     }
     var it = self.tables.iterator();
     while (it.next()) |e| {
         const nm = e.value_ptr.*.name;
         if (std.mem.startsWith(u8, nm, "pg_")) continue;
-        self.ensureRowsMaterialized(nm);
-        const db = if (self.find(nm)) |tt| self.deadBlocks(tt) else DeadBlocks{};
-        const st = self.reclaimSegments(nm);
-        const dropped = self.truncateDeadTail(nm);
-        self.markVacuumSize(nm);
+        api.ddl_ops.ensureRowsMaterialized(self, nm);
+        const db = if (self.find(nm)) |tt| deadBlocks(self, tt) else DeadBlocks{};
+        const st = reclaimSegments(self, nm);
+        const dropped = truncateDeadTail(self, nm);
+        markVacuumSize(self, nm);
         var block_compact = false;
         const comp = if (db.full > 0) blk: {
             block_compact = true;
-            self.compactTable(nm);
+            compactTable(self, nm);
             break :blk 1;
-        } else self.compactIfDense(nm, db.rows);
+        } else compactIfDense(self, nm, db.rows);
         if (comp > 0 and std.c.getenv("ZHDB_EXPLAIN") != null) {
             std.debug.print("[vacuum] {s}: {s} ({d} rows)\n", .{
                 nm,
@@ -2171,10 +2135,10 @@ pub fn execVacuum(self: *Engine, name: ?[]const u8) EngineError!Result {
 /// CHECK constraints recorded at DDL time (raw expression text) are evaluated
 /// against the new row here; checkNotNull is called from every INSERT/UPDATE
 /// path, so attaching it there gives uniform enforcement.
-pub fn enforceChecks(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+pub fn enforceChecks(self: *Engine, t: *api.Table, row: []const api.Value) api.EngineError!void {
     // Foreign keys are independent of CHECK constraints: evaluate them before
     // the "no checks" fast return.
-    try self.enforceForeignKeys(t, row);
+    try enforceForeignKeys(self, t, row);
     if (self.checks.count() == 0) return;
     var it = self.checks.iterator();
     while (it.next()) |e| {
@@ -2193,7 +2157,7 @@ pub fn enforceChecks(self: *Engine, t: *Table, row: []const Value) EngineError!v
             else => true,
         };
         if (!ok) {
-            setDiag("new row for relation \"{s}\" violates check constraint \"{s}\"", .{ t.name, e.key_ptr.* });
+            api.setDiag("new row for relation \"{s}\" violates check constraint \"{s}\"", .{ t.name, e.key_ptr.* });
             return error.RawDdlError;
         }
     }
@@ -2203,18 +2167,18 @@ fn fkBase(n: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, n, '.')) |d| n[d + 1 ..] else n;
 }
 
-pub fn enforceForeignKeys(self: *Engine, t: *Table, row: []const Value) EngineError!void {
+pub fn enforceForeignKeys(self: *Engine, t: *api.Table, row: []const api.Value) api.EngineError!void {
     if (self.fks.items.len == 0) return;
     for (self.fks.items) |fk| {
         if (!std.ascii.eqlIgnoreCase(fkBase(fk.child), fkBase(t.name))) continue;
-        const cci = findCol(t, fk.child_col) orelse continue;
+        const cci = api.core_ops.findCol(t, fk.child_col) orelse continue;
         if (cci >= row.len or row[cci] == .null) continue;
         const pname = if (self.find(fk.parent) != null) fk.parent else fkBase(fk.parent);
         const pt = self.find(pname) orelse continue;
-        const pci = findCol(pt, fk.parent_col) orelse continue;
+        const pci = api.core_ops.findCol(pt, fk.parent_col) orelse continue;
         var found = false;
         for (pt.rows.items, 0..) |prow, pri| {
-            if (isRowDeleted(pt, pri)) continue;
+            if (api.core_ops.isRowDeleted(pt, pri)) continue;
             if (pci < prow.len and std.meta.eql(prow[pci], row[cci])) {
                 found = true;
                 break;
@@ -2227,7 +2191,7 @@ pub fn enforceForeignKeys(self: *Engine, t: *Table, row: []const Value) EngineEr
                     var ri: usize = 0;
                     while (ri < ct.nrows) : (ri += 1) {
                         if (ct.isNull(pi, ri)) continue;
-                        const pv: Value = switch (ct.data[pi]) {
+                        const pv: api.Value = switch (ct.data[pi]) {
                             .ints, .ints8, .ints16, .ints32 => .{ .int = ct.data[pi].intAt(ri) },
                             .floats => |a| .{ .float = a[ri] },
                             .strs => |sd| .{ .text = sd.at(ri) },
@@ -2241,7 +2205,7 @@ pub fn enforceForeignKeys(self: *Engine, t: *Table, row: []const Value) EngineEr
             }
         }
         if (!found) {
-            setDiag("insert or update on table \"{s}\" violates foreign key constraint \"{s}_{s}_fkey\"\nDETAIL:  Key is not present in table \"{s}\"", .{ t.name, t.name, fk.child_col, fk.parent });
+            api.setDiag("insert or update on table \"{s}\" violates foreign key constraint \"{s}_{s}_fkey\"\nDETAIL:  Key is not present in table \"{s}\"", .{ t.name, t.name, fk.child_col, fk.parent });
             return error.RawDdlError;
         }
     }

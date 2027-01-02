@@ -1,19 +1,12 @@
 const std = @import("std");
-const engine_mod = @import("../engine.zig");
-const sql = @import("../sql.zig");
-const Value = engine_mod.Value;
-const Column = engine_mod.Column;
-const Table = engine_mod.Table;
-const ColType = engine_mod.ColType;
-const EngineError = engine_mod.EngineError;
-const isAggName = engine_mod.isAggName;
-const setDiag = engine_mod.setDiag;
+const api = @import("../engine.zig");
+const sql = @import("zhdb-sql");
 
-pub fn findCol(t: *Table, name: []const u8) ?usize {
+pub fn findCol(t: *api.Table, name: []const u8) ?usize {
     return findColSlice(t.cols, name);
 }
 
-pub fn findColSlice(cols: []Column, name: []const u8) ?usize {
+pub fn findColSlice(cols: []api.Column, name: []const u8) ?usize {
     const dot = std.mem.lastIndexOfScalar(u8, name, '.');
     for (cols, 0..) |c, i| {
         if (dot) |d| {
@@ -62,7 +55,7 @@ pub fn colName(e: *sql.Expr) ?[]const u8 {
     };
 }
 
-pub fn keyHash(v: Value) u64 {
+pub fn keyHash(v: api.Value) u64 {
     return switch (v) {
         .int => |i| std.hash.Wyhash.hash(0, std.mem.asBytes(&i)),
         .uint => |i| std.hash.Wyhash.hash(6, std.mem.asBytes(&i)),
@@ -73,7 +66,7 @@ pub fn keyHash(v: Value) u64 {
     };
 }
 
-pub fn appendKey(alloc: std.mem.Allocator, key: *std.ArrayList(u8), v: Value) !void {
+pub fn appendKey(alloc: std.mem.Allocator, key: *std.ArrayList(u8), v: api.Value) !void {
     switch (v) {
         .null => try key.appendSlice(alloc, "N"),
         .int => |i| {
@@ -103,7 +96,7 @@ pub fn appendKey(alloc: std.mem.Allocator, key: *std.ArrayList(u8), v: Value) !v
     try key.append(alloc, 0x1f);
 }
 
-pub fn keyCol(t: *Table, e: *sql.Expr) ?usize {
+pub fn keyCol(t: *api.Table, e: *sql.Expr) ?usize {
     return switch (e.*) {
         .column => |n| blk: {
             for (t.cols, 0..) |c, i| {
@@ -116,7 +109,7 @@ pub fn keyCol(t: *Table, e: *sql.Expr) ?usize {
     };
 }
 
-pub fn typeName(ty: ColType) []const u8 {
+pub fn typeName(ty: api.ColType) []const u8 {
     return switch (ty) {
         .int => "int",
         .boolean => "boolean",
@@ -125,14 +118,14 @@ pub fn typeName(ty: ColType) []const u8 {
     };
 }
 
-pub fn tableIsNull(t: *const Table, ci: usize, ri: usize) bool {
+pub fn tableIsNull(t: *const api.Table, ci: usize, ri: usize) bool {
     if (t.nulls.len <= ci) return false;
     const bits = t.nulls[ci] orelse return false;
     if (ri / 8 >= bits.len) return false;
     return (bits[ri / 8] >> @intCast(ri % 8)) & 1 == 0;
 }
 
-pub fn tableSetNull(a: std.mem.Allocator, t: *Table, ci: usize, ri: usize, is_null: bool) !void {
+pub fn tableSetNull(a: std.mem.Allocator, t: *api.Table, ci: usize, ri: usize, is_null: bool) !void {
     if (t.nulls.len <= ci) return;
     if (t.nulls[ci] == null) {
         if (!is_null) return;
@@ -156,7 +149,7 @@ pub fn tableSetNull(a: std.mem.Allocator, t: *Table, ci: usize, ri: usize, is_nu
     }
 }
 
-pub fn storedSentinel(ty: ColType) Value {
+pub fn storedSentinel(ty: api.ColType) api.Value {
     return switch (ty) {
         .float => .{ .float = 0 },
         .text, .date, .timestamp => .{ .text = "" },
@@ -164,8 +157,8 @@ pub fn storedSentinel(ty: ColType) Value {
     };
 }
 
-pub fn materializeRow(alloc: std.mem.Allocator, t: *const Table, ri: usize) ![]Value {
-    const row = try alloc.alloc(Value, t.cols.len);
+pub fn materializeRow(alloc: std.mem.Allocator, t: *const api.Table, ri: usize) ![]api.Value {
+    const row = try alloc.alloc(api.Value, t.cols.len);
     @memcpy(row, t.rows.items[ri]);
     var ci: usize = 0;
     while (ci < t.cols.len) : (ci += 1) {
@@ -181,7 +174,7 @@ pub fn materializeRow(alloc: std.mem.Allocator, t: *const Table, ri: usize) ![]V
     return row;
 }
 
-pub fn ctIdOf(t: *const Table, ri: usize) u32 {
+pub fn ctIdOf(t: *const api.Table, ri: usize) u32 {
     if (ri < t.ctid.items.len) return t.ctid.items[ri];
     return @intCast(ri);
 }
@@ -190,8 +183,8 @@ pub fn ctIdOf(t: *const Table, ri: usize) u32 {
 /// truth for NULLs, so raw row cells (typed sentinels such as "" or 0) must be
 /// converted to `.null` here; copying rows verbatim silently turns NULL into an
 /// empty string / zero after a join. Either side may be null for outer rows.
-pub fn joinRow(gpa: std.mem.Allocator, lt: *Table, lri: ?usize, rt: *Table, rri: ?usize) ![]Value {
-    const row = try gpa.alloc(Value, lt.cols.len + rt.cols.len);
+pub fn joinRow(gpa: std.mem.Allocator, lt: *api.Table, lri: ?usize, rt: *api.Table, rri: ?usize) ![]api.Value {
+    const row = try gpa.alloc(api.Value, lt.cols.len + rt.cols.len);
     var ci: usize = 0;
     while (ci < lt.cols.len) : (ci += 1) {
         row[ci] = if (lri) |ri| cellValueFromRow(lt, ci, ri) else .null;
@@ -204,7 +197,7 @@ pub fn joinRow(gpa: std.mem.Allocator, lt: *Table, lri: ?usize, rt: *Table, rri:
 
 /// Mirrors `.null` cells back into a table's null bitmap after rows were built
 /// from another source (join temp tables), matching dml's insert bookkeeping.
-pub fn syncNullsFromRows(gpa: std.mem.Allocator, t: *Table) void {
+pub fn syncNullsFromRows(gpa: std.mem.Allocator, t: *api.Table) void {
     for (t.rows.items, 0..) |row, ri| {
         for (row, 0..) |v, ci| {
             if (v == .null) tableSetNull(gpa, t, ci, ri, true) catch {};
@@ -212,7 +205,7 @@ pub fn syncNullsFromRows(gpa: std.mem.Allocator, t: *Table) void {
     }
 }
 
-pub fn ensureVersionArrays(gpa: std.mem.Allocator, t: *Table) !void {
+pub fn ensureVersionArrays(gpa: std.mem.Allocator, t: *api.Table) !void {
     const n = t.rows.items.len;
     if (t.ctid.items.len < n) {
         const old = t.ctid.items.len;
@@ -246,12 +239,12 @@ pub fn ensureVersionArrays(gpa: std.mem.Allocator, t: *Table) !void {
     }
 }
 
-pub fn appendStoredRow(gpa: std.mem.Allocator, t: *Table, vals: []const Value) !usize {
-    const row = try gpa.alloc(Value, t.cols.len);
+pub fn appendStoredRow(gpa: std.mem.Allocator, t: *api.Table, vals: []const api.Value) !usize {
+    const row = try gpa.alloc(api.Value, t.cols.len);
     errdefer gpa.free(row);
     var ci: usize = 0;
     while (ci < t.cols.len) : (ci += 1) {
-        const v: Value = if (ci < vals.len) vals[ci] else defaultValue(t.cols[ci].ty);
+        const v: api.Value = if (ci < vals.len) vals[ci] else defaultValue(t.cols[ci].ty);
         row[ci] = if (v == .null) storedSentinel(t.cols[ci].ty) else v;
     }
     const ri = t.rows.items.len;
@@ -280,7 +273,7 @@ pub fn appendStoredRow(gpa: std.mem.Allocator, t: *Table, vals: []const Value) !
     return ri;
 }
 
-pub fn cellValueFromRow(t: *Table, ci: usize, ri: usize) Value {
+pub fn cellValueFromRow(t: *api.Table, ci: usize, ri: usize) api.Value {
     if (tableIsNull(t, ci, ri)) return .null;
     if (ri < t.rows.items.len) {
         const v = t.rows.items[ri][ci];
@@ -290,7 +283,7 @@ pub fn cellValueFromRow(t: *Table, ci: usize, ri: usize) Value {
     return .null;
 }
 
-pub fn isRowDeleted(t: *const Table, ri: usize) bool {
+pub fn isRowDeleted(t: *const api.Table, ri: usize) bool {
     return ri < t.deleted.items.len and t.deleted.items[ri] != 0;
 }
 
@@ -348,7 +341,7 @@ pub fn anyAggregate(items: []sql.SelectItem) bool {
 pub fn exprHasAgg(e: *sql.Expr) bool {
     return switch (e.*) {
         .call => |c| blk: {
-            if (isAggName(c.name)) break :blk true;
+            if (api.isAggName(c.name)) break :blk true;
             for (c.args) |a| if (exprHasAgg(a)) break :blk true;
             break :blk false;
         },
@@ -418,24 +411,24 @@ pub fn referencesQualifier(e: *sql.Expr, table: []const u8, alias: []const u8) b
     }
 }
 
-pub fn rejectBareColumns(e: *sql.Expr, cols: []Column) EngineError!void {
+pub fn rejectBareColumns(e: *sql.Expr, cols: []api.Column) api.EngineError!void {
     switch (e.*) {
         .column => |n| {
             const i = findColSlice(cols, n);
             const src = if (i) |idx| cols[idx].source else "";
             const base = if (std.mem.lastIndexOfScalar(u8, n, '.')) |d| n[d + 1 ..] else n;
-            if (src.len > 0) setDiag("column \"{s}.{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{ src, base }) else setDiag("column \"{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{base});
+            if (src.len > 0) api.setDiag("column \"{s}.{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{ src, base }) else api.setDiag("column \"{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{base});
             return error.UngroupedColumn;
         },
         .column_idx => |c| {
             const i = if (c.idx < cols.len) @as(?usize, c.idx) else null;
             const src = if (i) |idx| cols[idx].source else "";
             const base = if (std.mem.lastIndexOfScalar(u8, c.name, '.')) |d| c.name[d + 1 ..] else c.name;
-            if (src.len > 0) setDiag("column \"{s}.{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{ src, base }) else setDiag("column \"{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{base});
+            if (src.len > 0) api.setDiag("column \"{s}.{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{ src, base }) else api.setDiag("column \"{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{base});
             return error.UngroupedColumn;
         },
         .call => |c| {
-            if (isAggName(c.name)) return;
+            if (api.isAggName(c.name)) return;
             for (c.args) |a| try rejectBareColumns(a, cols);
         },
         .binary => |b| {
@@ -473,7 +466,7 @@ pub fn rejectBareColumns(e: *sql.Expr, cols: []Column) EngineError!void {
     }
 }
 
-pub fn defaultValue(ty: ColType) Value {
+pub fn defaultValue(ty: api.ColType) api.Value {
     return switch (ty) {
         .int => .{ .int = 0 },
         .float => .{ .float = 0 },
@@ -481,78 +474,16 @@ pub fn defaultValue(ty: ColType) Value {
         .boolean => .{ .boolean = false },
     };
 }
-const parseDec = engine_mod.parseDec;
-const decText = engine_mod.decText;
-const canonNumericText = engine_mod.canonNumericText;
-const numericAddSub = engine_mod.numericAddSub;
-const numericMulInt = engine_mod.numericMulInt;
-const numericToInt = engine_mod.numericToInt;
-const parseMacaddr = engine_mod.parseMacaddr;
-const formatMacaddr = engine_mod.formatMacaddr;
-const parseMacaddr8 = engine_mod.parseMacaddr8;
-const formatMacaddr8 = engine_mod.formatMacaddr8;
-const parseUuid = engine_mod.parseUuid;
-const formatUuid = engine_mod.formatUuid;
-const parseTimestampLoose = engine_mod.parseTimestampLoose;
-const formatTimestamp = engine_mod.formatTimestamp;
-const parseTimeRaw = engine_mod.parseTimeRaw;
-const formatTime = engine_mod.formatTime;
-const parseTimetzText = engine_mod.parseTimetzText;
-const formatTimetz = engine_mod.formatTimetz;
-const regexMatch = engine_mod.regexMatch;
-const likeMatch = engine_mod.likeMatch;
-const likeMatchCi = engine_mod.likeMatchCi;
-const inputErrorInfo = engine_mod.inputErrorInfo;
-const castJsonpath = engine_mod.castJsonpath;
-const parsePgArray = engine_mod.parsePgArray;
-const formatGeomNum = engine_mod.formatGeomNum;
-const parsePoint = engine_mod.parsePoint;
-const formatPoint = engine_mod.formatPoint;
-const parseBox = engine_mod.parseBox;
-const parseLseg = engine_mod.parseLseg;
-const parsePath = engine_mod.parsePath;
-const parseLine = engine_mod.parseLine;
-const parseCircle = engine_mod.parseCircle;
-const formatLseg = engine_mod.formatLseg;
-const formatLine = engine_mod.formatLine;
-const formatCircle = engine_mod.formatCircle;
-const parseXidText = engine_mod.parseXidText;
-const formatMoney = engine_mod.formatMoney;
-const moneyCents = engine_mod.moneyCents;
 const text_mod = @import("text");
 const geometry = @import("geometry");
 const hex_mod = @import("hex");
-const parsePgLsn = engine_mod.parsePgLsn;
-const canonSnapshot = engine_mod.canonSnapshot;
 const fpeq = geometry.fpeq;
 const fpgt = geometry.fpgt;
 const fplt = geometry.fplt;
-const formatPgLsn = engine_mod.formatPgLsn;
-const parseMoney = engine_mod.parseMoney;
-const parseIntervalSecs = engine_mod.parseIntervalSecs;
-const findFloatOverflow = engine_mod.findFloatOverflow;
-const isNumericTypeName = engine_mod.isNumericTypeName;
-const parseOidText = engine_mod.parseOidText;
-const mapCaseStr = engine_mod.mapCaseStr;
-const isMoneyText = engine_mod.isMoneyText;
-const parseTypedInt = engine_mod.parseTypedInt;
-const moneyToNumeric = engine_mod.moneyToNumeric;
-const numericValueText = engine_mod.numericValueText;
-const intTypeBits = engine_mod.intTypeBits;
-const parseTidText = engine_mod.parseTidText;
-const isTimetzTypeName = engine_mod.isTimetzTypeName;
-const timeTypeScale = engine_mod.timeTypeScale;
-const isTimeTypeName = engine_mod.isTimeTypeName;
-const castNameArray = engine_mod.castNameArray;
-const mac6From8 = engine_mod.mac6From8;
-const parseBoolInput = engine_mod.parseBoolInput;
-const mapType = engine_mod.mapType;
-const formatTid = engine_mod.formatTid;
 const boxContains = geometry.boxContains;
 const pathContainsPoint = geometry.pathContainsPoint;
-const jsonValidate = engine_mod.jsonValidate;
 
-pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
+pub fn coerce(t: *api.Table, idx: usize, v: api.Value) api.EngineError!api.Value {
     if (v == .null) return .null;
     if (std.ascii.eqlIgnoreCase(t.cols[idx].type_name, "xid") or std.ascii.eqlIgnoreCase(t.cols[idx].type_name, "xid8")) {
         const bits: u8 = if (std.ascii.eqlIgnoreCase(t.cols[idx].type_name, "xid")) 32 else 64;
@@ -561,14 +492,14 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        return switch (parseXidText(txt, bits)) {
+        return switch (api.parseXidText(txt, bits)) {
             .value => |x| .{ .uint = x },
             .invalid => {
-                setDiag("invalid input syntax for type {s}: \"{s}\"", .{ if (bits == 32) "xid" else "xid8", txt });
+                api.setDiag("invalid input syntax for type {s}: \"{s}\"", .{ if (bits == 32) "xid" else "xid8", txt });
                 return error.RawDdlError;
             },
             .out_of_range => {
-                setDiag("value \"{s}\" is out of range for type {s}", .{ txt, if (bits == 32) "xid" else "xid8" });
+                api.setDiag("value \"{s}\" is out of range for type {s}", .{ txt, if (bits == 32) "xid" else "xid8" });
                 return error.RawDdlError;
             },
         };
@@ -588,36 +519,36 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        const parsed = parsePgLsn(raw) orelse {
-            setDiag("invalid input syntax for type pg_lsn: \"{s}\"", .{raw});
+        const parsed = api.parsePgLsn(raw) orelse {
+            api.setDiag("invalid input syntax for type pg_lsn: \"{s}\"", .{raw});
             return error.InvalidPgLsn;
         };
-        return .{ .text = try formatPgLsn(t.arena.allocator(), parsed) };
+        return .{ .text = try api.formatPgLsn(t.arena.allocator(), parsed) };
     }
     if (t.cols[idx].is_uuid) {
         const raw = switch (v) {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        const b = parseUuid(raw) orelse {
-            setDiag("invalid input syntax for type uuid: \"{s}\"", .{raw});
+        const b = api.uuid.parseUuid(raw) orelse {
+            api.setDiag("invalid input syntax for type uuid: \"{s}\"", .{raw});
             return error.InvalidUuid;
         };
-        return .{ .text = try formatUuid(t.arena.allocator(), b) };
+        return .{ .text = try api.uuid.formatUuid(t.arena.allocator(), b) };
     }
     if (t.cols[idx].is_money) {
         const raw = switch (v) {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        switch (parseMoney(raw)) {
-            .cents => |c| return .{ .text = try formatMoney(t.arena.allocator(), c) },
+        switch (api.parseMoney(raw)) {
+            .cents => |c| return .{ .text = try api.formatMoney(t.arena.allocator(), c) },
             .invalid => {
-                setDiag("invalid input syntax for type money: \"{s}\"", .{raw});
+                api.setDiag("invalid input syntax for type money: \"{s}\"", .{raw});
                 return error.InvalidMoney;
             },
             .out_of_range => {
-                setDiag("value \"{s}\" is out of range for type money", .{raw});
+                api.setDiag("value \"{s}\" is out of range for type money", .{raw});
                 return error.MoneyOutOfRange;
             },
         }
@@ -628,14 +559,14 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             else => try formatValue(t.arena.allocator(), v),
         };
         const sc = t.cols[idx].time_scale;
-        switch (parseTimetzText(raw, sc)) {
-            .ok => |tt| return .{ .text = try formatTimetz(t.arena.allocator(), tt.us, tt.off_min, sc) },
+        switch (api.datetime.parseTimetzText(raw, sc)) {
+            .ok => |tt| return .{ .text = try api.datetime.formatTimetz(t.arena.allocator(), tt.us, tt.off_min, sc) },
             .invalid => {
-                setDiag("invalid input syntax for type time with time zone: \"{s}\"", .{raw});
+                api.setDiag("invalid input syntax for type time with time zone: \"{s}\"", .{raw});
                 return error.InvalidTimetz;
             },
             .out_of_range => {
-                setDiag("date/time field value out of range: \"{s}\"", .{raw});
+                api.setDiag("date/time field value out of range: \"{s}\"", .{raw});
                 return error.TimeOutOfRange;
             },
         }
@@ -645,8 +576,8 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        switch (parseTimeRaw(raw, t.cols[idx].time_scale)) {
-            .us => |us| return .{ .text = try formatTime(t.arena.allocator(), us, t.cols[idx].time_scale) },
+        switch (api.datetime.parseTimeRaw(raw, t.cols[idx].time_scale)) {
+            .us => |us| return .{ .text = try api.datetime.formatTime(t.arena.allocator(), us, t.cols[idx].time_scale) },
             .invalid => return error.InvalidTime,
             .out_of_range => return error.TimeOutOfRange,
         }
@@ -664,29 +595,29 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        if (findFloatOverflow(raw)) |tok| {
-            setDiag("\"{s}\" is out of range for type double precision", .{tok});
+        if (api.findFloatOverflow(raw)) |tok| {
+            api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
             return error.InvalidFloatOverflow;
         }
-        const p = parsePoint(raw) orelse {
-            if (findFloatOverflow(raw)) |tok| {
-                setDiag("\"{s}\" is out of range for type double precision", .{tok});
+        const p = api.geometry.parsePoint(raw) orelse {
+            if (api.findFloatOverflow(raw)) |tok| {
+                api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
                 return error.InvalidFloatOverflow;
             }
             return error.InvalidPoint;
         };
-        return .{ .text = try formatPoint(t.arena.allocator(), p) };
+        return .{ .text = try api.geometry.formatPoint(t.arena.allocator(), p) };
     }
     if (t.cols[idx].is_circle) {
         const raw = switch (v) {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        switch (parseCircle(raw)) {
-            .circle => |c| return .{ .text = try formatCircle(t.arena.allocator(), c) },
+        switch (api.geometry.parseCircle(raw)) {
+            .circle => |c| return .{ .text = try api.geometry.formatCircle(t.arena.allocator(), c) },
             .bad_syntax, .negative_radius => return error.InvalidCircle,
             .overflow => |tok| {
-                setDiag("\"{s}\" is out of range for type double precision", .{tok});
+                api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
                 return error.InvalidFloatOverflow;
             },
         }
@@ -696,19 +627,19 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        switch (parseLine(raw)) {
-            .line => |l| return .{ .text = try formatLine(t.arena.allocator(), l) },
+        switch (api.geometry.parseLine(raw)) {
+            .line => |l| return .{ .text = try api.geometry.formatLine(t.arena.allocator(), l) },
             .bad_syntax => return error.InvalidLine,
             .ab_zero => {
-                setDiag("invalid line specification: A and B cannot both be zero", .{});
+                api.setDiag("invalid line specification: A and B cannot both be zero", .{});
                 return error.InvalidLineSpec;
             },
             .same_points => {
-                setDiag("invalid line specification: must be two distinct points", .{});
+                api.setDiag("invalid line specification: must be two distinct points", .{});
                 return error.InvalidLineSpec;
             },
             .overflow => |tok| {
-                setDiag("\"{s}\" is out of range for type double precision", .{tok});
+                api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
                 return error.InvalidFloatOverflow;
             },
         }
@@ -718,7 +649,7 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        const p = parsePath(raw) orelse return error.InvalidPath;
+        const p = api.geometry.parsePath(raw) orelse return error.InvalidPath;
         return .{ .text = try t.arena.allocator().dupe(u8, p) };
     }
     if (t.cols[idx].is_lseg) {
@@ -726,41 +657,41 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        const p = parseLseg(raw) orelse return error.InvalidLseg;
-        return .{ .text = try formatLseg(t.arena.allocator(), p) };
+        const p = api.geometry.parseLseg(raw) orelse return error.InvalidLseg;
+        return .{ .text = try api.geometry.formatLseg(t.arena.allocator(), p) };
     }
     if (t.cols[idx].is_macaddr8) {
         const raw = switch (v) {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        const m = parseMacaddr8(raw) orelse return error.InvalidMacaddr8;
-        return .{ .text = try formatMacaddr8(t.arena.allocator(), m) };
+        const m = api.net.parseMacaddr8(raw) orelse return error.InvalidMacaddr8;
+        return .{ .text = try api.net.formatMacaddr8(t.arena.allocator(), m) };
     }
     if (t.cols[idx].is_macaddr) {
         const raw = switch (v) {
             .text => |x| x,
             else => try formatValue(t.arena.allocator(), v),
         };
-        const m = parseMacaddr(raw) orelse return error.InvalidMacaddr;
-        return .{ .text = try formatMacaddr(t.arena.allocator(), m) };
+        const m = api.net.parseMacaddr(raw) orelse return error.InvalidMacaddr;
+        return .{ .text = try api.net.formatMacaddr(t.arena.allocator(), m) };
     }
     if (t.cols[idx].ty == .boolean and v == .text) {
-        const b = parseBoolInput(v.text) orelse {
-            setDiag("invalid input syntax for type boolean: \"{s}\"", .{v.text});
+        const b = api.parseBoolInput(v.text) orelse {
+            api.setDiag("invalid input syntax for type boolean: \"{s}\"", .{v.text});
             return error.InvalidBoolean;
         };
         return .{ .boolean = b };
     }
     const ty = t.cols[idx].ty;
-    const out: Value = switch (ty) {
+    const out: api.Value = switch (ty) {
         .int => blk: {
             if (t.cols[idx].is_oid) {
                 const s = switch (v) {
                     .text => |x| x,
                     else => try formatValue(t.arena.allocator(), v),
                 };
-                switch (parseOidText(s)) {
+                switch (api.parseOidText(s)) {
                     .value => |x| break :blk .{ .int = x },
                     .invalid => return error.InvalidOid,
                     .out_of_range => return error.OidOutOfRange,
@@ -772,7 +703,7 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
                     .text => |x| x,
                     else => try formatValue(t.arena.allocator(), v),
                 };
-                switch (parseTypedInt(s, bits)) {
+                switch (api.parseTypedInt(s, bits)) {
                     .value => |x| break :blk .{ .int = x },
                     .invalid => return error.InvalidInt,
                     .out_of_range => return error.IntOutOfRange,
@@ -823,7 +754,7 @@ pub fn coerce(t: *Table, idx: usize, v: Value) EngineError!Value {
     };
     return out;
 }
-pub fn truthy(v: Value) bool {
+pub fn truthy(v: api.Value) bool {
     return switch (v) {
         .boolean => |b| b,
         .int => |i| i != 0,
@@ -833,7 +764,7 @@ pub fn truthy(v: Value) bool {
         .null => false,
     };
 }
-pub fn exprToUsize(v: Value) EngineError!usize {
+pub fn exprToUsize(v: api.Value) api.EngineError!usize {
     return switch (v) {
         .int => |i| if (i < 0) 0 else @intCast(i),
         .float => |f| if (f < 0) 0 else @intFromFloat(f),
@@ -893,7 +824,7 @@ pub fn reConsume(pat: []const u8, pi: usize, hay: []const u8, hi: usize, need_en
     if (hi < hay.len and reAtomMatch(pat, pi, hay[hi])) return reConsume(pat, ae, hay, hi + 1, need_end);
     return false;
 }
-pub fn simpleRegex(alloc: std.mem.Allocator, hay_v: Value, pat_v: Value) bool {
+pub fn simpleRegex(alloc: std.mem.Allocator, hay_v: api.Value, pat_v: api.Value) bool {
     const hay = formatValue(alloc, hay_v) catch return false;
     var pat = formatValue(alloc, pat_v) catch return false;
     const classes = [_]struct { tag: []const u8, kind: u8 }{
@@ -906,11 +837,11 @@ pub fn simpleRegex(alloc: std.mem.Allocator, hay_v: Value, pat_v: Value) bool {
             while (i < hay.len) {
                 const cp = text_mod.utf8NextCp(hay, &i);
                 const ok = switch (cl.kind) {
-                    1 => (cp < 0x80 and std.ascii.isAlphanumeric(@intCast(cp))) or (engine_mod.tls_coll != 0 and ((cp >= 0xC0 and cp <= 0x2AF) or (cp >= 0x370 and cp <= 0x3FF) or (cp >= 0x2C60 and cp <= 0x2C7F))),
-                    2 => (cp < 0x80 and std.ascii.isAlphabetic(@intCast(cp))) or (engine_mod.tls_coll != 0 and ((cp >= 0xC0 and cp <= 0x2AF) or (cp >= 0x370 and cp <= 0x3FF) or (cp >= 0x2C60 and cp <= 0x2C7F))),
+                    1 => (cp < 0x80 and std.ascii.isAlphanumeric(@intCast(cp))) or (api.tls_coll != 0 and ((cp >= 0xC0 and cp <= 0x2AF) or (cp >= 0x370 and cp <= 0x3FF) or (cp >= 0x2C60 and cp <= 0x2C7F))),
+                    2 => (cp < 0x80 and std.ascii.isAlphabetic(@intCast(cp))) or (api.tls_coll != 0 and ((cp >= 0xC0 and cp <= 0x2AF) or (cp >= 0x370 and cp <= 0x3FF) or (cp >= 0x2C60 and cp <= 0x2C7F))),
                     3 => cp >= 'A' and cp <= 'Z',
                     4 => cp >= '0' and cp <= '9',
-                    5 => if (engine_mod.tls_coll == 2) false else (cp < 0x80 and std.ascii.isPunctuation(@intCast(cp))),
+                    5 => if (api.tls_coll == 2) false else (cp < 0x80 and std.ascii.isPunctuation(@intCast(cp))),
                     else => false,
                 };
                 if (ok) return true;
@@ -922,7 +853,7 @@ pub fn simpleRegex(alloc: std.mem.Allocator, hay_v: Value, pat_v: Value) bool {
         var i: usize = 0;
         while (i < hay.len) {
             const cp = text_mod.utf8NextCp(hay, &i);
-            if ((cp >= '0' and cp <= '9') or (engine_mod.tls_coll == 2 and cp == 0xD67)) return true;
+            if ((cp >= '0' and cp <= '9') or (api.tls_coll == 2 and cp == 0xD67)) return true;
         }
         return false;
     }
@@ -955,34 +886,34 @@ pub fn simpleRegex(alloc: std.mem.Allocator, hay_v: Value, pat_v: Value) bool {
     }
     return false;
 }
-pub fn moneyFromCents(alloc: std.mem.Allocator, x: i128) EngineError!Value {
+pub fn moneyFromCents(alloc: std.mem.Allocator, x: i128) api.EngineError!api.Value {
     if (x < std.math.minInt(i64) or x > std.math.maxInt(i64)) {
-        setDiag("money out of range", .{});
+        api.setDiag("money out of range", .{});
         return error.MoneyOutOfRange;
     }
-    return .{ .text = try formatMoney(alloc, @intCast(x)) };
+    return .{ .text = try api.formatMoney(alloc, @intCast(x)) };
 }
-pub fn moneyRint(alloc: std.mem.Allocator, c: i64, f: f64, div: bool) EngineError!Value {
+pub fn moneyRint(alloc: std.mem.Allocator, c: i64, f: f64, div: bool) api.EngineError!api.Value {
     if (div and f == 0) return error.DivisionByZero;
     const res = @round(if (div) @as(f64, @floatFromInt(c)) / f else @as(f64, @floatFromInt(c)) * f);
     if (std.math.isNan(res) or !std.math.isFinite(res) or res >= 9223372036854775808.0 or res < -9223372036854775808.0) {
-        setDiag("money out of range", .{});
+        api.setDiag("money out of range", .{});
         return error.MoneyOutOfRange;
     }
-    return .{ .text = try formatMoney(alloc, @intFromFloat(res)) };
+    return .{ .text = try api.formatMoney(alloc, @intFromFloat(res)) };
 }
-pub fn moneyArith(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value, lm: bool, rm: bool) EngineError!?Value {
+pub fn moneyArith(alloc: std.mem.Allocator, op: sql.BinOp, l: api.Value, r: api.Value, lm: bool, rm: bool) api.EngineError!?api.Value {
     if (!lm and !rm) return null;
     if (op == .add or op == .sub) {
         if (lm and r == .text) {
-            const a = moneyCents(l) orelse return null;
-            const b = moneyCents(r) orelse return null;
+            const a = api.moneyCents(l) orelse return null;
+            const b = api.moneyCents(r) orelse return null;
             const v: i128 = if (op == .add) @as(i128, a) + b else @as(i128, a) - b;
             return try moneyFromCents(alloc, v);
         }
         if (rm and l == .text) {
-            const a = moneyCents(l) orelse return null;
-            const b = moneyCents(r) orelse return null;
+            const a = api.moneyCents(l) orelse return null;
+            const b = api.moneyCents(r) orelse return null;
             const v: i128 = if (op == .add) @as(i128, a) + b else @as(i128, a) - b;
             return try moneyFromCents(alloc, v);
         }
@@ -990,41 +921,41 @@ pub fn moneyArith(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value, l
     }
     if (op == .mul) {
         if (lm and r == .int) {
-            const a = moneyCents(l) orelse return null;
+            const a = api.moneyCents(l) orelse return null;
             return try moneyFromCents(alloc, @as(i128, a) * @as(i128, r.int));
         }
         if (lm and r == .float) {
-            const a = moneyCents(l) orelse return null;
+            const a = api.moneyCents(l) orelse return null;
             return try moneyRint(alloc, a, r.float, false);
         }
         if (rm and l == .int) {
-            const b = moneyCents(r) orelse return null;
+            const b = api.moneyCents(r) orelse return null;
             return try moneyFromCents(alloc, @as(i128, l.int) * @as(i128, b));
         }
         if (rm and l == .float) {
-            const b = moneyCents(r) orelse return null;
+            const b = api.moneyCents(r) orelse return null;
             return try moneyRint(alloc, b, l.float, false);
         }
         return null;
     }
     if (op == .div) {
         if (lm and rm) {
-            const a = moneyCents(l) orelse return null;
-            const b = moneyCents(r) orelse return null;
+            const a = api.moneyCents(l) orelse return null;
+            const b = api.moneyCents(r) orelse return null;
             if (b == 0) return error.DivisionByZero;
             return .{ .float = @as(f64, @floatFromInt(a)) / @as(f64, @floatFromInt(b)) };
         }
         if (lm and r == .int) {
-            const a = moneyCents(l) orelse return null;
+            const a = api.moneyCents(l) orelse return null;
             if (r.int == 0) return error.DivisionByZero;
             if (r.int == -1 and a == std.math.minInt(i64)) {
-                setDiag("money out of range", .{});
+                api.setDiag("money out of range", .{});
                 return error.MoneyOutOfRange;
             }
-            return .{ .text = try formatMoney(alloc, @divTrunc(a, r.int)) };
+            return .{ .text = try api.formatMoney(alloc, @divTrunc(a, r.int)) };
         }
         if (lm and r == .float) {
-            const a = moneyCents(l) orelse return null;
+            const a = api.moneyCents(l) orelse return null;
             return try moneyRint(alloc, a, r.float, true);
         }
         return null;
@@ -1060,7 +991,7 @@ pub fn appendNumWord(out: *std.ArrayList(u8), alloc: std.mem.Allocator, value: u
         }
     }
 }
-pub fn cashWords(alloc: std.mem.Allocator, cents0: i64) EngineError![]const u8 {
+pub fn cashWords(alloc: std.mem.Allocator, cents0: i64) api.EngineError![]const u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     var val: u64 = undefined;
@@ -1094,8 +1025,8 @@ pub fn cashWords(alloc: std.mem.Allocator, cents0: i64) EngineError![]const u8 {
     out.items[0] = std.ascii.toUpper(out.items[0]);
     return out.toOwnedSlice(alloc);
 }
-pub fn arrayElemValues(alloc: std.mem.Allocator, txt: []const u8) EngineError![]Value {
-    var out = std.ArrayList(Value).empty;
+pub fn arrayElemValues(alloc: std.mem.Allocator, txt: []const u8) api.EngineError![]api.Value {
+    var out = std.ArrayList(api.Value).empty;
     var t = std.mem.trim(u8, txt, " \t\r\n");
     if (t.len >= 2 and t[0] == '{' and t[t.len - 1] == '}') t = t[1 .. t.len - 1];
     var depth: i32 = 0;
@@ -1126,7 +1057,7 @@ pub fn arrayElemValues(alloc: std.mem.Allocator, txt: []const u8) EngineError![]
     }
     return out.toOwnedSlice(alloc);
 }
-pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) EngineError!Value {
+pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: api.Value, r: api.Value) api.EngineError!api.Value {
     if (op == .concat) {
         if (l == .null or r == .null) return .null;
         const a = try formatValue(alloc, l);
@@ -1136,27 +1067,27 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
     if (op == .mul or op == .add or op == .sub) {
         if (l == .text and r == .int) {
             if (op == .mul) {
-                if (try numericMulInt(alloc, l.text, r.int)) |t| return .{ .text = t };
+                if (try api.numericMulInt(alloc, l.text, r.int)) |t| return .{ .text = t };
             } else {
-                if (try numericAddSub(alloc, l.text, try std.fmt.allocPrint(alloc, "{d}", .{r.int}), op == .sub)) |t| return .{ .text = t };
+                if (try api.numericAddSub(alloc, l.text, try std.fmt.allocPrint(alloc, "{d}", .{r.int}), op == .sub)) |t| return .{ .text = t };
             }
         } else if (op == .mul and l == .int and r == .text) {
-            if (try numericMulInt(alloc, r.text, l.int)) |t| return .{ .text = t };
+            if (try api.numericMulInt(alloc, r.text, l.int)) |t| return .{ .text = t };
         } else if (l == .text and r == .text and (op == .add or op == .sub)) {
-            if (try numericAddSub(alloc, l.text, r.text, op == .sub)) |t| return .{ .text = t };
+            if (try api.numericAddSub(alloc, l.text, r.text, op == .sub)) |t| return .{ .text = t };
         }
     }
     if (op == .add and l == .text and r == .text) {
-        const lt = parseTimeRaw(l.text, 6);
-        const rt = parseTimeRaw(r.text, 6);
+        const lt = api.datetime.parseTimeRaw(l.text, 6);
+        const rt = api.datetime.parseTimeRaw(r.text, 6);
         if (lt == .us and rt == .us) {
-            setDiag("operator is not unique: time without time zone + time without time zone", .{});
+            api.setDiag("operator is not unique: time without time zone + time without time zone", .{});
             return error.TimeOperatorNotUnique;
         }
     }
     if (op == .dist and l == .text and r == .text) {
-        if (parsePoint(l.text)) |lp| {
-            if (parsePoint(r.text)) |rp| {
+        if (api.geometry.parsePoint(l.text)) |lp| {
+            if (api.geometry.parsePoint(r.text)) |rp| {
                 return .{ .float = std.math.hypot(lp[0] - rp[0], lp[1] - rp[1]) };
             }
         }
@@ -1190,22 +1121,22 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
         .above, .below, .peq, .contains, .subcontains => {
             if (l == .text and r == .text) {
                 if (op == .peq) {
-                    if (parsePoint(l.text)) |lp| {
-                        if (parsePoint(r.text)) |rp| return .{ .boolean = fpeq(lp[0], rp[0]) and fpeq(lp[1], rp[1]) };
+                    if (api.geometry.parsePoint(l.text)) |lp| {
+                        if (api.geometry.parsePoint(r.text)) |rp| return .{ .boolean = fpeq(lp[0], rp[0]) and fpeq(lp[1], rp[1]) };
                     }
                     return .null;
                 }
                 if (op == .above or op == .below) {
-                    if (parsePoint(l.text)) |lp| {
-                        if (parsePoint(r.text)) |rp| {
+                    if (api.geometry.parsePoint(l.text)) |lp| {
+                        if (api.geometry.parsePoint(r.text)) |rp| {
                             return .{ .boolean = if (op == .above) fpgt(lp[1], rp[1]) else fplt(lp[1], rp[1]) };
                         }
                     }
                     return .null;
                 }
                 if (op == .contains) {
-                    if (parseBox(l.text)) |lb| {
-                        if (parseBox(r.text)) |rb| {
+                    if (api.geometry.parseBox(l.text)) |lb| {
+                        if (api.geometry.parseBox(r.text)) |rb| {
                             const lx0 = @min(lb[0], lb[2]);
                             const lx1 = @max(lb[0], lb[2]);
                             const ly0 = @min(lb[1], lb[3]);
@@ -1217,13 +1148,13 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
                             return .{ .boolean = lx0 >= rx0 and lx1 <= rx1 and ly0 >= ry0 and ly1 <= ry1 };
                         }
                     }
-                    const p = parsePoint(l.text) orelse return .null;
-                    if (parseBox(r.text)) |b| return .{ .boolean = boxContains(b, p) };
+                    const p = api.geometry.parsePoint(l.text) orelse return .null;
+                    if (api.geometry.parseBox(r.text)) |b| return .{ .boolean = boxContains(b, p) };
                     return .{ .boolean = pathContainsPoint(alloc, r.text, p) };
                 }
                 if (op == .subcontains) {
-                    if (parseBox(l.text)) |lb| {
-                        if (parseBox(r.text)) |rb| {
+                    if (api.geometry.parseBox(l.text)) |lb| {
+                        if (api.geometry.parseBox(r.text)) |rb| {
                             const lx0 = @min(lb[0], lb[2]);
                             const lx1 = @max(lb[0], lb[2]);
                             const ly0 = @min(lb[1], lb[3]);
@@ -1235,8 +1166,8 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
                             return .{ .boolean = lx0 >= rx0 and lx1 <= rx1 and ly0 >= ry0 and ly1 <= ry1 };
                         }
                     }
-                    const p = parsePoint(r.text) orelse return .null;
-                    if (parseBox(l.text)) |b| return .{ .boolean = boxContains(b, p) };
+                    const p = api.geometry.parsePoint(r.text) orelse return .null;
+                    if (api.geometry.parseBox(l.text)) |b| return .{ .boolean = boxContains(b, p) };
                     return .{ .boolean = pathContainsPoint(alloc, l.text, p) };
                 }
             }
@@ -1244,8 +1175,8 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
         },
         .overlap => {
             if (l == .text and r == .text) {
-                if (parseBox(l.text)) |lb| {
-                    if (parseBox(r.text)) |rb| {
+                if (api.geometry.parseBox(l.text)) |lb| {
+                    if (api.geometry.parseBox(r.text)) |rb| {
                         const lxmin = @min(lb[0], lb[2]);
                         const lxmax = @max(lb[0], lb[2]);
                         const lymin = @min(lb[1], lb[3]);
@@ -1257,8 +1188,8 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
                         return .{ .boolean = lxmin <= rxmax and rxmin <= lxmax and lymin <= rymax and rymin <= lymax };
                     }
                 }
-                if (parseBox(l.text)) |a| {
-                    if (parseBox(r.text)) |b| {
+                if (api.geometry.parseBox(l.text)) |a| {
+                    if (api.geometry.parseBox(r.text)) |b| {
                         const ax0 = @min(a[0], a[2]);
                         const ax1 = @max(a[0], a[2]);
                         const ay0 = @min(a[1], a[3]);
@@ -1275,8 +1206,8 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
         },
         .band, .bor, .bxor => {
             if (l == .text and r == .text) {
-                if (parseMacaddr(l.text)) |lm| {
-                    if (parseMacaddr(r.text)) |rm| {
+                if (api.net.parseMacaddr(l.text)) |lm| {
+                    if (api.net.parseMacaddr(r.text)) |rm| {
                         var m: [6]u8 = undefined;
                         for (0..6) |i| m[i] = switch (op) {
                             .band => lm[i] & rm[i],
@@ -1284,11 +1215,11 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
                             .bxor => lm[i] ^ rm[i],
                             else => unreachable,
                         };
-                        return .{ .text = try formatMacaddr(alloc, m) };
+                        return .{ .text = try api.net.formatMacaddr(alloc, m) };
                     }
                 }
-                if (parseMacaddr8(l.text)) |lm8| {
-                    if (parseMacaddr8(r.text)) |rm8| {
+                if (api.net.parseMacaddr8(l.text)) |lm8| {
+                    if (api.net.parseMacaddr8(r.text)) |rm8| {
                         var m8: [8]u8 = undefined;
                         for (0..8) |i| m8[i] = switch (op) {
                             .band => lm8[i] & rm8[i],
@@ -1296,7 +1227,7 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
                             .bxor => lm8[i] ^ rm8[i],
                             else => unreachable,
                         };
-                        return .{ .text = try formatMacaddr8(alloc, m8) };
+                        return .{ .text = try api.net.formatMacaddr8(alloc, m8) };
                     }
                 }
             }
@@ -1328,12 +1259,12 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
                 lv = .{ .int = std.fmt.parseInt(i64, std.mem.trim(u8, l.text, " \t\r\n"), 10) catch 0 };
             }
             return .{ .boolean = switch (op) {
-                .eq => Value.eql(lv, rv),
-                .neq => !Value.eql(lv, rv),
-                .lt => Value.order(lv, rv) == .lt,
-                .gt => Value.order(lv, rv) == .gt,
-                .le => Value.order(lv, rv) != .gt,
-                .ge => Value.order(lv, rv) != .lt,
+                .eq => api.Value.eql(lv, rv),
+                .neq => !api.Value.eql(lv, rv),
+                .lt => api.Value.order(lv, rv) == .lt,
+                .gt => api.Value.order(lv, rv) == .gt,
+                .le => api.Value.order(lv, rv) != .gt,
+                .ge => api.Value.order(lv, rv) != .lt,
                 else => unreachable,
             } };
         },
@@ -1341,21 +1272,21 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
             if (l.isNull() or r.isNull()) return .null;
             const hs = try formatValue(alloc, l);
             const ps = try formatValue(alloc, r);
-            return .{ .boolean = regexMatch(alloc, hs, ps) };
+            return .{ .boolean = api.regexMatch(alloc, hs, ps) };
         },
         .regex_ne => {
             if (l.isNull() or r.isNull()) return .null;
             const hs = try formatValue(alloc, l);
             const ps = try formatValue(alloc, r);
-            return .{ .boolean = !regexMatch(alloc, hs, ps) };
+            return .{ .boolean = !api.regexMatch(alloc, hs, ps) };
         },
         .regex_ci, .regex_ne_ci => {
             if (l.isNull() or r.isNull()) return .null;
             const hs = try formatValue(alloc, l);
             const ps = try formatValue(alloc, r);
-            const hl = try mapCaseStr(alloc, hs, .lower);
-            const pl = try mapCaseStr(alloc, ps, .lower);
-            const hit = regexMatch(alloc, hl, pl);
+            const hl = try api.mapCaseStr(alloc, hs, .lower);
+            const pl = try api.mapCaseStr(alloc, ps, .lower);
+            const hit = api.regexMatch(alloc, hl, pl);
             return .{ .boolean = if (op == .regex_ci) hit else !hit };
         },
         else => {},
@@ -1402,8 +1333,8 @@ pub fn applyBinary(alloc: std.mem.Allocator, op: sql.BinOp, l: Value, r: Value) 
         },
         .shl, .shr => {
             if (l == .text and r == .text) {
-                if (parsePoint(l.text)) |lp| {
-                    if (parsePoint(r.text)) |rp| {
+                if (api.geometry.parsePoint(l.text)) |lp| {
+                    if (api.geometry.parsePoint(r.text)) |rp| {
                         return .{ .boolean = if (op == .shl) fplt(lp[0], rp[0]) else fpgt(lp[0], rp[0]) };
                     }
                 }
@@ -1436,10 +1367,10 @@ pub fn roundHalfEven(x: f64) i64 {
     const i: i64 = @intFromFloat(fl);
     return if (@mod(i, 2) == 0) i else i + 1;
 }
-pub fn castValue(alloc: std.mem.Allocator, v: Value, type_name: []const u8) EngineError!Value {
+pub fn castValue(alloc: std.mem.Allocator, v: api.Value, type_name: []const u8) api.EngineError!api.Value {
     return castValueMode(alloc, v, type_name, false);
 }
-pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, numeric_mode: bool) EngineError!Value {
+pub fn castValueMode(alloc: std.mem.Allocator, v: api.Value, type_name: []const u8, numeric_mode: bool) api.EngineError!api.Value {
     if (v == .null) return .null;
     if (std.ascii.eqlIgnoreCase(type_name, "xid") or std.ascii.eqlIgnoreCase(type_name, "xid8")) {
         if (v == .uint) return if (std.ascii.eqlIgnoreCase(type_name, "xid")) .{ .uint = v.uint & 0xFFFFFFFF } else v;
@@ -1448,14 +1379,14 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             else => try formatValue(alloc, v),
         };
         const bits: u8 = if (std.ascii.eqlIgnoreCase(type_name, "xid")) 32 else 64;
-        switch (parseXidText(t, bits)) {
+        switch (api.parseXidText(t, bits)) {
             .value => |x| return .{ .uint = x },
             .invalid => {
-                setDiag("invalid input syntax for type {s}: \"{s}\"", .{ if (bits == 32) "xid" else "xid8", t });
+                api.setDiag("invalid input syntax for type {s}: \"{s}\"", .{ if (bits == 32) "xid" else "xid8", t });
                 return error.RawDdlError;
             },
             .out_of_range => {
-                setDiag("value \"{s}\" is out of range for type {s}", .{ t, if (bits == 32) "xid" else "xid8" });
+                api.setDiag("value \"{s}\" is out of range for type {s}", .{ t, if (bits == 32) "xid" else "xid8" });
                 return error.RawDdlError;
             },
         }
@@ -1465,8 +1396,8 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        if (canonSnapshot(alloc, t)) |out| return .{ .text = out } else |_| {}
-        setDiag("invalid input syntax for type pg_snapshot: \"{s}\"", .{t});
+        if (api.canonSnapshot(alloc, t)) |out| return .{ .text = out } else |_| {}
+        api.setDiag("invalid input syntax for type pg_snapshot: \"{s}\"", .{t});
         return error.RawDdlError;
     }
     if (std.ascii.eqlIgnoreCase(type_name, "jsonb") or std.ascii.eqlIgnoreCase(type_name, "json")) {
@@ -1475,7 +1406,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             else => try formatValue(alloc, v),
         };
         const isb = std.ascii.eqlIgnoreCase(type_name, "jsonb");
-        const out = (try jsonValidate(alloc, t, isb)) orelse return error.JsonInvalid;
+        const out = (try api.jsonValidate(alloc, t, isb)) orelse return error.JsonInvalid;
         return .{ .text = out };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "pg_lsn")) {
@@ -1483,31 +1414,31 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const parsed = parsePgLsn(t) orelse {
-            setDiag("invalid input syntax for type pg_lsn: \"{s}\"", .{t});
+        const parsed = api.parsePgLsn(t) orelse {
+            api.setDiag("invalid input syntax for type pg_lsn: \"{s}\"", .{t});
             return error.InvalidPgLsn;
         };
-        return .{ .text = try formatPgLsn(alloc, parsed) };
+        return .{ .text = try api.formatPgLsn(alloc, parsed) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "uuid")) {
         const t = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const b = parseUuid(t) orelse {
-            setDiag("invalid input syntax for type uuid: \"{s}\"", .{t});
+        const b = api.uuid.parseUuid(t) orelse {
+            api.setDiag("invalid input syntax for type uuid: \"{s}\"", .{t});
             return error.InvalidUuid;
         };
-        return .{ .text = try formatUuid(alloc, b) };
+        return .{ .text = try api.uuid.formatUuid(alloc, b) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "interval")) {
         const t = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        return switch (parseIntervalSecs(t)) {
+        return switch (api.datetime.parseIntervalSecs(t)) {
             .invalid => {
-                setDiag("invalid input syntax for type interval: \"{s}\"", .{t});
+                api.setDiag("invalid input syntax for type interval: \"{s}\"", .{t});
                 return error.InvalidTime;
             },
             else => .{ .text = std.mem.trim(u8, t, " \t\r\n") },
@@ -1515,51 +1446,51 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
     }
     if (std.ascii.eqlIgnoreCase(type_name, "money")) {
         switch (v) {
-            .text => |t| switch (parseMoney(t)) {
-                .cents => |c| return .{ .text = try formatMoney(alloc, c) },
+            .text => |t| switch (api.parseMoney(t)) {
+                .cents => |c| return .{ .text = try api.formatMoney(alloc, c) },
                 .invalid => {
-                    setDiag("invalid input syntax for type money: \"{s}\"", .{t});
+                    api.setDiag("invalid input syntax for type money: \"{s}\"", .{t});
                     return error.InvalidMoney;
                 },
                 .out_of_range => {
-                    setDiag("value \"{s}\" is out of range for type money", .{t});
+                    api.setDiag("value \"{s}\" is out of range for type money", .{t});
                     return error.MoneyOutOfRange;
                 },
             },
             .int => |x| {
                 const scaled: i128 = @as(i128, x) * 100;
                 if (scaled < std.math.minInt(i64) or scaled > std.math.maxInt(i64)) {
-                    setDiag("money out of range", .{});
+                    api.setDiag("money out of range", .{});
                     return error.MoneyOutOfRange;
                 }
-                return .{ .text = try formatMoney(alloc, @intCast(scaled)) };
+                return .{ .text = try api.formatMoney(alloc, @intCast(scaled)) };
             },
             .float => |f| {
                 const scaled = @round(f * 100.0);
                 if (!std.math.isFinite(scaled) or scaled >= 9223372036854775808.0 or scaled < -9223372036854775808.0) {
-                    setDiag("money out of range", .{});
+                    api.setDiag("money out of range", .{});
                     return error.MoneyOutOfRange;
                 }
-                return .{ .text = try formatMoney(alloc, @intFromFloat(scaled)) };
+                return .{ .text = try api.formatMoney(alloc, @intFromFloat(scaled)) };
             },
             else => return error.InvalidMoney,
         }
     }
-    if (isNumericTypeName(type_name)) {
+    if (api.isNumericTypeName(type_name)) {
         if (v == .text and (std.ascii.eqlIgnoreCase(v.text, "NaN") or std.ascii.eqlIgnoreCase(v.text, "Infinity") or std.ascii.eqlIgnoreCase(v.text, "-Infinity"))) return .{ .text = v.text };
-        if (v == .text and isMoneyText(v.text)) {
-            if (moneyCents(v)) |c| return .{ .text = try moneyToNumeric(alloc, c) };
+        if (v == .text and api.isMoneyText(v.text)) {
+            if (api.moneyCents(v)) |c| return .{ .text = try api.moneyToNumeric(alloc, c) };
         }
         if (v == .text and std.mem.indexOfAny(u8, v.text, "eE") != null) {
             const f = std.fmt.parseFloat(f64, std.mem.trim(u8, v.text, " \t\r\n")) catch return error.InvalidNumeric;
             return .{ .text = try std.fmt.allocPrint(alloc, "{d}", .{f}) };
         }
-        const t = (try numericValueText(alloc, v)) orelse return error.InvalidNumeric;
+        const t = (try api.numericValueText(alloc, v)) orelse return error.InvalidNumeric;
         return .{ .text = t };
     }
-    const ib = intTypeBits(type_name);
+    const ib = api.intTypeBits(type_name);
     if (ib != 0) {
-        if (v == .text and numeric_mode) return numericToInt(v, ib);
+        if (v == .text and numeric_mode) return api.numericToInt(v, ib);
         if (v == .text) {
             if (std.mem.indexOfAny(u8, v.text, ".eE") != null) {
                 const f = std.fmt.parseFloat(f64, std.mem.trim(u8, v.text, " \t\r\n")) catch return error.InvalidInt;
@@ -1568,7 +1499,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
                 if (f < lo or f > hi) return if (ib == 2) error.SmallintOutOfRange else if (ib == 4) error.IntegerOutOfRange else error.BigintOutOfRange;
                 return .{ .int = roundHalfEven(f) };
             }
-            switch (parseTypedInt(v.text, ib)) {
+            switch (api.parseTypedInt(v.text, ib)) {
                 .value => |x| return .{ .int = x },
                 .invalid => return error.InvalidInt,
                 .out_of_range => return if (ib == 2) error.SmallintOutOfRange else if (ib == 4) error.IntegerOutOfRange else error.BigintOutOfRange,
@@ -1592,7 +1523,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        return .{ .text = try castJsonpath(alloc, t) };
+        return .{ .text = try api.castJsonpath(alloc, t) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "bytea")) {
         const t = switch (v) {
@@ -1617,38 +1548,38 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const p = parseTidText(t) orelse {
-            setDiag("invalid input syntax for type tid: \"{s}\"", .{t});
+        const p = api.parseTidText(t) orelse {
+            api.setDiag("invalid input syntax for type tid: \"{s}\"", .{t});
             return error.RawDdlError;
         };
-        return .{ .text = try formatTid(alloc, p) };
+        return .{ .text = try api.formatTid(alloc, p) };
     }
-    if (isTimetzTypeName(type_name)) {
+    if (api.datetime.isTimetzTypeName(type_name)) {
         const txt = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const sc = timeTypeScale(type_name);
-        switch (parseTimetzText(txt, sc)) {
-            .ok => |tt| return .{ .text = try formatTimetz(alloc, tt.us, tt.off_min, sc) },
+        const sc = api.datetime.timeTypeScale(type_name);
+        switch (api.datetime.parseTimetzText(txt, sc)) {
+            .ok => |tt| return .{ .text = try api.datetime.formatTimetz(alloc, tt.us, tt.off_min, sc) },
             .invalid => {
-                setDiag("invalid input syntax for type time with time zone: \"{s}\"", .{txt});
+                api.setDiag("invalid input syntax for type time with time zone: \"{s}\"", .{txt});
                 return error.InvalidTimetz;
             },
             .out_of_range => {
-                setDiag("date/time field value out of range: \"{s}\"", .{txt});
+                api.setDiag("date/time field value out of range: \"{s}\"", .{txt});
                 return error.TimeOutOfRange;
             },
         }
     }
-    if (isTimeTypeName(type_name)) {
+    if (api.datetime.isTimeTypeName(type_name)) {
         const txt = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const sc = timeTypeScale(type_name);
-        switch (parseTimeRaw(txt, sc)) {
-            .us => |us| return .{ .text = try formatTime(alloc, us, sc) },
+        const sc = api.datetime.timeTypeScale(type_name);
+        switch (api.datetime.parseTimeRaw(txt, sc)) {
+            .us => |us| return .{ .text = try api.datetime.formatTime(alloc, us, sc) },
             .invalid => return error.InvalidTime,
             .out_of_range => return error.TimeOutOfRange,
         }
@@ -1665,36 +1596,36 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        return .{ .text = try castNameArray(alloc, t) };
+        return .{ .text = try api.castNameArray(alloc, t) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "point")) {
         const s = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        if (findFloatOverflow(s)) |tok| {
-            setDiag("\"{s}\" is out of range for type double precision", .{tok});
+        if (api.findFloatOverflow(s)) |tok| {
+            api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
             return error.InvalidFloatOverflow;
         }
-        const p = parsePoint(s) orelse {
-            if (findFloatOverflow(s)) |tok| {
-                setDiag("\"{s}\" is out of range for type double precision", .{tok});
+        const p = api.geometry.parsePoint(s) orelse {
+            if (api.findFloatOverflow(s)) |tok| {
+                api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
                 return error.InvalidFloatOverflow;
             }
             return error.InvalidPoint;
         };
-        return .{ .text = try formatPoint(alloc, p) };
+        return .{ .text = try api.geometry.formatPoint(alloc, p) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "circle")) {
         const s = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        switch (parseCircle(s)) {
-            .circle => |c| return .{ .text = try formatCircle(alloc, c) },
+        switch (api.geometry.parseCircle(s)) {
+            .circle => |c| return .{ .text = try api.geometry.formatCircle(alloc, c) },
             .bad_syntax, .negative_radius => return error.InvalidCircle,
             .overflow => |tok| {
-                setDiag("\"{s}\" is out of range for type double precision", .{tok});
+                api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
                 return error.InvalidFloatOverflow;
             },
         }
@@ -1704,19 +1635,19 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        switch (parseLine(s)) {
-            .line => |l| return .{ .text = try formatLine(alloc, l) },
+        switch (api.geometry.parseLine(s)) {
+            .line => |l| return .{ .text = try api.geometry.formatLine(alloc, l) },
             .bad_syntax => return error.InvalidLine,
             .ab_zero => {
-                setDiag("invalid line specification: A and B cannot both be zero", .{});
+                api.setDiag("invalid line specification: A and B cannot both be zero", .{});
                 return error.InvalidLineSpec;
             },
             .same_points => {
-                setDiag("invalid line specification: must be two distinct points", .{});
+                api.setDiag("invalid line specification: must be two distinct points", .{});
                 return error.InvalidLineSpec;
             },
             .overflow => |tok| {
-                setDiag("\"{s}\" is out of range for type double precision", .{tok});
+                api.setDiag("\"{s}\" is out of range for type double precision", .{tok});
                 return error.InvalidFloatOverflow;
             },
         }
@@ -1726,7 +1657,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const p = parsePath(s) orelse return error.InvalidPath;
+        const p = api.geometry.parsePath(s) orelse return error.InvalidPath;
         return .{ .text = try alloc.dupe(u8, p) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "lseg")) {
@@ -1734,25 +1665,25 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const p = parseLseg(s) orelse return error.InvalidLseg;
-        return .{ .text = try formatLseg(alloc, p) };
+        const p = api.geometry.parseLseg(s) orelse return error.InvalidLseg;
+        return .{ .text = try api.geometry.formatLseg(alloc, p) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "macaddr8")) {
         const s = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        const m = parseMacaddr8(s) orelse return error.InvalidMacaddr8;
-        return .{ .text = try formatMacaddr8(alloc, m) };
+        const m = api.net.parseMacaddr8(s) orelse return error.InvalidMacaddr8;
+        return .{ .text = try api.net.formatMacaddr8(alloc, m) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "macaddr")) {
         const s = switch (v) {
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        if (parseMacaddr(s)) |m| return .{ .text = try formatMacaddr(alloc, m) };
-        const m8 = parseMacaddr8(s) orelse return error.InvalidMacaddr;
-        return .{ .text = try formatMacaddr(alloc, mac6From8(m8)) };
+        if (api.net.parseMacaddr(s)) |m| return .{ .text = try api.net.formatMacaddr(alloc, m) };
+        const m8 = api.net.parseMacaddr8(s) orelse return error.InvalidMacaddr;
+        return .{ .text = try api.net.formatMacaddr(alloc, api.net.mac6From8(m8)) };
     }
     if (std.ascii.eqlIgnoreCase(type_name, "float4") or std.ascii.eqlIgnoreCase(type_name, "real")) {
         const f: f64 = switch (v) {
@@ -1769,7 +1700,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .int => |x| .{ .boolean = x != 0 },
             .uint => |x| .{ .boolean = x != 0 },
             .float => |x| .{ .boolean = x != 0 },
-            .text => |t| if (parseBoolInput(t)) |b| .{ .boolean = b } else error.InvalidBoolean,
+            .text => |t| if (api.parseBoolInput(t)) |b| .{ .boolean = b } else error.InvalidBoolean,
             .null => .null,
         };
     }
@@ -1778,7 +1709,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
             .text => |x| x,
             else => try formatValue(alloc, v),
         };
-        return switch (parseOidText(s)) {
+        return switch (api.parseOidText(s)) {
             .value => |x| .{ .int = x },
             .invalid => error.InvalidOid,
             .out_of_range => error.OidOutOfRange,
@@ -1807,7 +1738,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
         }
         return .{ .text = try out.toOwnedSlice(alloc) };
     }
-    const ty = mapType(type_name);
+    const ty = api.mapType(type_name);
     return switch (ty) {
         .int => switch (v) {
             .int => v,
@@ -1825,7 +1756,7 @@ pub fn castValueMode(alloc: std.mem.Allocator, v: Value, type_name: []const u8, 
         .boolean => .{ .boolean = truthy(v) },
     };
 }
-pub fn fmtKey(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
+pub fn fmtKey(alloc: std.mem.Allocator, v: api.Value) api.EngineError![]const u8 {
     return switch (v) {
         .text => |t| t,
         .int => |i| try std.fmt.allocPrint(alloc, "{d}", .{i}),
@@ -1835,7 +1766,7 @@ pub fn fmtKey(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
         .null => "",
     };
 }
-pub fn formatValue(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
+pub fn formatValue(alloc: std.mem.Allocator, v: api.Value) api.EngineError![]const u8 {
     return switch (v) {
         .null => "\\N",
         .int => |i| try std.fmt.allocPrint(alloc, "{d}", .{i}),
@@ -1855,7 +1786,7 @@ pub fn formatValue(alloc: std.mem.Allocator, v: Value) EngineError![]const u8 {
                 break :blk se;
             }
             const s0 = try std.fmt.allocPrint(alloc, "{d}", .{f});
-            if (!engine_mod.pg_float_style and std.mem.indexOfAny(u8, s0, ".eE") == null)
+            if (!api.pg_float_style and std.mem.indexOfAny(u8, s0, ".eE") == null)
                 break :blk try std.fmt.allocPrint(alloc, "{s}.0", .{s0});
             break :blk s0;
         },

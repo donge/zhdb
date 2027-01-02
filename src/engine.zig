@@ -1,175 +1,33 @@
+pub const catalog_ops = @import("engine/catalog.zig");
+pub const core_ops = @import("engine/core.zig");
+pub const ddl_ops = @import("engine/ddl.zig");
+pub const dml_ops = @import("engine/dml.zig");
+pub const exec_ops = @import("engine/exec.zig");
+pub const join_ops = @import("engine/join.zig");
+pub const plan_ops = @import("engine/plan.zig");
+pub const query_ops = @import("engine/query.zig");
+pub const runtime_ops = @import("engine/runtime.zig");
 const std = @import("std");
 const native = @import("builtin");
-const sql = @import("sql.zig");
-pub const columnar = @import("columnar.zig");
+const sql = @import("zhdb-sql");
+pub const columnar = @import("zhdb-columnar");
 pub const Value = @import("value").Value;
 const regex_mod = @import("regex");
-pub const parseMacaddr = net.parseMacaddr;
-pub const formatMacaddr = net.formatMacaddr;
-pub const mac8From6 = net.mac8From6;
-pub const mac6From8 = net.mac6From8;
-pub const formatMacaddr8 = net.formatMacaddr8;
-pub const parseMacaddr8 = net.parseMacaddr8;
-pub const copyUnescape = csv_mod.copyUnescape;
-pub const nextTextRecord = csv_mod.nextTextRecord;
-pub const nextCsvRecord = csv_mod.nextCsvRecord;
-pub const looksIsoTimestamp = datetime.looksIsoTimestamp;
-pub const monthFromName = datetime.monthFromName;
-pub const parseTimestampLoose = datetime.parseTimestampLoose;
-pub const formatTimestamp = datetime.formatTimestamp;
-pub const parseIntervalSecs = datetime.parseIntervalSecs;
-pub const civilFromDays = datetime.civilFromDays;
-pub const daysFromCivil = datetime.daysFromCivil;
 pub const TidVal = struct { block: u32, off: u16 };
-pub const Civil = datetime.Civil;
-pub const formatEpoch = datetime.formatEpoch;
-pub const isTimeTypeName = datetime.isTimeTypeName;
-pub const timeTypeScale = datetime.timeTypeScale;
-pub const parseTimeRaw = datetime.parseTimeRaw;
-pub const formatTime = datetime.formatTime;
-pub const isTimetzTypeName = datetime.isTimetzTypeName;
-pub const timetzZoneByName = datetime.timetzZoneByName;
-pub const parseTimetzText = datetime.parseTimetzText;
-pub const formatTimetz = datetime.formatTimetz;
-pub const timetzUtcUs = datetime.timetzUtcUs;
-pub const looksTimetzText = datetime.looksTimetzText;
-pub const utf8NextCp = text_mod.utf8NextCp;
-pub const appendCp = text_mod.appendCp;
-pub const isWordCp = text_mod.isWordCp;
-pub const isCasedCp = text_mod.isCasedCp;
-pub const lowerCp = text_mod.lowerCp;
-pub const upperCp = text_mod.upperCp;
-pub const collationFlavorName = text_mod.collationFlavorName;
 pub fn mapCaseStr(alloc: std.mem.Allocator, s: []const u8, kind: text_mod.CaseKind) ![]const u8 {
     return text_mod.mapCase(alloc, s, kind, tls_coll);
 }
-pub const Dec = decimal.Dec;
-pub const parseDec = decimal.parseDec;
-pub const decText = decimal.decText;
-pub const pow10u = decimal.pow10u;
-const geometry = @import("geometry");
+pub const geometry = @import("geometry");
 const json = @import("json");
-pub const parseUuid = uuid.parseUuid;
-pub const formatUuid = uuid.formatUuid;
-pub const uuidVariantOk = uuid.uuidVariantOk;
-pub const uuidExtractTimestamp = uuid.uuidExtractTimestamp;
-const net = @import("net");
+pub const net = @import("net");
 const hex_mod = @import("hex");
-const uuid = @import("uuid");
-const csv_mod = @import("csv");
-const datetime = @import("datetime");
-const text_mod = @import("text");
-const decimal = @import("decimal");
-const functions_mod = @import("engine/exec.zig");
-pub const inputErrorInfo = functions_mod.inputErrorInfo;
-pub const pgToCharDate = functions_mod.pgToCharDate;
-pub const pgToChar = functions_mod.pgToChar;
-pub const gcdLcmTyped = functions_mod.gcdLcmTyped;
-pub const exprIsNumeric = functions_mod.exprIsNumeric;
-pub const exprIsMoney = functions_mod.exprIsMoney;
-pub const exprIsMacaddr8Column = functions_mod.exprIsMacaddr8Column;
-pub const exprIsNameColumn = functions_mod.exprIsNameColumn;
-pub const likeRec = functions_mod.likeRec;
-pub const likeMatchCi = functions_mod.likeMatchCi;
-pub const likeMatch = functions_mod.likeMatch;
-pub const likeMatchEscape = functions_mod.likeMatchEscape;
-pub const likeMatchCiEscape = functions_mod.likeMatchCiEscape;
-pub const epochSeconds = functions_mod.epochSeconds;
-pub const dateParts = functions_mod.dateParts;
-pub const reverseUtf8 = functions_mod.reverseUtf8;
-pub const pgToDate = functions_mod.pgToDate;
-pub const pgFormatString = functions_mod.pgFormatString;
-pub const pgQuoteLiteral = functions_mod.pgQuoteLiteral;
-pub const pgNeedsQuoteIdent = functions_mod.pgNeedsQuoteIdent;
-pub const concatElemText = functions_mod.concatElemText;
-pub const isoDateToPostgres = functions_mod.isoDateToPostgres;
-pub const aggArrayElem = functions_mod.aggArrayElem;
-pub const aggElemText = functions_mod.aggElemText;
-pub const pgToCharLiteral = functions_mod.pgToCharLiteral;
-pub const pgToCharSpaced = functions_mod.pgToCharSpaced;
-pub const pgToCharSG = functions_mod.pgToCharSG;
-pub const ordinalSuffix = functions_mod.ordinalSuffix;
-pub const pgRoman = functions_mod.pgRoman;
-pub const srfEval = functions_mod.srfEval;
-pub const evalCall = functions_mod.evalCall;
-pub const scalarFunc = functions_mod.scalarFunc;
-pub const pgQuoteIdent = functions_mod.pgQuoteIdent;
-pub const digitsBefore = functions_mod.digitsBefore;
-pub const exprIntBits = functions_mod.exprIntBits;
-pub const parsePgArray = functions_mod.parsePgArray;
-pub const coerce = @import("engine/core.zig").coerce;
-pub const truthy = @import("engine/core.zig").truthy;
-pub const exprToUsize = @import("engine/core.zig").exprToUsize;
-pub const reAtomEnd = @import("engine/core.zig").reAtomEnd;
-pub const reAtomMatch = @import("engine/core.zig").reAtomMatch;
-pub const reConsume = @import("engine/core.zig").reConsume;
-pub const simpleRegex = @import("engine/core.zig").simpleRegex;
-pub const moneyFromCents = @import("engine/core.zig").moneyFromCents;
-pub const moneyRint = @import("engine/core.zig").moneyRint;
-pub const moneyArith = @import("engine/core.zig").moneyArith;
-pub const appendNumWord = @import("engine/core.zig").appendNumWord;
-pub const cashWords = @import("engine/core.zig").cashWords;
-pub const arrayElemValues = @import("engine/core.zig").arrayElemValues;
-pub const applyBinary = @import("engine/core.zig").applyBinary;
-pub const roundHalfEven = @import("engine/core.zig").roundHalfEven;
-pub const castValue = @import("engine/core.zig").castValue;
-pub const castValueMode = @import("engine/core.zig").castValueMode;
-pub const fmtKey = @import("engine/core.zig").fmtKey;
+pub const uuid = @import("uuid");
+pub const csv_mod = @import("csv");
+pub const datetime = @import("datetime");
+pub const text_mod = @import("text");
+pub const decimal = @import("decimal");
 pub const formatValue = @import("engine/core.zig").formatValue;
-pub const InputErrorInfo = @import("engine/core.zig").InputErrorInfo;
-pub const findCol = @import("engine/core.zig").findCol;
-pub const findColSlice = @import("engine/core.zig").findColSlice;
-pub const columnMatches = @import("engine/core.zig").columnMatches;
-pub const baseColName = @import("engine/core.zig").baseColName;
-pub const colName = @import("engine/core.zig").colName;
-pub const keyHash = @import("engine/core.zig").keyHash;
-pub const appendKey = @import("engine/core.zig").appendKey;
-pub const keyCol = @import("engine/core.zig").keyCol;
-pub const typeName = @import("engine/core.zig").typeName;
-pub const tableIsNull = @import("engine/core.zig").tableIsNull;
-pub const tableSetNull = @import("engine/core.zig").tableSetNull;
-pub const roleOid = @import("engine/ddl.zig").roleOid;
-pub const storedSentinel = @import("engine/core.zig").storedSentinel;
-pub const materializeRow = @import("engine/core.zig").materializeRow;
-pub const ctIdOf = @import("engine/core.zig").ctIdOf;
-pub const ensureVersionArrays = @import("engine/core.zig").ensureVersionArrays;
-pub const appendStoredRow = @import("engine/core.zig").appendStoredRow;
-pub const cellValueFromRow = @import("engine/core.zig").cellValueFromRow;
-pub const joinRow = @import("engine/core.zig").joinRow;
-pub const syncNullsFromRows = @import("engine/core.zig").syncNullsFromRows;
-pub const isRowDeleted = @import("engine/core.zig").isRowDeleted;
-pub const exprName = @import("engine/core.zig").exprName;
-pub const anyAggregate = @import("engine/core.zig").anyAggregate;
-pub const exprHasAgg = @import("engine/core.zig").exprHasAgg;
-pub const isAggCall = @import("engine/core.zig").isAggCall;
-pub const referencesQualifier = @import("engine/core.zig").referencesQualifier;
-pub const rejectBareColumns = @import("engine/core.zig").rejectBareColumns;
-pub const defaultValue = @import("engine/core.zig").defaultValue;
-pub const geomFloat = geometry.geomFloat;
-pub const geomNextNumber = geometry.geomNextNumber;
-pub const geomSkipSpace = geometry.geomSkipSpace;
-pub const parsePoint = geometry.parsePoint;
-pub const parseLseg = geometry.parseLseg;
-pub const formatGeomNum = geometry.formatGeomNum;
-pub const formatLseg = geometry.formatLseg;
-pub const parsePath = geometry.parsePath;
-pub const normalizePoint = geometry.normalizePoint;
-pub const geomFmtInto = geometry.geomFmtInto;
-pub const lineNextNum = geometry.lineNextNum;
-pub const parseLine = geometry.parseLine;
-pub const formatLine = geometry.formatLine;
-pub const parseCircle = geometry.parseCircle;
-pub const formatCircle = geometry.formatCircle;
-pub const fpeq = geometry.fpeq;
-pub const fplt = geometry.fplt;
-pub const fpgt = geometry.fpgt;
-pub const formatPoint = geometry.formatPoint;
-pub const parseBox = geometry.parseBox;
-pub const boxContains = geometry.boxContains;
-pub const segDist2 = geometry.segDist2;
-pub const pathContainsPoint = geometry.pathContainsPoint;
-pub const circleOf = geometry.circleOf;
-pub const wal_mod = @import("wal.zig");
+pub const wal_mod = @import("wal");
 const lockmgr = @import("lockmgr");
 const btree = @import("btree");
 pub const ColType = enum { int, float, text, boolean, date, timestamp };
@@ -294,11 +152,11 @@ pub fn chainQualCol(t: *Table, quals: []const ChainQual, e: *sql.Expr) ?usize {
                 const cn = name[dot + 1 ..];
                 for (quals) |m| {
                     if (!std.ascii.eqlIgnoreCase(m.qual, q)) continue;
-                    if (m.col < t.cols.len and columnMatches(t.cols[m.col].name, cn)) return m.col;
+                    if (m.col < t.cols.len and core_ops.columnMatches(t.cols[m.col].name, cn)) return m.col;
                 }
                 return null;
             }
-            return keyCol(t, e);
+            return core_ops.keyCol(t, e);
         },
         else => return null,
     }
@@ -791,9 +649,9 @@ pub fn regexMatch(alloc: std.mem.Allocator, hay: []const u8, pat: []const u8) bo
     }
     if (std.mem.indexOf(u8, pat, "[[") != null or std.mem.indexOf(u8, pat, "\\d") != null or std.mem.indexOf(u8, pat, "\\D") != null or
         std.mem.indexOf(u8, pat, "\\w") != null or std.mem.indexOf(u8, pat, "\\W") != null or std.mem.indexOf(u8, pat, "\\s") != null or std.mem.indexOf(u8, pat, "\\S") != null)
-        return simpleRegex(alloc, .{ .text = hay }, .{ .text = pat });
+        return core_ops.simpleRegex(alloc, .{ .text = hay }, .{ .text = pat });
     if (regexNeedsVm(pat)) return regexIsMatch(alloc, hay, pat);
-    return simpleRegex(alloc, .{ .text = hay }, .{ .text = pat });
+    return core_ops.simpleRegex(alloc, .{ .text = hay }, .{ .text = pat });
 }
 pub fn similarRegex(alloc: std.mem.Allocator, pat: []const u8) ![]u8 {
     var b = std.ArrayList(u8).empty;
@@ -970,15 +828,15 @@ pub fn colOfSide(t: *Table, tname: []const u8, alias: ?[]const u8, e: *sql.Expr)
         .column => |n| {
             if (std.mem.lastIndexOfScalar(u8, n, '.')) |dot| {
                 const q = n[0..dot];
-                if (std.mem.startsWith(u8, tname, "__join_")) return findColSlice(t.cols, n);
+                if (std.mem.startsWith(u8, tname, "__join_")) return core_ops.findColSlice(t.cols, n);
                 const qb = if (std.mem.lastIndexOfScalar(u8, q, '.')) |d| q[d + 1 ..] else q;
                 const ok = std.ascii.eqlIgnoreCase(q, tname) or std.ascii.eqlIgnoreCase(qb, tname) or
-                    std.ascii.eqlIgnoreCase(q, Engine.stripSchema(tname)) or std.ascii.eqlIgnoreCase(qb, Engine.stripSchema(tname)) or
+                    std.ascii.eqlIgnoreCase(q, catalog_ops.stripSchema(tname)) or std.ascii.eqlIgnoreCase(qb, catalog_ops.stripSchema(tname)) or
                     (alias != null and (std.ascii.eqlIgnoreCase(q, alias.?) or std.ascii.eqlIgnoreCase(qb, alias.?)));
                 if (!ok) return null;
-                return findCol(t, n[dot + 1 ..]);
+                return core_ops.findCol(t, n[dot + 1 ..]);
             }
-            return findCol(t, n);
+            return core_ops.findCol(t, n);
         },
         .column_idx => |c| if (c.idx < t.cols.len) return c.idx else return null,
         .subscript => |x| return colOfSide(t, tname, alias, x.operand),
@@ -1561,9 +1419,9 @@ pub const Table = struct {
                 .serial = d.serial,
                 .is_macaddr = std.ascii.eqlIgnoreCase(d.type_name, "macaddr"),
                 .is_macaddr8 = std.ascii.eqlIgnoreCase(d.type_name, "macaddr8"),
-                .is_time = isTimeTypeName(d.type_name) and !isTimetzTypeName(d.type_name),
-                .is_timetz = isTimetzTypeName(d.type_name),
-                .time_scale = timeTypeScale(d.type_name),
+                .is_time = datetime.isTimeTypeName(d.type_name) and !datetime.isTimetzTypeName(d.type_name),
+                .is_timetz = datetime.isTimetzTypeName(d.type_name),
+                .time_scale = datetime.timeTypeScale(d.type_name),
                 .is_lseg = std.ascii.eqlIgnoreCase(d.type_name, "lseg"),
                 .is_path = std.ascii.eqlIgnoreCase(d.type_name, "path"),
                 .is_line = std.ascii.eqlIgnoreCase(d.type_name, "line"),
@@ -2027,7 +1885,7 @@ pub fn exprIsPgLsn(e: *sql.Expr, cols: []Column) bool {
     return switch (e.*) {
         .cast => |c| std.ascii.eqlIgnoreCase(c.type_name, "pg_lsn"),
         .column => |n| blk: {
-            const i = findColSlice(cols, n) orelse break :blk false;
+            const i = core_ops.findColSlice(cols, n) orelse break :blk false;
             break :blk cols[i].is_pg_lsn;
         },
         .column_idx => |c| c.idx < cols.len and cols[c.idx].is_pg_lsn,
@@ -2037,8 +1895,8 @@ pub fn exprIsPgLsn(e: *sql.Expr, cols: []Column) bool {
 pub fn lsnNumericDelta(text: []const u8) ?i128 {
     const s = std.mem.trim(u8, text, " \t\r\n");
     if (s.len == 0) return null;
-    const d = parseDec(s) orelse return null;
-    const pow = pow10u(d.scale);
+    const d = decimal.parseDec(s) orelse return null;
+    const pow = decimal.pow10u(d.scale);
     const half = @divTrunc(pow, 2);
     var r: i128 = 0;
     if (d.scale == 0) r = d.unscaled else r = @divTrunc(d.unscaled + half, pow);
@@ -2049,7 +1907,7 @@ pub fn exprIsUuid(e: *sql.Expr, cols: []Column) bool {
     return switch (e.*) {
         .cast => |c| std.ascii.eqlIgnoreCase(c.type_name, "uuid"),
         .column => |n| blk: {
-            const i = findColSlice(cols, n) orelse break :blk false;
+            const i = core_ops.findColSlice(cols, n) orelse break :blk false;
             break :blk cols[i].is_uuid;
         },
         .column_idx => |c| c.idx < cols.len and cols[c.idx].is_uuid,
@@ -2158,11 +2016,11 @@ pub fn moneyToNumeric(alloc: std.mem.Allocator, cents: i64) EngineError![]const 
     return out.toOwnedSlice(alloc);
 }
 pub fn canonNumericText(alloc: std.mem.Allocator, text: []const u8) EngineError![]const u8 {
-    const d = parseDec(text) orelse {
+    const d = decimal.parseDec(text) orelse {
         setDiag("invalid input syntax for type numeric: \"{s}\"", .{text});
         return error.InvalidNumeric;
     };
-    return decText(alloc, d) catch return error.OutOfMemory;
+    return decimal.decText(alloc, d) catch return error.OutOfMemory;
 }
 pub fn numericValueText(alloc: std.mem.Allocator, v: Value) EngineError!?[]const u8 {
     switch (v) {
@@ -2181,8 +2039,8 @@ pub fn numericValueText(alloc: std.mem.Allocator, v: Value) EngineError!?[]const
     }
 }
 pub fn numericToInt(v: Value, bits: u8) EngineError!Value {
-    const d = parseDec(v.text) orelse return error.InvalidInt;
-    const pow = pow10u(d.scale);
+    const d = decimal.parseDec(v.text) orelse return error.InvalidInt;
+    const pow = decimal.pow10u(d.scale);
     var rounded: i128 = 0;
     if (d.scale == 0) {
         rounded = d.unscaled;
@@ -2197,22 +2055,22 @@ pub fn numericToInt(v: Value, bits: u8) EngineError!Value {
     return .{ .int = @intCast(rounded) };
 }
 pub fn numericMulInt(alloc: std.mem.Allocator, text: []const u8, m: i128) EngineError!?[]const u8 {
-    var d = parseDec(text) orelse return null;
+    var d = decimal.parseDec(text) orelse return null;
     d.unscaled *= m;
-    return decText(alloc, d) catch return error.OutOfMemory;
+    return decimal.decText(alloc, d) catch return error.OutOfMemory;
 }
 pub fn numericAddSub(alloc: std.mem.Allocator, a: []const u8, b: []const u8, sub: bool) EngineError!?[]const u8 {
-    var da = parseDec(a) orelse return null;
-    var db = parseDec(b) orelse return null;
+    var da = decimal.parseDec(a) orelse return null;
+    var db = decimal.parseDec(b) orelse return null;
     const scale = @max(da.scale, db.scale);
-    da.unscaled *= pow10u(scale - da.scale);
-    db.unscaled *= pow10u(scale - db.scale);
+    da.unscaled *= decimal.pow10u(scale - da.scale);
+    db.unscaled *= decimal.pow10u(scale - db.scale);
     if (da.neg) da.unscaled = -da.unscaled;
     if (db.neg) db.unscaled = -db.unscaled;
     var r = if (sub) da.unscaled - db.unscaled else da.unscaled + db.unscaled;
     const neg = r < 0;
     if (neg) r = -r;
-    return decText(alloc, .{ .neg = neg, .unscaled = r, .scale = scale }) catch return error.OutOfMemory;
+    return decimal.decText(alloc, .{ .neg = neg, .unscaled = r, .scale = scale }) catch return error.OutOfMemory;
 }
 pub const SizeUnit = struct { name: []const u8, limit: i128, round: bool, bits: u8 };
 pub const size_units = [_]SizeUnit{
@@ -2244,7 +2102,7 @@ pub fn prettyInt(alloc: std.mem.Allocator, size0: i128) EngineError![]const u8 {
     return error.Unsupported;
 }
 pub fn prettyNumeric(alloc: std.mem.Allocator, text: []const u8) EngineError!?[]const u8 {
-    const d = parseDec(text) orelse return null;
+    const d = decimal.parseDec(text) orelse return null;
     if (d.scale == 0) {
         var v = d.unscaled;
         if (d.neg) v = -v;
@@ -2252,9 +2110,9 @@ pub fn prettyNumeric(alloc: std.mem.Allocator, text: []const u8) EngineError!?[]
         if (abs < 10240) return std.fmt.allocPrint(alloc, "{d} bytes", .{v}) catch return error.OutOfMemory;
         return try prettyInt(alloc, v);
     }
-    const pow = pow10u(d.scale);
+    const pow = decimal.pow10u(d.scale);
     if (d.unscaled < 10240 * pow) {
-        const t = try decText(alloc, d);
+        const t = try decimal.decText(alloc, d);
         return std.fmt.allocPrint(alloc, "{s} bytes", .{t}) catch return error.OutOfMemory;
     }
     var v = @divTrunc(d.unscaled, pow);
@@ -3107,640 +2965,50 @@ pub const Engine = struct {
         sampled: bool = false,
         has_map: bool = false,
     };
-    pub const costWidth = @import("engine/plan.zig").costWidth;
-    pub const costSeq = @import("engine/plan.zig").costSeq;
-    pub const costConstlike = @import("engine/plan.zig").costConstlike;
-    pub const costPredCol = @import("engine/plan.zig").costPredCol;
-    pub const findIndexForCol = @import("engine/plan.zig").findIndexForCol;
-    pub const costIndex = @import("engine/plan.zig").costIndex;
-    pub const costBitmapIndex = @import("engine/plan.zig").costBitmapIndex;
-    pub const costBitmap = @import("engine/plan.zig").costBitmap;
-    pub const planScan = @import("engine/plan.zig").planScan;
-    pub const buildRowIndex = @import("engine/plan.zig").buildRowIndex;
-    pub const rowIndexFor = @import("engine/plan.zig").rowIndexFor;
-    pub const eqPredInfo = @import("engine/plan.zig").eqPredInfo;
-    pub const appendTableRow = @import("engine/plan.zig").appendTableRow;
-    pub const costNode = @import("engine/plan.zig").costNode;
-    pub const seqOff = @import("engine/plan.zig").seqOff;
-    pub const explainCosts = @import("engine/plan.zig").explainCosts;
-    pub const joinChoice = @import("engine/plan.zig").joinChoice;
-    pub const explainJoinCosts = @import("engine/plan.zig").explainJoinCosts;
-    pub const execExplain = @import("engine/plan.zig").execExplain;
-    pub const execExplainOff = @import("engine/plan.zig").execExplainOff;
-    pub const execAnalyze = @import("engine/plan.zig").execAnalyze;
-    pub const ensureStats = @import("engine/plan.zig").ensureStats;
-    pub const enforceChecks = @import("engine/dml.zig").enforceChecks;
-    pub const enforceForeignKeys = @import("engine/dml.zig").enforceForeignKeys;
-    pub const execInsertSelect = @import("engine/dml.zig").execInsertSelect;
     pub const copyFromData = @import("engine/dml.zig").copyFromData;
-    pub const emitCopyProgress = @import("engine/dml.zig").emitCopyProgress;
-    pub const execCopy = @import("engine/dml.zig").execCopy;
-    pub const copyRuleError = @import("engine/dml.zig").copyRuleError;
-    pub const copyDmlParts = @import("engine/dml.zig").copyDmlParts;
-    pub const copyBeforeIds = @import("engine/dml.zig").copyBeforeIds;
-    pub const runCopyTriggers = @import("engine/dml.zig").runCopyTriggers;
-    pub const runTrigger = @import("engine/dml.zig").runTrigger;
-    pub const execCopyDml = @import("engine/dml.zig").execCopyDml;
-    pub const copyCell = @import("engine/dml.zig").copyCell;
-    pub const execCopyTo = @import("engine/dml.zig").execCopyTo;
-    pub const forceQuoted = @import("engine/dml.zig").forceQuoted;
-    pub const copyRow = @import("engine/dml.zig").copyRow;
-    pub const truncateTree = @import("engine/dml.zig").truncateTree;
-    pub const execInsert = @import("engine/dml.zig").execInsert;
-    pub const execUpdate = @import("engine/dml.zig").execUpdate;
-    pub const execDelete = @import("engine/dml.zig").execDelete;
-    pub const returningResult = @import("engine/dml.zig").returningResult;
-    pub const isDefaultExpr = @import("engine/dml.zig").isDefaultExpr;
-    pub const noteSerialValues = @import("engine/dml.zig").noteSerialValues;
-    pub const applyColumnDefault = @import("engine/dml.zig").applyColumnDefault;
-    pub const validateInsertNotNull = @import("engine/dml.zig").validateInsertNotNull;
-    pub const checkNotNull = @import("engine/dml.zig").checkNotNull;
     pub const savepointCreate = @import("engine/dml.zig").savepointCreate;
     pub const savepointRollbackTo = @import("engine/dml.zig").savepointRollbackTo;
     pub const savepointRelease = @import("engine/dml.zig").savepointRelease;
     pub const gcTick = @import("engine/dml.zig").gcTick;
-    pub const maybeAutoVacuum = @import("engine/dml.zig").maybeAutoVacuum;
-    pub const noteDeadSlot = @import("engine/dml.zig").noteDeadSlot;
-    pub const noteFreeSlot = @import("engine/dml.zig").noteFreeSlot;
-    pub const sortFreeSlots = @import("engine/dml.zig").sortFreeSlots;
-    pub const reclaimFreeSegments = @import("engine/dml.zig").reclaimFreeSegments;
-    pub const truncateDeadTail = @import("engine/dml.zig").truncateDeadTail;
-    pub const reclaimSegments = @import("engine/dml.zig").reclaimSegments;
-    pub const compactTable = @import("engine/dml.zig").compactTable;
-    pub const learnAlpha = @import("engine/dml.zig").learnAlpha;
-    pub const learnWrite = @import("engine/dml.zig").learnWrite;
-    pub const learnEncode = @import("engine/dml.zig").learnEncode;
     pub const noteReplaySample = @import("engine/dml.zig").noteReplaySample;
-    pub const refreshWbTrailer = @import("engine/dml.zig").refreshWbTrailer;
     pub const checkpointCosts = @import("engine/dml.zig").checkpointCosts;
     pub const flushCosts = @import("engine/dml.zig").flushCosts;
-    pub const flushCostsNow = @import("engine/dml.zig").flushCostsNow;
     pub const restoreWbCosts = @import("engine/dml.zig").restoreWbCosts;
     pub const loadWbCosts = @import("engine/dml.zig").loadWbCosts;
     pub const saveSnapshotFile = @import("engine/dml.zig").saveSnapshotFile;
-    pub const compactIfDense = @import("engine/dml.zig").compactIfDense;
-    pub const deadBlocks = @import("engine/dml.zig").deadBlocks;
-    pub const compactionWorthIt = @import("engine/dml.zig").compactionWorthIt;
-    pub const markVacuumSize = @import("engine/dml.zig").markVacuumSize;
-    pub const execVacuum = @import("engine/dml.zig").execVacuum;
-    pub const evalCall = @import("engine/exec.zig").evalCall;
-    pub const srfEval = @import("engine/exec.zig").srfEval;
-    pub const execSelect = @import("engine/exec.zig").execSelect;
-    pub const execSimple = @import("engine/exec.zig").execSimple;
-    pub const applyTail = @import("engine/exec.zig").applyTail;
-    pub const runAggregated = @import("engine/exec.zig").runAggregated;
-    pub const filterParallel = @import("engine/exec.zig").filterParallel;
-    pub const aggregateSerial = @import("engine/exec.zig").aggregateSerial;
-    pub const aggregateParallel = @import("engine/exec.zig").aggregateParallel;
-    pub const projectCtx = @import("engine/exec.zig").projectCtx;
-    pub const updateAcc = @import("engine/exec.zig").updateAcc;
-    pub const project = @import("engine/exec.zig").project;
-    pub const runWindowed = @import("engine/exec.zig").runWindowed;
-    pub const runOrderedAgg = @import("engine/exec.zig").runOrderedAgg;
-    pub const tieEq = @import("engine/exec.zig").tieEq;
-    pub const sortByOrder = @import("engine/exec.zig").sortByOrder;
     pub const init = @import("engine/runtime.zig").init;
     pub const deinit = @import("engine/runtime.zig").deinit;
-    pub const markDirty = @import("engine/runtime.zig").markDirty;
-    pub const analyzeAll = @import("engine/runtime.zig").analyzeAll;
-    pub const noteScan = @import("engine/runtime.zig").noteScan;
-    pub const scansOf = @import("engine/runtime.zig").scansOf;
-    pub const nowNs = @import("engine/runtime.zig").nowNs;
-    pub const calibrateCostsFor = @import("engine/runtime.zig").calibrateCostsFor;
-    pub const selCorrection = @import("engine/runtime.zig").selCorrection;
-    pub const recordJoinFeedback = @import("engine/runtime.zig").recordJoinFeedback;
-    pub const borrowScratch = @import("engine/runtime.zig").borrowScratch;
-    pub const returnScratch = @import("engine/runtime.zig").returnScratch;
-    pub const tempTables = @import("engine/runtime.zig").tempTables;
-    pub const tempColumnar = @import("engine/runtime.zig").tempColumnar;
-    pub const sqs = @import("engine/runtime.zig").sqs;
-    pub const sqe = @import("engine/runtime.zig").sqe;
-    pub const corrList = @import("engine/runtime.zig").corrList;
     pub const find = @import("engine/runtime.zig").find;
-    pub const findRaw = @import("engine/runtime.zig").findRaw;
     pub const createIfMissing = @import("engine/runtime.zig").createIfMissing;
-    pub const checkUnique = @import("engine/runtime.zig").checkUnique;
-    pub const routeHashPartition = @import("engine/runtime.zig").routeHashPartition;
-    pub const partitionKeyExpr = @import("engine/runtime.zig").partitionKeyExpr;
-    pub const partitionKeyValue = @import("engine/runtime.zig").partitionKeyValue;
-    pub const mapRowToChild = @import("engine/runtime.zig").mapRowToChild;
-    pub const parentColMap = @import("engine/runtime.zig").parentColMap;
-    pub const routePartition = @import("engine/runtime.zig").routePartition;
     pub const insertRow = @import("engine/runtime.zig").insertRow;
-    pub const columnarMatchesRows = @import("engine/runtime.zig").columnarMatchesRows;
-    pub const findSemiLeaf = @import("engine/runtime.zig").findSemiLeaf;
-    pub const resolveSameColIds = @import("engine/runtime.zig").resolveSameColIds;
-    pub const applyIdSet = @import("engine/runtime.zig").applyIdSet;
-    pub const maskRows = @import("engine/runtime.zig").maskRows;
-    pub const estimateSemiAndTree = @import("engine/runtime.zig").estimateSemiAndTree;
-    pub const sameColUnionRows = @import("engine/runtime.zig").sameColUnionRows;
-    pub const dictIdOf = @import("engine/runtime.zig").dictIdOf;
-    pub const sameColCount = @import("engine/runtime.zig").sameColCount;
-    pub const semiUnderAndExpr = @import("engine/runtime.zig").semiUnderAndExpr;
-    pub const containsLeaf = @import("engine/runtime.zig").containsLeaf;
-    pub const estimateSemiExpr = @import("engine/runtime.zig").estimateSemiExpr;
-    pub const walkSemiResiduals = @import("engine/runtime.zig").walkSemiResiduals;
-    pub const accumulateResidualSel = @import("engine/runtime.zig").accumulateResidualSel;
-    pub const buildDictSemi = @import("engine/runtime.zig").buildDictSemi;
-    pub const dropColumnar = @import("engine/runtime.zig").dropColumnar;
     pub const dropRowsForBench = @import("engine/runtime.zig").dropRowsForBench;
     pub const fillDummyRowsForBench = @import("engine/runtime.zig").fillDummyRowsForBench;
     pub const installColumnarForLoad = @import("engine/runtime.zig").installColumnarForLoad;
     pub const buildColumnar = @import("engine/runtime.zig").buildColumnar;
-    pub const buildColumnarInner = @import("engine/runtime.zig").buildColumnarInner;
     pub const setTxnContext = @import("engine/runtime.zig").setTxnContext;
     pub const resetTxnContext = @import("engine/runtime.zig").resetTxnContext;
-    pub const txnCtx = @import("engine/runtime.zig").txnCtx;
-    pub const inTxn = @import("engine/runtime.zig").inTxn;
-    pub const snap = @import("engine/runtime.zig").snap;
-    pub const curTxid = @import("engine/runtime.zig").curTxid;
     pub const openWal = @import("engine/runtime.zig").openWal;
     pub const replayWal = @import("engine/runtime.zig").replayWal;
     pub const isolationName = @import("engine/runtime.zig").isolationName;
-    pub const lockTable = @import("engine/runtime.zig").lockTable;
     pub const releaseLocks = @import("engine/runtime.zig").releaseLocks;
     pub const applyWalTail = @import("engine/runtime.zig").applyWalTail;
-    pub const beginAutoSnapshot = @import("engine/runtime.zig").beginAutoSnapshot;
     pub const beginTxn = @import("engine/runtime.zig").beginTxn;
     pub const logStmt = @import("engine/runtime.zig").logStmt;
-    pub const clearXactAdv = @import("engine/runtime.zig").clearXactAdv;
     pub const commitTxn = @import("engine/runtime.zig").commitTxn;
     pub const rollbackTxn = @import("engine/runtime.zig").rollbackTxn;
-    pub const removeInFlight = @import("engine/runtime.zig").removeInFlight;
-    pub const isInFlight = @import("engine/runtime.zig").isInFlight;
-    pub const visibleRow = @import("engine/runtime.zig").visibleRow;
-    pub const txSnapshot = @import("engine/runtime.zig").txSnapshot;
     pub const adoptColumnar = @import("engine/runtime.zig").adoptColumnar;
     pub const columnarTable = @import("engine/runtime.zig").columnarTable;
     pub const isLazy = @import("engine/runtime.zig").isLazy;
     pub const materialize = @import("engine/runtime.zig").materialize;
     pub const rowCount = @import("engine/runtime.zig").rowCount;
     pub const findColumnar = @import("engine/runtime.zig").findColumnar;
-    pub const rewriteAliasExpr = @import("engine/runtime.zig").rewriteAliasExpr;
-    pub const rewriteAliases = @import("engine/runtime.zig").rewriteAliases;
-    pub const rewriteSelectExprs = @import("engine/runtime.zig").rewriteSelectExprs;
-    pub const expandGroupAliases = @import("engine/runtime.zig").expandGroupAliases;
-    pub const execGroupingSets = @import("engine/runtime.zig").execGroupingSets;
     pub const clearNotices = @import("engine/runtime.zig").clearNotices;
     pub const exec = @import("engine/runtime.zig").exec;
-    pub const isCompressibleTypeName = @import("engine/runtime.zig").isCompressibleTypeName;
-    pub const compressionCode = @import("engine/runtime.zig").compressionCode;
-    pub const compKey = @import("engine/runtime.zig").compKey;
-    pub const compCodeForRow = @import("engine/runtime.zig").compCodeForRow;
-    pub const rowCompAt = @import("engine/runtime.zig").rowCompAt;
-    pub const setRowComp = @import("engine/runtime.zig").setRowComp;
-    pub const noteTextCompression = @import("engine/runtime.zig").noteTextCompression;
-    pub const execCreate = @import("engine/runtime.zig").execCreate;
-    pub const execInnerStmt = @import("engine/runtime.zig").execInnerStmt;
-    pub const paramTypeNameOfExpr = @import("engine/runtime.zig").paramTypeNameOfExpr;
-    pub const typeCompatible = @import("engine/runtime.zig").typeCompatible;
-    pub const knownTypeName = @import("engine/runtime.zig").knownTypeName;
-    pub const maxParamIdx = @import("engine/runtime.zig").maxParamIdx;
-    pub const self_maxParamIdx = @import("engine/runtime.zig").self_maxParamIdx;
-    pub const inferParamFromExpr = @import("engine/runtime.zig").inferParamFromExpr;
-    pub const colTypeOfExpr = @import("engine/runtime.zig").colTypeOfExpr;
-    pub const inferResultOfExpr = @import("engine/runtime.zig").inferResultOfExpr;
-    pub const qualifiedPrefix = @import("engine/runtime.zig").qualifiedPrefix;
-    pub const lowerDup = @import("engine/runtime.zig").lowerDup;
-    pub const deparseDefault = @import("engine/runtime.zig").deparseDefault;
-    pub const execCreateComposite = @import("engine/runtime.zig").execCreateComposite;
-    pub const execCreateEnum = @import("engine/runtime.zig").execCreateEnum;
-    pub const execCreateTableOf = @import("engine/runtime.zig").execCreateTableOf;
-    pub const execAlterTableTyped = @import("engine/runtime.zig").execAlterTableTyped;
-    pub const execDropType = @import("engine/runtime.zig").execDropType;
-    pub const setSearchPath = @import("engine/runtime.zig").setSearchPath;
     pub const currentSearchPath = @import("engine/runtime.zig").currentSearchPath;
-    pub const resolveCreateName = @import("engine/runtime.zig").resolveCreateName;
     pub const resolveTableName = @import("engine/runtime.zig").resolveTableName;
-    pub const isRevoked = @import("engine/runtime.zig").isRevoked;
-    pub const ensureSchemaDesc = @import("engine/runtime.zig").ensureSchemaDesc;
-    pub const findOpByName = @import("engine/runtime.zig").findOpByName;
-    pub const execAlterOperator = @import("engine/runtime.zig").execAlterOperator;
-    pub const execDoBlock = @import("engine/runtime.zig").execDoBlock;
-    pub const arrayStrings = @import("engine/runtime.zig").arrayStrings;
-    pub const setIdxFlag = @import("engine/runtime.zig").setIdxFlag;
-    pub const idxFlag = @import("engine/runtime.zig").idxFlag;
-    pub const createConstraintIndex = @import("engine/runtime.zig").createConstraintIndex;
-    pub const addUniqSet = @import("engine/runtime.zig").addUniqSet;
-    pub const fmtKeyVals = @import("engine/runtime.zig").fmtKeyVals;
-    pub const fmtColsList = @import("engine/runtime.zig").fmtColsList;
-    pub const checkUniqueBuild = @import("engine/runtime.zig").checkUniqueBuild;
-    pub const checkUniqueInsert = @import("engine/runtime.zig").checkUniqueInsert;
-    pub const checkUniqueInsertSkip = @import("engine/runtime.zig").checkUniqueInsertSkip;
-    pub const applyUniqSpecs = @import("engine/runtime.zig").applyUniqSpecs;
-    pub const recordIndexMeta = @import("engine/runtime.zig").recordIndexMeta;
-    pub const indexAm = @import("engine/runtime.zig").indexAm;
-    pub const amByName = @import("engine/runtime.zig").amByName;
-    pub const amFromOid = @import("engine/ddl.zig").amFromOid;
-    pub const amProp = @import("engine/ddl.zig").amProp;
-    pub const indexProp = @import("engine/ddl.zig").indexProp;
-    pub const colProp = @import("engine/ddl.zig").colProp;
     pub const typeOid = @import("engine/ddl.zig").typeOid;
-    pub const funcDisplay = @import("engine/ddl.zig").funcDisplay;
-    pub const valueTypeName = @import("engine/ddl.zig").valueTypeName;
-    pub const applyBaseCast = @import("engine/ddl.zig").applyBaseCast;
-    pub const regKindOf = @import("engine/ddl.zig").regKindOf;
-    pub const regUnquote = @import("engine/ddl.zig").regUnquote;
-    pub const regParseQual = @import("engine/ddl.zig").regParseQual;
-    pub const regKnownCollation = @import("engine/ddl.zig").regKnownCollation;
-    pub const regTypeCanon = @import("engine/ddl.zig").regTypeCanon;
-    pub const regTypeKnown = @import("engine/ddl.zig").regTypeKnown;
-    pub const regSchemaExists = @import("engine/ddl.zig").regSchemaExists;
-    pub const regRoleExists = @import("engine/ddl.zig").regRoleExists;
-    pub const regProcExists = @import("engine/ddl.zig").regProcExists;
-    pub const regProcSigExists = @import("engine/ddl.zig").regProcSigExists;
-    pub const resolveReg = @import("engine/ddl.zig").resolveReg;
-    pub const regTypmod = @import("engine/ddl.zig").regTypmod;
-    pub const regFormatType = @import("engine/ddl.zig").regFormatType;
-    pub const concatTypeName = @import("engine/ddl.zig").concatTypeName;
-    pub const expandVariadic = @import("engine/ddl.zig").expandVariadic;
-    pub const evalArgTypeName = @import("engine/ddl.zig").evalArgTypeName;
-    pub const execInsertDefault = @import("engine/ddl.zig").execInsertDefault;
-    pub const execMaintenance = @import("engine/ddl.zig").execMaintenance;
-    pub const sqlLiteral = @import("engine/ddl.zig").sqlLiteral;
-    pub const plpgsqlSubst = @import("engine/ddl.zig").plpgsqlSubst;
-    pub const plpgsqlExecText = @import("engine/ddl.zig").plpgsqlExecText;
-    pub const evalPlpgsqlBody = @import("engine/ddl.zig").evalPlpgsqlBody;
-    pub const execRenameSchema = @import("engine/ddl.zig").execRenameSchema;
-    pub const splitSchemaElements = @import("engine/ddl.zig").splitSchemaElements;
-    pub const resolveSchemaTable = @import("engine/ddl.zig").resolveSchemaTable;
-    pub const rewriteViewFrom = @import("engine/ddl.zig").rewriteViewFrom;
-    pub const execCreateSchema = @import("engine/ddl.zig").execCreateSchema;
-    pub const srcForSchemaElement = @import("engine/ddl.zig").srcForSchemaElement;
-    pub const parsedTableName = @import("engine/ddl.zig").parsedTableName;
-    pub const addSchemaObj = @import("engine/ddl.zig").addSchemaObj;
-    pub const cleanupSchema = @import("engine/ddl.zig").cleanupSchema;
-    pub const objKind = @import("engine/ddl.zig").objKind;
-    pub const execDropSchema = @import("engine/ddl.zig").execDropSchema;
-    pub const firstUnknownCol = @import("engine/ddl.zig").firstUnknownCol;
-    pub const validateViewSelect = @import("engine/ddl.zig").validateViewSelect;
-    pub const execCreateView = @import("engine/ddl.zig").execCreateView;
-    pub const execDropView = @import("engine/ddl.zig").execDropView;
-    pub const deparseViewExpr = @import("engine/ddl.zig").deparseViewExpr;
-    pub const deparseViewSelect = @import("engine/ddl.zig").deparseViewSelect;
-    pub const collectRelCols = @import("engine/ddl.zig").collectRelCols;
-    pub const ambiguousInExpr = @import("engine/ddl.zig").ambiguousInExpr;
-    pub const groupKeyCovers = @import("engine/ddl.zig").groupKeyCovers;
-    pub const checkGroupSemantics = @import("engine/ddl.zig").checkGroupSemantics;
-    pub const runtimeExists = @import("engine/ddl.zig").runtimeExists;
-    pub const execPrepare = @import("engine/ddl.zig").execPrepare;
-    pub const fromColumns = @import("engine/ddl.zig").fromColumns;
-    pub const notePreparedPlan = @import("engine/ddl.zig").notePreparedPlan;
-    pub const execExecute = @import("engine/ddl.zig").execExecute;
-    pub const execDeallocate = @import("engine/ddl.zig").execDeallocate;
-    pub const scanFromTerm = @import("engine/ddl.zig").scanFromTerm;
-    pub const execExtraFrom = @import("engine/ddl.zig").execExtraFrom;
-    pub const colsForResult = @import("engine/ddl.zig").colsForResult;
-    pub const termName = @import("engine/ddl.zig").termName;
-    pub const cursors = @import("engine/ddl.zig").cursors;
-    pub const clearSqlCursors = @import("engine/ddl.zig").clearSqlCursors;
-    pub const execDeclareCursor = @import("engine/ddl.zig").execDeclareCursor;
-    pub const execFetchCursor = @import("engine/ddl.zig").execFetchCursor;
-    pub const execCloseCursor = @import("engine/ddl.zig").execCloseCursor;
-    pub const execWith = @import("engine/ddl.zig").execWith;
-    pub const deparseOperand = @import("engine/ddl.zig").deparseOperand;
-    pub const deparseExpr = @import("engine/ddl.zig").deparseExpr;
-    pub const pgConcatOperand = @import("engine/ddl.zig").pgConcatOperand;
-    pub const pgLsnDeparse = @import("engine/ddl.zig").pgLsnDeparse;
-    pub const explainFunctionCross = @import("engine/ddl.zig").explainFunctionCross;
-    pub const materializeResult = @import("engine/ddl.zig").materializeResult;
-    pub const planKeyExpr = @import("engine/ddl.zig").planKeyExpr;
-    pub const execExplainWrite = @import("engine/ddl.zig").execExplainWrite;
-    pub const execExplainCtas = @import("engine/ddl.zig").execExplainCtas;
-    pub const execExplainExecute = @import("engine/ddl.zig").execExplainExecute;
-    pub const execExplainAny = @import("engine/ddl.zig").execExplainAny;
-    pub const valueLess = @import("engine/ddl.zig").valueLess;
-    pub const ciIndex = @import("engine/ddl.zig").ciIndex;
-    pub const execDropTables = @import("engine/ddl.zig").execDropTables;
-    pub const execDropName = @import("engine/ddl.zig").execDropName;
-    pub const execDrop = @import("engine/ddl.zig").execDrop;
-    pub const ensureRowsMaterialized = @import("engine/ddl.zig").ensureRowsMaterialized;
-    pub const noteTable = @import("engine/ddl.zig").noteTable;
-    pub const tableSeq = @import("engine/ddl.zig").tableSeq;
-    pub const checkInsertPriv = @import("engine/ddl.zig").checkInsertPriv;
     pub const refreshCatalogIfNeeded = @import("engine/ddl.zig").refreshCatalogIfNeeded;
-    pub const invalidateCatalogs = @import("engine/ddl.zig").invalidateCatalogs;
-    pub const refreshCatalog = @import("engine/ddl.zig").refreshCatalog;
-    pub const reuseSlot = @import("engine/ddl.zig").reuseSlot;
-    pub const txnWrote = @import("engine/ddl.zig").txnWrote;
-    pub const txnViewGet = @import("engine/ddl.zig").txnViewGet;
-    pub const txnViewDrop = @import("engine/ddl.zig").txnViewDrop;
-    pub const dropAllViews = @import("engine/ddl.zig").dropAllViews;
-    pub const txnViewBuild = @import("engine/ddl.zig").txnViewBuild;
-    pub const ddlKey = @import("engine/ddl.zig").ddlKey;
-    pub const registerDdlObject = @import("engine/ddl.zig").registerDdlObject;
-    pub const removeDdlObject = @import("engine/ddl.zig").removeDdlObject;
-    pub const hasDdlObject = @import("engine/ddl.zig").hasDdlObject;
-    pub const bumpFnCount = @import("engine/ddl.zig").bumpFnCount;
-    pub const fnCount = @import("engine/ddl.zig").fnCount;
-    pub const removeFnExact = @import("engine/ddl.zig").removeFnExact;
-    pub const removeFnAny = @import("engine/ddl.zig").removeFnAny;
-    pub const b64Encode = @import("engine/ddl.zig").b64Encode;
-    pub const b64Decode = @import("engine/ddl.zig").b64Decode;
-    pub const md5Hex = @import("engine/ddl.zig").md5Hex;
-    pub const isHexStr = @import("engine/ddl.zig").isHexStr;
-    pub const scramParts = @import("engine/ddl.zig").scramParts;
-    pub const validScram = @import("engine/ddl.zig").validScram;
-    pub const scramDerive = @import("engine/ddl.zig").scramDerive;
-    pub const scramHash = @import("engine/catalog.zig").scramHash;
-    pub const scramMatchesEmpty = @import("engine/catalog.zig").scramMatchesEmpty;
-    pub const preparePassword = @import("engine/catalog.zig").preparePassword;
-    pub const hasEnabledLoginTrigger = @import("engine/catalog.zig").hasEnabledLoginTrigger;
     pub const fireLoginTriggers = @import("engine/catalog.zig").fireLoginTriggers;
-    pub const execPlpgsqlLogin = @import("engine/catalog.zig").execPlpgsqlLogin;
-    pub const applyRoleOpts = @import("engine/catalog.zig").applyRoleOpts;
-    pub const noteRead = @import("engine/catalog.zig").noteRead;
-    pub const preparedWrote = @import("engine/catalog.zig").preparedWrote;
-    pub const txnRead = @import("engine/catalog.zig").txnRead;
-    pub const preparedHasLock = @import("engine/catalog.zig").preparedHasLock;
-    pub const preparedDropped = @import("engine/catalog.zig").preparedDropped;
-    pub const isPreparedTx = @import("engine/catalog.zig").isPreparedTx;
-    pub const execPrepareXact = @import("engine/catalog.zig").execPrepareXact;
-    pub const execCommitPrepared = @import("engine/catalog.zig").execCommitPrepared;
-    pub const execRollbackPrepared = @import("engine/catalog.zig").execRollbackPrepared;
-    pub const freePreparedXact = @import("engine/catalog.zig").freePreparedXact;
-    pub const currentRoleState = @import("engine/catalog.zig").currentRoleState;
-    pub const currentIsSuper = @import("engine/catalog.zig").currentIsSuper;
-    pub const roleIsSuper = @import("engine/catalog.zig").roleIsSuper;
-    pub const membershipOf = @import("engine/catalog.zig").membershipOf;
-    pub const addMembership = @import("engine/catalog.zig").addMembership;
-    pub const hasAdminOn = @import("engine/catalog.zig").hasAdminOn;
-    pub const canSetRole = @import("engine/catalog.zig").canSetRole;
-    pub const hasPrivsOfRole = @import("engine/catalog.zig").hasPrivsOfRole;
-    pub const isOwnerRole = @import("engine/catalog.zig").isOwnerRole;
-    pub const checkCreateAttr = @import("engine/catalog.zig").checkCreateAttr;
-    pub const checkAlterAttr = @import("engine/catalog.zig").checkAlterAttr;
-    pub const roleExistsOrFail = @import("engine/catalog.zig").roleExistsOrFail;
-    pub const execCreateRole = @import("engine/catalog.zig").execCreateRole;
-    pub const execAlterRole = @import("engine/catalog.zig").execAlterRole;
-    pub const execDropRole = @import("engine/catalog.zig").execDropRole;
-    pub const execCommentRole = @import("engine/catalog.zig").execCommentRole;
-    pub const execRoleGrant = @import("engine/catalog.zig").execRoleGrant;
-    pub const rebuildAuthid = @import("engine/catalog.zig").rebuildAuthid;
-    pub const populateAuthid = @import("engine/catalog.zig").populateAuthid;
-    pub const populatePrepared = @import("engine/catalog.zig").populatePrepared;
-    pub const populatePreparedXacts = @import("engine/catalog.zig").populatePreparedXacts;
-    pub const execRawDdl = @import("engine/catalog.zig").execRawDdl;
-    pub const rawCreateDdl = @import("engine/catalog.zig").rawCreateDdl;
-    pub const ddlLabel = @import("engine/catalog.zig").ddlLabel;
-    pub const normSqlType = @import("engine/catalog.zig").normSqlType;
-    pub const exprSqlType = @import("engine/catalog.zig").exprSqlType;
-    pub const arrayElemSqlType = @import("engine/catalog.zig").arrayElemSqlType;
-    pub const reloptState = @import("engine/catalog.zig").reloptState;
-    pub const reloptText = @import("engine/catalog.zig").reloptText;
-    pub const catDup = @import("engine/catalog.zig").catDup;
-    pub const reloptValue = @import("engine/catalog.zig").reloptValue;
-    pub const reloptOrig = @import("engine/catalog.zig").reloptOrig;
-    pub const reloptCanon = @import("engine/catalog.zig").reloptCanon;
-    pub const validateRelOptions = @import("engine/catalog.zig").validateRelOptions;
-    pub const storeRelOptions = @import("engine/catalog.zig").storeRelOptions;
-    pub const setReloptsFromText = @import("engine/catalog.zig").setReloptsFromText;
-    pub const syncReloptions = @import("engine/catalog.zig").syncReloptions;
-    pub const execAlterReloptions = @import("engine/catalog.zig").execAlterReloptions;
-    pub const recordPk = @import("engine/catalog.zig").recordPk;
-    pub const recordViewPkDeps = @import("engine/catalog.zig").recordViewPkDeps;
-    pub const removeUniqueIdxEntry = @import("engine/catalog.zig").removeUniqueIdxEntry;
-    pub const dropTableMeta = @import("engine/catalog.zig").dropTableMeta;
-    pub const execAlterIndexStats = @import("engine/catalog.zig").execAlterIndexStats;
-    pub const execRenameTable = @import("engine/catalog.zig").execRenameTable;
-    pub const execAlterSchemaOwner = @import("engine/catalog.zig").execAlterSchemaOwner;
-    pub const execReindexIndex = @import("engine/catalog.zig").execReindexIndex;
-    pub const dropIndexByName = @import("engine/catalog.zig").dropIndexByName;
-    pub const execDropConstraint = @import("engine/catalog.zig").execDropConstraint;
-    pub const recordHashParts = @import("engine/catalog.zig").recordHashParts;
-    pub const bareSchemaName = @import("engine/catalog.zig").bareSchemaName;
-    pub const stripSchema = @import("engine/catalog.zig").stripSchema;
-    pub const relOidOf = @import("engine/catalog.zig").relOidOf;
-    pub const hasRelationPriv = @import("engine/catalog.zig").hasRelationPriv;
-    pub const addRelLock = @import("engine/catalog.zig").addRelLock;
-    pub const lockDescendants = @import("engine/catalog.zig").lockDescendants;
-    pub const collectSelectRels = @import("engine/catalog.zig").collectSelectRels;
-    pub const collectExprRels = @import("engine/catalog.zig").collectExprRels;
-    pub const treeMembers = @import("engine/catalog.zig").treeMembers;
-    pub const materializeInheritTree = @import("engine/catalog.zig").materializeInheritTree;
-    pub const typedTableGuard = @import("engine/catalog.zig").typedTableGuard;
-    pub const execAlterReplIdent = @import("engine/catalog.zig").execAlterReplIdent;
-    pub const execAlterColumnDefault = @import("engine/catalog.zig").execAlterColumnDefault;
-    pub const execAlterNotNull = @import("engine/catalog.zig").execAlterNotNull;
-    pub const execAlterRenameColumn = @import("engine/catalog.zig").execAlterRenameColumn;
-    pub const execAlterAddColumn = @import("engine/catalog.zig").execAlterAddColumn;
-    pub const treeHasCol = @import("engine/catalog.zig").treeHasCol;
-    pub const execLockTable = @import("engine/catalog.zig").execLockTable;
-    pub const recordPartParent = @import("engine/catalog.zig").recordPartParent;
-    pub const boundMatchesRow = @import("engine/catalog.zig").boundMatchesRow;
-    pub const checkDefaultPartition = @import("engine/catalog.zig").checkDefaultPartition;
-    pub const execDetachPartition = @import("engine/catalog.zig").execDetachPartition;
-    pub const execAttachIndexPartition = @import("engine/catalog.zig").execAttachIndexPartition;
-    pub const partParentOf = @import("engine/catalog.zig").partParentOf;
-    pub const partTreeMember = @import("engine/catalog.zig").partTreeMember;
-    pub const isPartitionedRel = @import("engine/catalog.zig").isPartitionedRel;
-    pub const partChildren = @import("engine/catalog.zig").partChildren;
-    pub const relOidByName = @import("engine/catalog.zig").relOidByName;
-    pub const relNameByOid = @import("engine/catalog.zig").relNameByOid;
-    pub const regclassText = @import("engine/catalog.zig").regclassText;
-    pub const partRoot = @import("engine/catalog.zig").partRoot;
-    pub const materializeFromFunction = @import("engine/catalog.zig").materializeFromFunction;
-    pub const execCreatePartition = @import("engine/catalog.zig").execCreatePartition;
-    pub const hashCombine = @import("engine/catalog.zig").hashCombine;
-    pub const satisfiesHashPartition = @import("engine/catalog.zig").satisfiesHashPartition;
-    pub const registerExclude = @import("engine/catalog.zig").registerExclude;
-    pub const execAlterColumnCompression = @import("engine/catalog.zig").execAlterColumnCompression;
-    pub const execAlterColumnStorage = @import("engine/catalog.zig").execAlterColumnStorage;
-    pub const funcNameOfExpr = @import("engine/catalog.zig").funcNameOfExpr;
-    pub const textRefsFuncRet = @import("engine/catalog.zig").textRefsFuncRet;
-    pub const typeDepMessage = @import("engine/catalog.zig").typeDepMessage;
-    pub const typeBaseEq = @import("engine/catalog.zig").typeBaseEq;
-    pub const textRefsType = @import("engine/catalog.zig").textRefsType;
-    pub const textHasWord = @import("engine/catalog.zig").textHasWord;
-    pub const rowTypeDepMessage = @import("engine/catalog.zig").rowTypeDepMessage;
-    pub const execAlterColumnType = @import("engine/catalog.zig").execAlterColumnType;
-    pub const execDropColumn = @import("engine/catalog.zig").execDropColumn;
-    pub const advKeyArgs = @import("engine/catalog.zig").advKeyArgs;
-    pub const advAcquire = @import("engine/catalog.zig").advAcquire;
-    pub const advUnlock = @import("engine/catalog.zig").advUnlock;
-    pub const checkExclusion = @import("engine/catalog.zig").checkExclusion;
-    pub const indexDefText = @import("engine/catalog.zig").indexDefText;
-    pub const aggNormType = @import("engine/catalog.zig").aggNormType;
-    pub const aggNormElem = @import("engine/catalog.zig").aggNormElem;
-    pub const normAggArgs = @import("engine/catalog.zig").normAggArgs;
-    pub const aggKeyAlloc = @import("engine/catalog.zig").aggKeyAlloc;
-    pub const fnSigMatch = @import("engine/catalog.zig").fnSigMatch;
-    pub const fnRetOf = @import("engine/catalog.zig").fnRetOf;
-    pub const fnStrictOf = @import("engine/catalog.zig").fnStrictOf;
-    pub const fnSecondArg = @import("engine/catalog.zig").fnSecondArg;
-    pub const noteCreateOwners = @import("engine/catalog.zig").noteCreateOwners;
-    pub const curRoleName = @import("engine/catalog.zig").curRoleName;
-    pub const isSuperRole = @import("engine/catalog.zig").isSuperRole;
-    pub const aclKeyBuf = @import("engine/catalog.zig").aclKeyBuf;
-    pub const aclKeyAlloc = @import("engine/catalog.zig").aclKeyAlloc;
-    pub const setOwner = @import("engine/catalog.zig").setOwner;
-    pub const setOwnerRole = @import("engine/catalog.zig").setOwnerRole;
-    pub const ownerOf = @import("engine/catalog.zig").ownerOf;
-    pub const aclList = @import("engine/catalog.zig").aclList;
-    pub const aclEnsureOwner = @import("engine/catalog.zig").aclEnsureOwner;
-    pub const aclBitLetters = @import("engine/catalog.zig").aclBitLetters;
-    pub const aclTextAlloc = @import("engine/catalog.zig").aclTextAlloc;
-    pub const execAclChange = @import("engine/catalog.zig").execAclChange;
-    pub const execAlterTableOwner = @import("engine/catalog.zig").execAlterTableOwner;
-    pub const execDefaultPrivGrant = @import("engine/catalog.zig").execDefaultPrivGrant;
-    pub const clearAcl = @import("engine/catalog.zig").clearAcl;
-    pub const clearOwner = @import("engine/catalog.zig").clearOwner;
-    pub const dropRoleDeps = @import("engine/catalog.zig").dropRoleDeps;
-    pub const checkDropRole = @import("engine/catalog.zig").checkDropRole;
-    pub const execOwnedChange = @import("engine/catalog.zig").execOwnedChange;
-    pub const cmdScope = @import("engine/catalog.zig").cmdScope;
-    pub const consumeCommand = @import("engine/catalog.zig").consumeCommand;
-    pub const comboOrCmd = @import("engine/catalog.zig").comboOrCmd;
-    pub const stampInsert = @import("engine/catalog.zig").stampInsert;
-    pub const storeAgg = @import("engine/catalog.zig").storeAgg;
-    pub const aggOptionValue = @import("engine/catalog.zig").aggOptionValue;
-    pub const execCreateAggregate = @import("engine/catalog.zig").execCreateAggregate;
-    pub const execCommentAggregate = @import("engine/catalog.zig").execCommentAggregate;
-    pub const execAlterAggregateRename = @import("engine/catalog.zig").execAlterAggregateRename;
-    pub const execDropAggregate = @import("engine/join.zig").execDropAggregate;
-    pub const recordRule = @import("engine/join.zig").recordRule;
-    pub const recordTrigger = @import("engine/join.zig").recordTrigger;
-    pub const dropRuleTrigger = @import("engine/join.zig").dropRuleTrigger;
-    pub const rawDropDdl = @import("engine/join.zig").rawDropDdl;
-    pub const execCreateIndex = @import("engine/join.zig").execCreateIndex;
-    pub const splitOnConjuncts = @import("engine/join.zig").splitOnConjuncts;
-    pub const appendColKey = @import("engine/join.zig").appendColKey;
-    pub const exactExtraRatio = @import("engine/join.zig").exactExtraRatio;
-    pub const extraRowOk = @import("engine/join.zig").extraRowOk;
-    pub const firstColIn = @import("engine/join.zig").firstColIn;
-    pub const colPairSameSel = @import("engine/join.zig").colPairSameSel;
-    pub const colEqLitSel = @import("engine/join.zig").colEqLitSel;
-    pub const extraConjunctSel = @import("engine/join.zig").extraConjunctSel;
-    pub const compareDefaultSel = @import("engine/join.zig").compareDefaultSel;
-    pub const extraEstimate = @import("engine/join.zig").extraEstimate;
-    pub const flattenAnd = @import("engine/join.zig").flattenAnd;
-    pub const foldWhereEq = @import("engine/join.zig").foldWhereEq;
-    pub const normalizeMultiKeyJoins = @import("engine/join.zig").normalizeMultiKeyJoins;
-    pub const expandUsingStar = @import("engine/join.zig").expandUsingStar;
-    pub const execJoin = @import("engine/join.zig").execJoin;
-    pub const execCrossJoin = @import("engine/join.zig").execCrossJoin;
-    pub const execJoinImpl = @import("engine/join.zig").execJoinImpl;
-    pub const pushKeyCand = @import("engine/join.zig").pushKeyCand;
-    pub const floatKeyCounts = @import("engine/join.zig").floatKeyCounts;
-    pub const dropFloatCounts = @import("engine/join.zig").dropFloatCounts;
-    pub const exactKeyProduct = @import("engine/join.zig").exactKeyProduct;
-    pub const encValueCounts = @import("engine/join.zig").encValueCounts;
-    pub const maskFanoutJoin = @import("engine/join.zig").maskFanoutJoin;
-    pub const fanResolveNode = @import("engine/join.zig").fanResolveNode;
-    pub const hubFanoutJoin = @import("engine/join.zig").hubFanoutJoin;
-    pub const classCountsInto = @import("engine/join.zig").classCountsInto;
-    pub const treeMap = @import("engine/join.zig").treeMap;
-    pub const treeFanoutJoin = @import("engine/join.zig").treeFanoutJoin;
-    pub const classJoinPairs = @import("engine/join.zig").classJoinPairs;
-    pub const freeNeighborMaps = @import("engine/join.zig").freeNeighborMaps;
-    pub const multiKeyStarFanout = @import("engine/join.zig").multiKeyStarFanout;
-    pub const mkFreeTupleMap = @import("engine/join.zig").mkFreeTupleMap;
-    pub const mkFreeMaps = @import("engine/join.zig").mkFreeMaps;
-    pub const mkTreeMap = @import("engine/join.zig").mkTreeMap;
-    pub const multiKeyTreeFanout = @import("engine/join.zig").multiKeyTreeFanout;
-    pub const switchedJoinPairs = @import("engine/join.zig").switchedJoinPairs;
-    pub const joinDistWithBase = @import("engine/join.zig").joinDistWithBase;
-    pub const exactJoinedDist = @import("engine/join.zig").exactJoinedDist;
-    pub const exactCountsCached = @import("engine/join.zig").exactCountsCached;
-    pub const exactTempCounts = @import("engine/join.zig").exactTempCounts;
-    pub const switchedKeyDist = @import("engine/join.zig").switchedKeyDist;
-    pub const baseKeyDist = @import("engine/join.zig").baseKeyDist;
-    pub const estimateJoinPairs = @import("engine/join.zig").estimateJoinPairs;
-    pub const computeTempStats = @import("engine/join.zig").computeTempStats;
-    pub const qualifierOf = @import("engine/join.zig").qualifierOf;
-    pub const keyColFor = @import("engine/join.zig").keyColFor;
-    pub const colExprName = @import("engine/join.zig").colExprName;
-    pub const fusedSpecOfCall = @import("engine/join.zig").fusedSpecOfCall;
-    pub const fusedAggValue = @import("engine/join.zig").fusedAggValue;
-    pub const fusedLiteral = @import("engine/join.zig").fusedLiteral;
-    pub const fusedHavingOk = @import("engine/join.zig").fusedHavingOk;
-    pub const fusedHavingShape = @import("engine/join.zig").fusedHavingShape;
-    pub const starJoinAggregate = @import("engine/query.zig").starJoinAggregate;
-    pub const execJoinChain = @import("engine/query.zig").execJoinChain;
-    pub const materializeJoinSubqueries = @import("engine/query.zig").materializeJoinSubqueries;
-    pub const materializeJoinSubquery = @import("engine/query.zig").materializeJoinSubquery;
-    pub const joinConnects = @import("engine/query.zig").joinConnects;
-    pub const tableColOf = @import("engine/query.zig").tableColOf;
-    pub const tableColOfAlias = @import("engine/query.zig").tableColOfAlias;
-    pub const isLiteral = @import("engine/query.zig").isLiteral;
-    pub const filterEqColAlias = @import("engine/query.zig").filterEqColAlias;
-    pub const exprTables = @import("engine/query.zig").exprTables;
-    pub const assignConjuncts = @import("engine/query.zig").assignConjuncts;
-    pub const buildJoinFilters = @import("engine/query.zig").buildJoinFilters;
-    pub const statEqSel = @import("engine/query.zig").statEqSel;
-    pub const statLtFrac = @import("engine/query.zig").statLtFrac;
-    pub const statStrEqSel = @import("engine/query.zig").statStrEqSel;
-    pub const statStrLtFrac = @import("engine/query.zig").statStrLtFrac;
-    pub const filterEqLitAlias = @import("engine/query.zig").filterEqLitAlias;
-    pub const ngramFreq = @import("engine/query.zig").ngramFreq;
-    pub const suffixFreq = @import("engine/query.zig").suffixFreq;
-    pub const runSel = @import("engine/query.zig").runSel;
-    pub const statInfixLikeSel = @import("engine/query.zig").statInfixLikeSel;
-    pub const statLikeSel = @import("engine/query.zig").statLikeSel;
-    pub const ensureColStatQuick = @import("engine/query.zig").ensureColStatQuick;
-    pub const orExprSupported = @import("engine/query.zig").orExprSupported;
-    pub const dupeStringLits = @import("engine/query.zig").dupeStringLits;
-    pub const orExprSame = @import("engine/query.zig").orExprSame;
-    pub const crossAliasOr = @import("engine/query.zig").crossAliasOr;
-    pub const orUnionOnTable = @import("engine/query.zig").orUnionOnTable;
-    pub const selfJoinUnionPairs = @import("engine/query.zig").selfJoinUnionPairs;
-    pub const exprBelongsTo = @import("engine/query.zig").exprBelongsTo;
-    pub const collectInSubqueries = @import("engine/query.zig").collectInSubqueries;
-    pub const destroyOrReqSubs = @import("engine/query.zig").destroyOrReqSubs;
-    pub const materializeRangeMap = @import("engine/query.zig").materializeRangeMap;
-    pub const buildRangeOrSubSet = @import("engine/query.zig").buildRangeOrSubSet;
-    pub const buildOrSubSet = @import("engine/query.zig").buildOrSubSet;
-    pub const refreshOrReq = @import("engine/query.zig").refreshOrReq;
-    pub const measureOrReq = @import("engine/query.zig").measureOrReq;
-    pub const bumpTableVer = @import("engine/query.zig").bumpTableVer;
-    pub const orReqVers = @import("engine/query.zig").orReqVers;
-    pub const orMemBudget = @import("engine/query.zig").orMemBudget;
-    pub const nextOrStamp = @import("engine/query.zig").nextOrStamp;
-    pub const orReqBytes = @import("engine/query.zig").orReqBytes;
-    pub const evictOrReq = @import("engine/query.zig").evictOrReq;
-    pub const orJointFrac = @import("engine/query.zig").orJointFrac;
-    pub const whereSelectivity = @import("engine/query.zig").whereSelectivity;
-    pub const whereSelectivityAlias = @import("engine/query.zig").whereSelectivityAlias;
-    pub const filteredKeyNdv = @import("engine/query.zig").filteredKeyNdv;
-    pub const predBoundsStr = @import("engine/query.zig").predBoundsStr;
-    pub const flipCmp = @import("engine/query.zig").flipCmp;
-    pub const keyPredAlias = @import("engine/query.zig").keyPredAlias;
-    pub const predSelInt = @import("engine/query.zig").predSelInt;
-    pub const predPassInt = @import("engine/query.zig").predPassInt;
-    pub const predSelStr = @import("engine/query.zig").predSelStr;
-    pub const predPassStr = @import("engine/query.zig").predPassStr;
-    pub const histPosLt = @import("engine/query.zig").histPosLt;
-    pub const histNdvInRange = @import("engine/query.zig").histNdvInRange;
-    pub const histStrPosLt = @import("engine/query.zig").histStrPosLt;
-    pub const histStrPosLe = @import("engine/query.zig").histStrPosLe;
-    pub const strKey = @import("engine/query.zig").strKey;
-    pub const histStrNdvInRange = @import("engine/query.zig").histStrNdvInRange;
-    pub const filterSelFor = @import("engine/query.zig").filterSelFor;
-    pub const resNdvInRange = @import("engine/query.zig").resNdvInRange;
-    pub const use_sub_possible = @import("engine/query.zig").use_sub_possible;
-    pub const resSubKey = @import("engine/query.zig").resSubKey;
-    pub const resSubEndKey = @import("engine/query.zig").resSubEndKey;
-    pub const resExactFrac = @import("engine/query.zig").resExactFrac;
-    pub const resSubCdf = @import("engine/query.zig").resSubCdf;
-    pub const resMassFrac = @import("engine/query.zig").resMassFrac;
-    pub const colStatFullScan = @import("engine/query.zig").colStatFullScan;
-    pub const statScale = @import("engine/query.zig").statScale;
-    pub const pairCount = @import("engine/query.zig").pairCount;
-    pub const mapPairsScaled = @import("engine/query.zig").mapPairsScaled;
-    pub const cdfPairs = @import("engine/query.zig").cdfPairs;
-    pub const joinSelFiltered = @import("engine/query.zig").joinSelFiltered;
-    pub const joinNdv = @import("engine/query.zig").joinNdv;
-    pub const joinNdvAlias = @import("engine/query.zig").joinNdvAlias;
-    pub const dropJoinTemp = @import("engine/query.zig").dropJoinTemp;
-    pub const emitOuterNulls = @import("engine/query.zig").emitOuterNulls;
-    pub const prepareSubqueries = @import("engine/query.zig").prepareSubqueries;
-    pub const inSubqueryFromIndex = @import("engine/query.zig").inSubqueryFromIndex;
-    pub const joinAggregate = @import("engine/query.zig").joinAggregate;
-    pub const execRangeJoin = @import("engine/query.zig").execRangeJoin;
-    pub const prepareCorrelated = @import("engine/query.zig").prepareCorrelated;
-    pub const corrMatch = @import("engine/query.zig").corrMatch;
-    pub const clearSubqueries = @import("engine/query.zig").clearSubqueries;
-    pub const infoSchemaTable = @import("engine/query.zig").infoSchemaTable;
     pub const eval = @import("engine/query.zig").eval;
 };
 pub fn siftDown(ctx: anytype, heap: anytype, start: usize) void {
@@ -3817,7 +3085,7 @@ pub const FilterWorker = struct {
                 self.err = e;
                 return;
             };
-            if (truthy(v)) {
+            if (core_ops.truthy(v)) {
                 self.out.append(self.alloc, row) catch |e| {
                     self.err = e;
                     return;
@@ -3846,7 +3114,7 @@ pub const AggWorker = struct {
                     self.err = e;
                     return;
                 };
-                appendKey(self.alloc, &key, v) catch |e| {
+                core_ops.appendKey(self.alloc, &key, v) catch |e| {
                     self.err = e;
                     return;
                 };
@@ -3882,7 +3150,7 @@ pub const AggWorker = struct {
                     const v = if (i < row.len) row[i] else Value.null;
                     updateAccValue(&st.accs[si], spec, v);
                 } else {
-                    self.engine.updateAcc(self.alloc, &st.accs[si], spec, row, self.cols) catch |e| {
+                    exec_ops.updateAcc(self.engine, self.alloc, &st.accs[si], spec, row, self.cols) catch |e| {
                         self.err = e;
                         return;
                     };
@@ -4070,10 +3338,10 @@ pub fn finalizeAcc(alloc: std.mem.Allocator, acc: *Acc, spec: AggSpec) EngineErr
 pub fn bindExpr(e: *sql.Expr, cols: []Column) EngineError!void {
     switch (e.*) {
         .column => |name| {
-            if (findColSlice(cols, name)) |idx| {
+            if (core_ops.findColSlice(cols, name)) |idx| {
                 e.* = .{ .column_idx = .{ .idx = @intCast(idx), .name = name } };
             } else {
-                if (tls_outer_row != null and findColSlice(tls_outer_cols, name) != null) return;
+                if (tls_outer_row != null and core_ops.findColSlice(tls_outer_cols, name) != null) return;
                 var lb: [256]u8 = undefined;
                 const base = if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| name[d + 1 ..] else name;
                 _ = &lb;
@@ -4385,7 +3653,7 @@ pub fn ctxCall(c: EvalCtx, name: []const u8, args: []const *sql.Expr, idx: usize
         if (std.ascii.eqlIgnoreCase(name, dp.fn_name)) {
             var b: [64]u8 = undefined;
             const t = ctxText(a, &b) orelse return .null;
-            const parts = dateParts(t);
+            const parts = exec_ops.dateParts(t);
             return .{ .int = @intCast(parts[dp.idx]) };
         }
     }
@@ -4476,96 +3744,12 @@ pub fn evalPredCtx(c: EvalCtx, e: *sql.Expr, idx: usize) bool {
                         if (x.negated and m.has_null) return false;
                         return x.negated;
                     };
-                    if (bound.is_str) {
-                        var has_lo = false;
-                        var lo_s: []const u8 = &.{};
-                        var lo_strict = false;
-                        var has_hi = false;
-                        var hi_s: []const u8 = &.{};
-                        var hi_strict = false;
-                        var ri: usize = 0;
-                        while (ri < m.range_n) : (ri += 1) {
-                            const rk = m.range_keys[ri] orelse return false;
-                            const ko = ctxScalar(c, rk, idx);
-                            if (ko == .null) return false;
-                            if (ko != .text) return false;
-                            const sv = ko.text;
-                            switch (m.range_ops[ri]) {
-                                .ge, .gt => {
-                                    const strict = m.range_ops[ri] == .gt;
-                                    if (!has_lo) {
-                                        has_lo = true;
-                                        lo_s = sv;
-                                        lo_strict = strict;
-                                    } else switch (std.mem.order(u8, sv, lo_s)) {
-                                        .gt => {
-                                            lo_s = sv;
-                                            lo_strict = strict;
-                                        },
-                                        .eq => lo_strict = lo_strict or strict,
-                                        .lt => {},
-                                    }
-                                },
-                                .le, .lt => {
-                                    const strict = m.range_ops[ri] == .lt;
-                                    if (!has_hi) {
-                                        has_hi = true;
-                                        hi_s = sv;
-                                        hi_strict = strict;
-                                    } else switch (std.mem.order(u8, sv, hi_s)) {
-                                        .lt => {
-                                            hi_s = sv;
-                                            hi_strict = strict;
-                                        },
-                                        .eq => hi_strict = hi_strict or strict,
-                                        .gt => {},
-                                    }
-                                },
-                                else => return false,
-                            }
-                        }
-                        const sh_hit = bound.hitsStrRange(has_lo, lo_s, lo_strict, has_hi, hi_s, hi_strict);
-                        if (x.negated and m.has_null) return false;
-                        return if (x.negated) !sh_hit else sh_hit;
-                    }
-                    var lower: f64 = -std.math.inf(f64);
-                    var lower_strict = false;
-                    var upper: f64 = std.math.inf(f64);
-                    var upper_strict = false;
-                    var ri: usize = 0;
-                    while (ri < m.range_n) : (ri += 1) {
+                    var probe = RangeProbe{};
+                    for (0..m.range_n) |ri| {
                         const rk = m.range_keys[ri] orelse return false;
-                        const ko = ctxScalar(c, rk, idx);
-                        if (ko == .null) return false;
-                        const kv: f64 = switch (ko) {
-                            .int => |i| @floatFromInt(i),
-                            .float => |f| f,
-                            .boolean => |b| @floatFromInt(@intFromBool(b)),
-                            else => return false,
-                        };
-                        switch (m.range_ops[ri]) {
-                            .ge, .gt => {
-                                const strict = m.range_ops[ri] == .gt;
-                                if (kv > lower) {
-                                    lower = kv;
-                                    lower_strict = strict;
-                                } else if (kv == lower) {
-                                    lower_strict = lower_strict or strict;
-                                }
-                            },
-                            .le, .lt => {
-                                const strict = m.range_ops[ri] == .lt;
-                                if (kv < upper) {
-                                    upper = kv;
-                                    upper_strict = strict;
-                                } else if (kv == upper) {
-                                    upper_strict = upper_strict or strict;
-                                }
-                            },
-                            else => return false,
-                        }
+                        if (!probe.add(bound.is_str, m.range_ops[ri], ctxScalar(c, rk, idx))) return false;
                     }
-                    const hit = bound.hits(lower, lower_strict, upper, upper_strict);
+                    const hit = probe.matches(bound);
                     if (x.negated and m.has_null) return false;
                     return if (x.negated) !hit else hit;
                 }
@@ -4594,7 +3778,7 @@ pub fn evalPredCtx(c: EvalCtx, e: *sql.Expr, idx: usize) bool {
             const v = ctxScalar(c, l.operand, idx);
             const pat = ctxScalar(c, l.pattern, idx);
             if (v != .text or pat != .text) return false;
-            const m = if (l.similar) similarMatch(std.heap.page_allocator, v.text, pat.text) else if (l.ci) likeMatchCiEscape(v.text, pat.text, l.escape) else likeMatchEscape(v.text, pat.text, l.escape);
+            const m = if (l.similar) similarMatch(std.heap.page_allocator, v.text, pat.text) else if (l.ci) exec_ops.likeMatchCiEscape(v.text, pat.text, l.escape) else exec_ops.likeMatchEscape(v.text, pat.text, l.escape);
             return if (l.negated) !m else m;
         },
         else => {
@@ -4805,6 +3989,55 @@ pub fn splitRangeCorrelated(
     }
 }
 pub const RangeCorr = struct { inner: *sql.Expr, outer: *sql.Expr, op: sql.BinOp };
+// Row and vector evaluation supply different expressions but share the same
+// interval intersection. Equal bounds retain the stricter comparison.
+pub const RangeProbe = struct {
+    const Edge = struct {
+        number: f64,
+        text: ?[]const u8 = null,
+        strict: bool = false,
+    };
+    lower: Edge = .{ .number = -std.math.inf(f64) },
+    upper: Edge = .{ .number = std.math.inf(f64) },
+
+    pub fn add(self: *RangeProbe, strings: bool, op: sql.BinOp, value: Value) bool {
+        const lower = switch (op) {
+            .ge, .gt => true,
+            .le, .lt => false,
+            else => return false,
+        };
+        const edge = if (lower) &self.lower else &self.upper;
+        const strict = op == .gt or op == .lt;
+        if (strings) {
+            if (value != .text) return false;
+            if (edge.text) |old| {
+                const order = std.mem.order(u8, value.text, old);
+                if (order == .eq) edge.strict = edge.strict or strict;
+                if (order != (if (lower) std.math.Order.gt else std.math.Order.lt)) return true;
+            }
+            edge.text = value.text;
+            edge.strict = strict;
+        } else {
+            const n: f64 = switch (value) {
+                .int => |i| @floatFromInt(i),
+                .float => |f| f,
+                .boolean => |b| @floatFromInt(@intFromBool(b)),
+                else => return false,
+            };
+            if (n == edge.number) edge.strict = edge.strict or strict;
+            if (if (lower) n > edge.number else n < edge.number) edge.* = .{ .number = n, .strict = strict };
+        }
+        return true;
+    }
+
+    pub fn matches(self: RangeProbe, bound: RangeBound) bool {
+        const lo = self.lower;
+        const hi = self.upper;
+        if (bound.is_str) return bound.hitsStrRange(lo.text != null, lo.text orelse "", lo.strict, hi.text != null, hi.text orelse "", hi.strict);
+        return bound.hits(lo.number, lo.strict, hi.number, hi.strict);
+    }
+};
+
 pub const RangeBound = struct {
     lo: f64 = 0,
     hi: f64 = 0,
@@ -5073,8 +4306,8 @@ pub fn checkExprScope(e: *sql.Expr, allowed: []const []const u8) EngineError!voi
 pub fn exprEqLoose(a: *sql.Expr, b: *sql.Expr) bool {
     if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
     return switch (a.*) {
-        .column => |n| std.ascii.eqlIgnoreCase(baseColName(n), baseColName(b.column)),
-        .column_idx => |c| std.ascii.eqlIgnoreCase(baseColName(c.name), baseColName(b.column_idx.name)),
+        .column => |n| std.ascii.eqlIgnoreCase(core_ops.baseColName(n), core_ops.baseColName(b.column)),
+        .column_idx => |c| std.ascii.eqlIgnoreCase(core_ops.baseColName(c.name), core_ops.baseColName(b.column_idx.name)),
         .int => |x| x == b.int,
         .float => |x| x == b.float,
         .string => |x| std.mem.eql(u8, x, b.string),
@@ -5105,8 +4338,8 @@ pub fn fdUngrouped(alloc: std.mem.Allocator, e: *sql.Expr, cols: []Column, gbase
         .column => |nm| blk: {
             const base = if (std.mem.lastIndexOfScalar(u8, nm, '.')) |d| nm[d + 1 ..] else nm;
             if (gbases.contains(base)) break :blk null;
-            var ci_opt = findColSlice(cols, nm);
-            if (ci_opt == null and std.mem.indexOfScalar(u8, nm, '.') != null) ci_opt = findColSlice(cols, base);
+            var ci_opt = core_ops.findColSlice(cols, nm);
+            if (ci_opt == null and std.mem.indexOfScalar(u8, nm, '.') != null) ci_opt = core_ops.findColSlice(cols, base);
             if (ci_opt) |ci| {
                 var tb: [256]u8 = undefined;
                 if (cols[ci].table_name.len > 0) {
@@ -5128,7 +4361,7 @@ pub fn fdUngrouped(alloc: std.mem.Allocator, e: *sql.Expr, cols: []Column, gbase
             break :blk null;
         },
         .call => |c| blk: {
-            if (isAggCall(c.name)) break :blk null;
+            if (core_ops.isAggCall(c.name)) break :blk null;
             for (c.args) |a| if (fdUngrouped(alloc, a, cols, gbases, tcover)) |u| break :blk u;
             break :blk null;
         },
@@ -5154,7 +4387,7 @@ pub fn fdUngrouped(alloc: std.mem.Allocator, e: *sql.Expr, cols: []Column, gbase
 pub fn isWholeRowRef(e: *sql.Expr, cols: []Column) bool {
     if (e.* != .column) return false;
     const nm = e.column;
-    if (findColSlice(cols, nm) != null) return false;
+    if (core_ops.findColSlice(cols, nm) != null) return false;
     if (cols.len == 0) return false;
     if (std.ascii.eqlIgnoreCase(nm, cols[0].table_name)) return true;
     if (std.ascii.eqlIgnoreCase(nm, cols[0].source)) return true;
@@ -5702,9 +4935,9 @@ pub fn selectUsesTableoid(sel: *sql.Select) bool {
 }
 pub fn exprIsTimetz(e: *sql.Expr, cols: []Column) bool {
     return switch (e.*) {
-        .cast => |c| isTimetzTypeName(c.type_name),
+        .cast => |c| datetime.isTimetzTypeName(c.type_name),
         .column => |n| blk: {
-            const i = findColSlice(cols, n) orelse break :blk false;
+            const i = core_ops.findColSlice(cols, n) orelse break :blk false;
             break :blk cols[i].is_timetz;
         },
         .column_idx => |c| c.idx < cols.len and cols[c.idx].is_timetz,
@@ -5757,4 +4990,18 @@ pub fn typeCharLen(type_name: []const u8) ?usize {
 }
 pub fn tryDup(alloc: std.mem.Allocator, s: []const u8) []const u8 {
     return alloc.dupe(u8, s) catch s;
+}
+test "intersect inclusive and exclusive bounds in either order" {
+    const expect = std.testing.expect;
+    var numbers = RangeProbe{};
+    try expect(numbers.add(false, .gt, .{ .int = 3 }));
+    try expect(numbers.add(false, .ge, .{ .float = 3 }));
+    try expect(!numbers.matches(.{ .keys = &.{3} }));
+    try expect(numbers.matches(.{ .keys = &.{ 3, 4 } }));
+    var strings = RangeProbe{};
+    try expect(strings.add(true, .le, .{ .text = "b" }));
+    try expect(strings.add(true, .lt, .{ .text = "b" }));
+    try expect(!strings.matches(.{ .is_str = true, .skeys = &.{"b"} }));
+    try expect(strings.matches(.{ .is_str = true, .skeys = &.{ "a", "b" } }));
+    try expect(!strings.add(true, .lt, .null));
 }

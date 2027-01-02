@@ -49,6 +49,15 @@ check "distinct with filter" "16000" "$(stream "SELECT COUNT(DISTINCT k) FROM t 
 check "grouped distinct"     "0	2000" "$(g 'SELECT g, COUNT(DISTINCT k) FROM t GROUP BY g ORDER BY g LIMIT 1')"
 check "multi-agg row"        "0	19990000	2000	2000" "$(g 'SELECT g, SUM(k), COUNT(*), COUNT(DISTINCT k) FROM t GROUP BY g ORDER BY g LIMIT 1')"
 
+# Cross the grouped DISTINCT threshold with one all-NULL and one mixed group.
+awk 'BEGIN {
+    print "#schema: g:int\tj:int\tv:int"
+    for (i=0; i<70000; i++) print i%2 "\t" i%4 "\t" (i%4==1 ? "2" : (i%2 ? "NULL" : "\\N"))
+}' > "$TMP/mixed.tsv"
+echo 'SELECT g, COUNT(*), COUNT(DISTINCT j), COUNT(v), SUM(v), AVG(v) FROM t GROUP BY g ORDER BY g;' > "$TMP/mixed.sql"
+mixed="$(ZHDB_TABLE=t ZHDB_COL_LOAD=1 ZHDB_DUMP_ALL=1 "$BIN" bench --load="$TMP/mixed.tsv" "$TMP/mixed.sql" 2>&1 | sed -n 's/^   -> //p')"
+check "nullable grouped distinct" $'0\t35000\t2\t0\t\\N\t\\N\n1\t35000\t2\t17500\t35000\t2.0' "$mixed"
+
 # --- cost-based path selection: small table goes in-memory ---
 plan="$("$BIN" stream --auto --db="$TMP/t.zdb" 'SELECT COUNT(DISTINCT k) FROM t' 2>&1 >/dev/null | grep -o 'streaming\|in-memory' | head -1)"
 check "auto plan (small -> mem)" "in-memory" "$plan"
